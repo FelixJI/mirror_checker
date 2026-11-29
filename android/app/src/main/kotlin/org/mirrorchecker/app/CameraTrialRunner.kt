@@ -13,6 +13,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Range
 import android.view.Surface
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.mirrorchecker.probe.CapturedFrameTiming
 import org.mirrorchecker.probe.StreamCandidate
@@ -21,7 +24,6 @@ import org.mirrorchecker.probe.TrialResult
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
@@ -105,7 +107,7 @@ class CameraTrialRunner(private val context: Context) {
 
             session = device.createSessionCompat(reader.surface, handler)
             session.setRepeatingRequest(request.build(), callback, handler)
-            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            runInterruptible { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
 
             return TrialResult(
                 cameraId = cameraId,
@@ -116,6 +118,8 @@ class CameraTrialRunner(private val context: Context) {
                 frames = frames.toList(),
                 error = if (frames.isEmpty()) "试开未收到任何 CaptureResult（超时 ${timeoutMs}ms）" else null,
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (t: Throwable) {
             return TrialResult(
                 cameraId = cameraId,
@@ -156,13 +160,14 @@ class CameraTrialRunner(private val context: Context) {
         else -> "STATE_$value"
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun CameraManager.openCameraCompat(id: String, handler: Handler): CameraDevice =
         suspendCancellableCoroutine { cont ->
             openCamera(
                 id,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (cont.isActive) cont.resume(camera)
+                        cont.resume(camera) { camera.close() }
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
@@ -180,13 +185,14 @@ class CameraTrialRunner(private val context: Context) {
         }
 
     /** minSdk 26 无 SessionConfiguration（API 28+）；统一走旧接口，两档系统行为一致。 */
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun CameraDevice.createSessionCompat(surface: Surface, handler: Handler): CameraCaptureSession =
         suspendCancellableCoroutine { cont ->
             createCaptureSession(
                 listOf(surface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (cont.isActive) cont.resume(session)
+                        cont.resume(session) { session.close() }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {

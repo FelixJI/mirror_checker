@@ -1,7 +1,6 @@
 package org.mirrorchecker.app
 
 import android.Manifest
-import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.Sensor
@@ -46,13 +45,16 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.mirrorchecker.probe.CameraReport
 import org.mirrorchecker.probe.CameraSnapshot
 import org.mirrorchecker.probe.ControlClassifier
 import org.mirrorchecker.probe.DiagnosticPattern
+import org.mirrorchecker.probe.DisplaySnapshot
 import org.mirrorchecker.probe.PatternKind
 import org.mirrorchecker.probe.PreviewMirroring
 import org.mirrorchecker.probe.ProbeReport
@@ -100,6 +102,29 @@ fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit) {
     var trials by remember { mutableStateOf<Map<String, TrialResult>>(emptyMap()) }
     var busy by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf("授予相机权限后读取逐相机能力；再按需试开相机流。") }
+    var trialJob by remember { mutableStateOf<Job?>(null) }
+    var lastWindow by remember { mutableStateOf<DisplayProbe.WindowState?>(null) }
+    var windowGeneration by remember { mutableStateOf(0) }
+
+    fun refreshWindow(): DisplayProbe.WindowState? {
+        val current = DisplayProbe.current(activity)
+        val previous = lastWindow
+        lastWindow = current
+        if (previous != null && (current == null || !previous.hasSameGeometry(current))) {
+            windowGeneration++
+            if (trialJob != null || trials.isNotEmpty() || busy == "生成报告") {
+                trialJob?.cancel()
+                trials = emptyMap()
+                message = "显示方向、窗口或遮挡已变化，旧试开结果已清除。请在当前窗口重新试开。"
+            }
+        }
+        return current
+    }
+
+    DisposableEffect(activity) {
+        val stopObserving = DisplayProbe.observe(activity) { refreshWindow() }
+        onDispose { stopObserving() }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         cameraGranted = granted
@@ -164,14 +189,25 @@ fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit) {
                 snapshot = snapshot,
                 trial = trials[snapshot.cameraId],
                 busy = busy,
-                onTrial = {
-                    scope.launch {
-                        busy = "试开 ${snapshot.cameraId}"
-                        val trial = withContext(Dispatchers.IO) {
-                            runTrial(context, snapshot)
+                onTrial = trial@{
+                    if (busy != null) return@trial
+                    if (refreshWindow() == null) {
+                        message = "显示窗口尚未就绪，请稍后试开。"
+                        return@trial
+                    }
+                    val generation = windowGeneration
+                    busy = "试开 ${snapshot.cameraId}"
+                    trialJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            val trial = withContext(Dispatchers.IO) { runTrial(context, snapshot) }
+                            refreshWindow()
+                            if (generation == windowGeneration) {
+                                trials = trials + (snapshot.cameraId to trial)
+                            }
+                        } finally {
+                            trialJob = null
+                            busy = null
                         }
-                        trials = trials + (snapshot.cameraId to trial)
-                        busy = null
                     }
                 },
             )
@@ -180,17 +216,33 @@ fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit) {
         if (snapshots.isNotEmpty()) {
             item {
                 Button(
-                    onClick = {
+                    onClick = report@{
+                        if (busy != null) return@report
+                        val window = refreshWindow()
+                        if (window == null) {
+                            message = "显示窗口尚未就绪，请稍后生成报告。"
+                            return@report
+                        }
+                        val generation = windowGeneration
+                        val reportTrials = trials
+                        val reportSnapshots = snapshots
+                        busy = "生成报告"
                         scope.launch {
-                            busy = "生成报告"
-                            val report = withContext(Dispatchers.IO) {
-                                buildReport(context, snapshots, trials)
+                            try {
+                                val report = withContext(Dispatchers.IO) {
+                                    val display = DisplayProbe.withBrightness(context, window.surface)
+                                    buildReport(context, reportSnapshots, reportTrials, display)
+                                }
+                                refreshWindow()
+                                if (generation == windowGeneration) {
+                                    runCatching {
+                                        val file = ReportStore.save(context, report)
+                                        ReportStore.share(context, file)
+                                    }.onFailure { message = "分享失败：${it.message}" }
+                                }
+                            } finally {
+                                busy = null
                             }
-                            runCatching {
-                                val file = ReportStore.save(context, report)
-                                ReportStore.share(context, file)
-                            }.onFailure { message = "分享失败：${it.message}" }
-                            busy = null
                         }
                     },
                     enabled = busy == null,
@@ -264,12 +316,12 @@ private fun buildReport(
     context: Context,
     snapshots: List<CameraSnapshot>,
     trials: Map<String, TrialResult>,
+    display: DisplaySnapshot,
 ): ProbeReport {
     val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     val versionName = runCatching {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName
     }.getOrNull() ?: "unknown"
-    val activity = context as? Activity
     return ProbeReport(
         deviceId = ProbeReport.deriveDeviceId(Build.FINGERPRINT),
         manufacturer = Build.MANUFACTURER,
@@ -283,8 +335,7 @@ private fun buildReport(
                 trial = trials[snapshot.cameraId],
             )
         },
-        display = activity?.let { DisplayProbe.current(it) }
-            ?: DisplaySnapshotFallback.current(context),
+        display = display,
         previewMirroring = PreviewMirroring(previewMirrored = true),
         sensors = SensorSummary(
             gyroscope = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null,
@@ -293,20 +344,6 @@ private fun buildReport(
         generatedAtUtcIso = Instant.now().toString(),
         appVersion = versionName,
     )
-}
-
-/** 无 Activity 上下文时的兜底（正常路径都用 Activity 的真实显示状态）。 */
-private object DisplaySnapshotFallback {
-    fun current(context: Context): org.mirrorchecker.probe.DisplaySnapshot {
-        val metrics = context.resources.displayMetrics
-        return org.mirrorchecker.probe.DisplaySnapshot(
-            surfaceWidthPx = metrics.widthPixels,
-            surfaceHeightPx = metrics.heightPixels,
-            rotationDeg = 0,
-            naturalOrientation = "landscape",
-            refreshRateHz = 60.0,
-        )
-    }
 }
 
 // ---------------------------------------------------------------------------
