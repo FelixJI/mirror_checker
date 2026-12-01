@@ -124,9 +124,9 @@ class DiagnosticSessionStore(root: File) {
 
     /** 从 experiment.json（受限读取）取最后一条 calibration_binding 条目的 note；不可读或没有时为 null。 */
     private fun bindingNoteOf(directory: File): String? = runCatching {
-        val bytes = CalibrationProfileArchive.readBounded(
-            FileInputStream(File(directory, Contracts.EXPERIMENT_PATH)), CalibrationProfileArchive.MAX_ENTRY_BYTES, Contracts.EXPERIMENT_PATH,
-        )
+        val bytes = FileInputStream(File(directory, Contracts.EXPERIMENT_PATH)).use { input ->
+            CalibrationProfileArchive.readBounded(input, CalibrationProfileArchive.MAX_ENTRY_BYTES, Contracts.EXPERIMENT_PATH)
+        }
         val entries = (Json.parseToJsonElement(bytes.decodeToString()) as JsonObject)["entries"] as? kotlinx.serialization.json.JsonArray
         entries?.lastOrNull { (it as? JsonObject)?.get("kind")?.let { k -> (k as? JsonPrimitive)?.contentOrNull } == "calibration_binding" }
             ?.let { (it as JsonObject).requireString("note", Contracts.EXPERIMENT_PATH) }
@@ -135,9 +135,9 @@ class DiagnosticSessionStore(root: File) {
     /** 已完成会话的 device_config_hash（受限读取 device.json），供档案匹配回显；不可读时为 null。 */
     fun configHashOf(completed: Completed): String? = runCatching {
         val directory = File(root, "session-${UUID.fromString(completed.id)}")
-        val bytes = CalibrationProfileArchive.readBounded(
-            FileInputStream(File(directory, Contracts.DEVICE_PATH)), CalibrationProfileArchive.MAX_ENTRY_BYTES, Contracts.DEVICE_PATH,
-        )
+        val bytes = FileInputStream(File(directory, Contracts.DEVICE_PATH)).use { input ->
+            CalibrationProfileArchive.readBounded(input, CalibrationProfileArchive.MAX_ENTRY_BYTES, Contracts.DEVICE_PATH)
+        }
         (Json.parseToJsonElement(bytes.decodeToString()) as JsonObject).requireString("device_config_hash", Contracts.DEVICE_PATH)
     }.getOrNull()
 

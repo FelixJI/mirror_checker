@@ -361,6 +361,7 @@ class CalibrationProfileTest {
         rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("calibration_id" to JsonPrimitive("cal-other-0009"))) }, "calibration_id=cal-other-0009")
         rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("device_config_hash" to JsonPrimitive("f".repeat(64)))) }, "device_config_hash=ffff")
         rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("schema_version" to JsonPrimitive("2.0.0"))) }, "不支持的 schema_version")
+        rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("device_config_hash" to JsonNull)) }, "device_config_hash=null")
         // 1.0 旧包：条目体没有这些字段 → 接受（完整性由既有会话清单负责，标定档不新增条目级/整包摘要）
         val legacy = "{}".toByteArray()
         val ok = read(zip(index(listOf("camera_intrinsics.json" to legacy, other)), "camera_intrinsics.json" to legacy, other))
@@ -393,6 +394,7 @@ class CalibrationProfileTest {
             val error = assertThrows(ContractException::class.java) { read(profileZip(observed = element)) }
             assertTrue("实际：${error.message}", error.message!!.contains(fragment))
         }
+        reject(JsonObject(observed() - "diagnostic_review"), "缺少 diagnostic_review 列表")
         reject(JsonPrimitive("fixed"), "必须是含 fields 的对象")
         reject(buildJsonObject { put("fields", buildJsonObject { put("focus_distance_diopters", buildJsonObject { put("status", "fixed") }) }) }, "必须带固定值")
         reject(
@@ -539,13 +541,14 @@ class CalibrationProfileTest {
         val good = read(profileZip())!!
         val changedBytes = profileZip(entryOverride = "gray_response.json" to canonical(buildJsonObject { put("note", "changed") }))
         val changed = read(changedBytes)!!
+        assertArrayEquals(good.indexBytes, changed.indexBytes)
         val pool = Executors.newFixedThreadPool(8)
         try {
             val tasks = (0 until 24).map { i ->
                 val p = if (i % 2 == 0) good else changed
                 pool.submit(Callable<Boolean> { runCatching { CalibrationProfileStore(root).import(p) }.isSuccess })
             }
-            assertTrue(tasks.count { it.get() } >= 1)
+            assertEquals(12, tasks.count { it.get() })
         } finally {
             pool.shutdownNow()
         }
@@ -555,13 +558,14 @@ class CalibrationProfileTest {
         assertEquals(listOf(ID), stored.profiles.map { it.calibrationId })
         assertTrue(stored.problems.isEmpty())
         val keep = stored.profiles.single()
-        assertTrue(keep.indexBytes.contentEquals(good.indexBytes) || keep.indexBytes.contentEquals(changed.indexBytes))
         // 再次导入同内容幂等、不同内容拒绝，与串行语义一致
-        val winner = if (keep.indexBytes.contentEquals(good.indexBytes)) good else changed
+        fun grayResponse(profile: CalibrationProfile) = profile.items.single { it.file == "gray_response.json" }.bytes
+        val winner = listOf(good, changed).single { grayResponse(it).contentEquals(grayResponse(keep)) }
         val loser = if (winner === good) changed else good
+        assertArrayEquals(winner.indexBytes, keep.indexBytes)
         CalibrationProfileStore(root).import(winner)
         assertThrows(IllegalStateException::class.java) { CalibrationProfileStore(root).import(loser) }
-        assertArrayEquals(winner.items[1].bytes, CalibrationProfileStore(root).find(ID)!!.items[1].bytes)
+        assertArrayEquals(grayResponse(winner), grayResponse(CalibrationProfileStore(root).find(ID)!!))
     }
 
     // ------------------------------------------------------------------ 会话绑定

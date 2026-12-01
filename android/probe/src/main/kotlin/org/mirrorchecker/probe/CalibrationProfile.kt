@@ -201,7 +201,7 @@ class ObservedCamera(
                 parsed[name] = Field(name, status!!, value, reason)
             }
             fun checkList(key: String, expected: List<String>) {
-                val raw = obj[key] ?: return
+                val raw = obj[key] ?: throw ContractException("$where: observed_camera 缺少 $key 列表")
                 val listed = (raw as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull }
                 if (listed != expected) {
                     throw ContractException("$where: observed_camera.$key 列表 $raw 与 fields 不一致（档案损坏）")
@@ -505,16 +505,18 @@ class CalibrationProfile private constructor(
                     ?: throw ContractException("$where: $file 根节点必须是对象")
                 // 条目体自带的绑定/来源字段（存在时）必须与索引一致；缺失容忍以兼容 1.0 旧包（如 sample.py 合成条目）。
                 if (bodyObj.containsKey("schema_version")) Contracts.checkSchemaVersion(bodyObj, "$where: $file")
-                fun consistent(field: String, bodyValue: String?, indexValue: String?, label: String) {
-                    if (bodyValue != null && bodyValue != indexValue) {
-                        throw ContractException("$where: $file $field=$bodyValue 与索引登记的 $indexValue 不一致（$label）")
+                fun consistent(field: String, expected: String?) {
+                    val actual = bodyObj[field] ?: return
+                    if (actual !is JsonPrimitive || !actual.isString || actual.content != expected) {
+                        val shown = (actual as? JsonPrimitive)?.content ?: actual.toString()
+                        throw ContractException("$where: $file $field=$shown 与索引登记的 $expected 不一致")
                     }
                 }
-                consistent("kind", bodyObj["kind"]?.jsonPrimitive?.contentOrNull, kind, "档案损坏")
-                consistent("status", bodyObj["status"]?.jsonPrimitive?.contentOrNull, status, "档案损坏")
-                consistent("provenance", bodyObj["provenance"]?.jsonPrimitive?.contentOrNull, provenance, "档案损坏")
-                consistent("calibration_id", bodyObj["calibration_id"]?.jsonPrimitive?.contentOrNull, calibrationId, "绑定不一致")
-                consistent("device_config_hash", bodyObj["device_config_hash"]?.jsonPrimitive?.contentOrNull, hash, "配置绑定不一致")
+                consistent("kind", kind)
+                consistent("status", status)
+                consistent("provenance", provenance)
+                consistent("calibration_id", calibrationId)
+                consistent("device_config_hash", hash)
                 parsed.add(Item(kind, status!!, file, bytes))
             }
 
