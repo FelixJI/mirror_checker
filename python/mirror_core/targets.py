@@ -7,9 +7,9 @@
 
 - 条带沿页面长边竖向排版；条带局部坐标 ``s`` 自条带**顶端**（箭头端）
   起向下计量（毫米），``u`` 为相对条带中线的横向偏移（右正）。
-- 标称布局系 L：右手系，原点在两条中线之间的中点、条带顶端高度；
-  x 向右、y 向上、z 指向相机侧（纸面法线）。条带点 (u, s) 的标称
-  L 坐标为 (x_strip + u, -s, 0)。
+- 标称布局系 L：右手系，原点在两条条带顶端中点连线的中点（两条等高时
+  即条带顶端高度）；x 向右、y 向上、z 指向相机侧（纸面法线）。条带点
+  (u, s) 的标称 L 坐标为 (x_strip + u, -s, 0)。
 - 角点顺序：左上、右上、右下、左下（从相机侧看）。
 - 页 k（从 0 起）覆盖条带坐标 [k*segment, min((k+1)*segment, length)]；
   接缝线必须落在两枚标记之间的空隙，否则拒绝生成。
@@ -173,11 +173,12 @@ def build_template(preset: str = "bench_A", *, family: dict | None = None, codes
                     "tag_id": tag_id,
                     "page_index": page_index,
                     "center_s_mm": c,
+                    # 角点顺序：左上、右上、右下、左下（L 系 y 向上，s 向下 → 左上 y = -c + h）
                     "corners_layout_mm": [
-                        [x_center - half, -c - half, 0.0],
-                        [x_center + half, -c - half, 0.0],
-                        [x_center + half, -c + half, 0.0],
                         [x_center - half, -c + half, 0.0],
+                        [x_center + half, -c + half, 0.0],
+                        [x_center + half, -c - half, 0.0],
+                        [x_center - half, -c - half, 0.0],
                     ],
                 }
             )
@@ -239,7 +240,7 @@ def build_template(preset: str = "bench_A", *, family: dict | None = None, codes
         "marker_family": family,
         "layout_frame": {
             "description": (
-                "布局系 L（标称）：右手系，原点在两条中线之间的中点、条带顶端高度；"
+                "布局系 L（标称）：右手系，原点在两条条带顶端中点连线的中点（两条等高时即条带顶端高度）；"
                 "x 向右、y 向上、z 沿纸面法线指向相机侧。角点顺序：左上、右上、右下、左下"
             ),
             "strip_coordinates": "条带局部坐标 s 自顶端箭头起向下计量（毫米），u 为相对中线的横向偏移",
@@ -415,7 +416,7 @@ def page_to_svg(page: Page) -> str:
             label = f"{zh} ({en})" if zh and zh != en else (zh or en)
             weight = ' font-weight="bold"' if bold else ""
             parts.append(
-                f'<text x="{x:g}" y="{y:g}" font-size="{size / _PT * 0.3528:g}" text-anchor="{anchor}" '
+                f'<text x="{x:g}" y="{y:g}" font-size="{size / _PT:g}" text-anchor="{anchor}" '
                 f'font-family="Noto Sans CJK SC, Microsoft YaHei, Arial, sans-serif"{weight}>{esc(label)}</text>'
             )
     parts.append("</svg>")

@@ -70,8 +70,12 @@ def rotate_code(code: int, quarter_turns: int, size: int) -> int:
 
 
 def code_bits(code: int, size: int) -> list[list[int]]:
-    """把码字展开为 n x n 的 0/1 矩阵（行主序，[row][col]，1 = 黑）。"""
-    return [[(code >> (r * size + c)) & 1 for c in range(size)] for r in range(size)]
+    """把码字展开为 n x n 的 0/1 矩阵（行主序，[row][col]，1 = 黑）。
+
+    位序与 ``BIT_LAYOUT`` 一致（``msb_top_left_row_major``）：最高位在数据区
+    左上单元，按行主序向右下递减，与 OpenCV bytesList 的排列相同。
+    """
+    return [[(code >> (size * size - 1 - (r * size + c))) & 1 for c in range(size)] for r in range(size)]
 
 
 def generate_codes(

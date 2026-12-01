@@ -16,9 +16,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import math
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -32,8 +34,9 @@ UNKNOWN = "unknown"
 #: layout_id = <layout_name>--<installation_id>，两段都是受限标识，同时用作登记文件名
 LAYOUT_ID_SEPARATOR = "--"
 INDEX_NAME = "index.json"
+#: 索引重建用的操作系统锁文件：持久存在（0 字节），字节段锁由操作系统随持有进程结束自动释放，
+#: 不按计时器删除，因此既不会误删活跃锁，也不会把正在等待的进程放进临界区
 LOCK_NAME = "index.lock"
-LOCK_STALE_S = 60.0
 LOCK_WAIT_S = 10.0
 
 
@@ -70,6 +73,36 @@ def _unknown_or_number(value: object, where: str) -> float | None:
     if value is None or value == UNKNOWN:
         return None
     return _measured_number(value, where)
+
+
+def _side_record(side_in: dict, nominal_mm: float, scale_x: float, scale_y: float, where: str) -> tuple[float, float, Any]:
+    """返回 (横向边长 m, 纵向边长 m, side_length_m 文档值)。
+
+    实测分量保留原始测量记录（tool / resolution_m / error_estimate_m）；未实测的分量
+    按标称边长 × 打印缩放处理并明确标注来源，不冒充实测。两者都未实测时文档值为 "unknown"。
+    """
+    h_in = _unknown_or_number(side_in.get("horizontal_m"), f"{where}: tag_side.horizontal_m")
+    v_in = _unknown_or_number(side_in.get("vertical_m"), f"{where}: tag_side.vertical_m")
+    nominal_h = nominal_mm / 1000.0 * scale_x
+    nominal_v = nominal_mm / 1000.0 * scale_y
+    if h_in is None and v_in is None:
+        return nominal_h, nominal_v, UNKNOWN
+
+    def axis(measured: float | None, nominal: float, key: str, scale_label: str) -> tuple[float, dict]:
+        if measured is None:
+            return nominal, {"value": nominal, "source": f"nominal tag_side_mm × print_scale.{scale_label}（非实测）"}
+        raw = side_in[key]["measured"]
+        return measured, {k: raw[k] for k in ("value", "tool", "resolution_m", "error_estimate_m") if k in raw}
+
+    h, rec_h = axis(h_in, nominal_h, "horizontal_m", "x")
+    v, rec_v = axis(v_in, nominal_v, "vertical_m", "y")
+    measured: dict[str, Any] = {"value": (h + v) / 2, "horizontal_m": h, "vertical_m": v, "horizontal": rec_h, "vertical": rec_v}
+    if h_in is not None and v_in is not None:
+        if "tool" in rec_h and "tool" in rec_v:
+            measured["tool"] = rec_h["tool"] if rec_h["tool"] == rec_v["tool"] else f"{rec_h['tool']} / {rec_v['tool']}"
+        if "error_estimate_m" in rec_h and "error_estimate_m" in rec_v:
+            measured["error_estimate_m"] = max(rec_h["error_estimate_m"], rec_v["error_estimate_m"])
+    return h, v, {"measured": measured}
 
 
 def load_json_document(path: str | Path, where: str = "") -> Any:
@@ -177,7 +210,12 @@ def build_layout(template: dict, measurement: dict) -> dict:
             x_pose = (-sep_m / 2) if x_nominal_mm < 0 else (sep_m / 2)
         else:
             x_pose = 0.0
-        dy_pose = offset_meas if offset_meas is not None else 0.0
+        # 纵向高差 δ = 右条顶端 − 左条顶端：差分进入几何——L 原点取两条顶端的中点，
+        # 左条顶端 y = −δ/2、右条 y = +δ/2（与 layout_frame 描述一致）；单条或未实测时为 0
+        if offset_meas is not None and len(template_strips) >= 2 and x_nominal_mm != 0:
+            dy_pose = offset_meas / 2 if x_nominal_mm > 0 else -offset_meas / 2
+        else:
+            dy_pose = 0.0
         if offset_meas is None and len(template_strips) >= 2 and x_nominal_mm > 0:
             assumptions.append("longitudinal_origin_offset 未知：右条顶端按与左条等高处理（非实测）")
         pose_in = s.get("pose")
@@ -195,19 +233,31 @@ def build_layout(template: dict, measurement: dict) -> dict:
         if sep_meas is None and len(template_strips) >= 2 and x_nominal_mm != 0:
             assumptions.append(f"{sid}: 中线位置按标称间距处理（非实测）")
 
-        # 标记边长
+        # 标记边长：条带级实测 + 逐枚覆盖；未实测的分量按标称边长 × 打印缩放处理（非实测）
         side_nominal_mm = float(template["strip"]["tag_side_mm"])
-        side_h_in = s.get("tag_side", {}).get("horizontal_m") if isinstance(s.get("tag_side"), dict) else None
-        side_v_in = s.get("tag_side", {}).get("vertical_m") if isinstance(s.get("tag_side"), dict) else None
-        side_h = _unknown_or_number(side_h_in, f"{sw}: tag_side.horizontal_m")
-        side_v = _unknown_or_number(side_v_in, f"{sw}: tag_side.vertical_m")
-        side_h_m = side_h if side_h is not None else side_nominal_mm / 1000.0 * scale_x
-        side_v_m = side_v if side_v is not None else side_nominal_mm / 1000.0 * scale_y
-        if side_h is None or side_v is None:
+        side_in = s.get("tag_side", {})
+        if not isinstance(side_in, dict):
+            raise ContractError(f"{sw}: tag_side 必须是对象（horizontal_m / vertical_m）")
+        side_measured = _unknown_or_number(side_in.get("horizontal_m"), f"{sw}: tag_side.horizontal_m") is not None or _unknown_or_number(
+            side_in.get("vertical_m"), f"{sw}: tag_side.vertical_m"
+        ) is not None
+        if not side_measured:
             assumptions.append(f"{sid}.tag_side 未实测：按标称边长 × 打印缩放处理（非实测）")
+        tag_ids = [m["tag_id"] for m in tstrip["markers"]]
+        center_s_mm = {m["tag_id"]: m["center_s_mm"] for m in tstrip["markers"]}
+        # sides[tag_id] = (横向边长, 纵向边长, side_length_m 文档值)
+        sides: dict[int, tuple[float, float, Any]] = {tid: _side_record(side_in, side_nominal_mm, scale_x, scale_y, sw) for tid in tag_ids}
+        per_tag_in = s.get("tags", {})
+        if not isinstance(per_tag_in, dict):
+            raise ContractError(f"{sw}: tags 必须是对象（tag_id -> 测量）")
+        for key, tag_in in per_tag_in.items():
+            if not isinstance(key, str) or not key.isdigit() or int(key) not in sides or not isinstance(tag_in, dict):
+                raise ContractError(f"{sw}: tags[{key!r}] 必须是模板内 tag_id 指向的对象")
+            # 逐枚覆盖继承条带级实测值；只写 "unknown" 的分量回到标称 × 打印缩放
+            sides[int(key)] = _side_record({**side_in, **tag_in}, side_nominal_mm, scale_x, scale_y, f"{sw}: tags[{key!r}]")
 
         # 拼缝：实测边距 → 累计纵向偏移
-        seam_shift_m = {m["tag_id"]: 0.0 for m in tstrip["markers"]}
+        seam_shift_m = {tid: 0.0 for tid in tag_ids}
         seams_in = s.get("seams", [])
         if not isinstance(seams_in, list):
             raise ContractError(f"{sw}: seams 必须是数组")
@@ -222,7 +272,11 @@ def build_layout(template: dict, measurement: dict) -> dict:
             tseam = match[0]
             measured_seam_ids.add(seam["seam_index"])
             gap = _measured_number(seam.get("edge_gap_m"), f"{seamw}: edge_gap_m")
-            delta = gap - tseam["nominal_edge_gap_mm"] / 1000.0
+            # 应有边距按缩放后的标记中心与实际（实测/覆盖）边长计算，而不是标称值：
+            # 完美等比缩放的打印实测边距 = 标称边距 × scale，修正量应为 0
+            above, below = tseam["tag_above"], tseam["tag_below"]
+            expected = (center_s_mm[below] / 1000.0 * scale_y - sides[below][1] / 2) - (center_s_mm[above] / 1000.0 * scale_y + sides[above][1] / 2)
+            delta = gap - expected
             for tag_id in seam_shift_m:
                 if tag_id >= tseam["tag_below"]:
                     seam_shift_m[tag_id] += delta
@@ -232,30 +286,13 @@ def build_layout(template: dict, measurement: dict) -> dict:
             if tseam["seam_index"] not in measured_seam_ids:
                 assumptions.append(f"{sid} 接缝 {tseam['seam_index']} 未实测：按标称边距处理（非实测）")
 
-        per_tag_in = s.get("tags", {})
-        if not isinstance(per_tag_in, dict):
-            raise ContractError(f"{sw}: tags 必须是对象（tag_id -> 测量）")
-        strip_side_measured = side_h is not None or side_v is not None
         markers_out = []
         for m in tstrip["markers"]:
             tag_id = m["tag_id"]
             # 条带局部坐标（米）：顶端中线为原点，向下为 +s；打印缩放关于该原点；
-            # 拼缝实测边距大于标称 → 接缝以下标记整体下移
+            # 拼缝实测边距与应有边距之差 → 接缝以下标记整体下移（累计）
+            h, v, side_value = sides[tag_id]
             s_center_m = m["center_s_mm"] / 1000.0 * scale_y + seam_shift_m[tag_id]
-            h, v = side_h_m, side_v_m
-            side_value: Any = {"measured": {"value": (h + v) / 2, "horizontal_m": h, "vertical_m": v}} if strip_side_measured else UNKNOWN
-            tag_in = per_tag_in.get(str(tag_id))
-            if tag_in is not None:
-                if not isinstance(tag_in, dict):
-                    raise ContractError(f"{sw}: tags['{tag_id}'] 必须是对象")
-                th = _unknown_or_number(tag_in.get("horizontal_m"), f"{sw}: tags['{tag_id}'].horizontal_m")
-                tv = _unknown_or_number(tag_in.get("vertical_m"), f"{sw}: tags['{tag_id}'].vertical_m")
-                if th is not None:
-                    h = th
-                if tv is not None:
-                    v = tv
-                if th is not None or tv is not None:
-                    side_value = {"measured": {"value": (h + v) / 2, "horizontal_m": h, "vertical_m": v}}
             corners_strip = [(-h / 2, s_center_m - v / 2), (h / 2, s_center_m - v / 2), (h / 2, s_center_m + v / 2), (-h / 2, s_center_m + v / 2)]
             corners = [list(T_L_S.apply_point((u, -sv, 0.0))) for u, sv in corners_strip]
             markers_out.append({"tag_id": tag_id, "corners_layout_m": [[round(c, 6) for c in corner] for corner in corners], "side_length_m": side_value})
@@ -395,43 +432,130 @@ def _json_bytes(doc: Any) -> bytes:
     return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    """先写临时文件再 ``os.replace``：中断只会留下 ``.tmp``，不会损坏既有记录。"""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+def _tmp_path(path: Path) -> Path:
+    """同目录临时文件名：含进程号与线程号，并发进程/线程互不冲突。"""
+    return path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
+
+def _write_tmp(tmp: Path, data: bytes) -> None:
     with open(tmp, "wb") as fh:
         fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """先写临时文件再 ``os.replace``：中断只会留下 ``.tmp``，不会损坏既有文件（只用于可覆盖的派生索引）。"""
+    tmp = _tmp_path(path)
+    try:
+        _write_tmp(tmp, data)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def _publish_no_replace(path: Path, data: bytes) -> bool:
+    """以“目标已存在即失败”的原子操作发布记录文件，返回是否由本次创建。
+
+    Windows 用 ``os.rename``（目标存在抛 FileExistsError）；POSIX 用 ``os.link``
+    再删临时文件；文件系统不支持硬链接时回退 ``O_CREAT | O_EXCL`` 直接写入。
+    任何路径都不会覆盖已存在的记录。
+    """
+    if path.exists():
+        return False
+    tmp = _tmp_path(path)
+    try:
+        _write_tmp(tmp, data)
+        try:
+            if os.name == "nt":
+                os.rename(tmp, path)
+            else:
+                os.link(tmp, path)
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                return False
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        return True
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+_BUSY_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK, errno.EWOULDBLOCK})
+
+
+def _lock_call(lock: Path, acquire) -> bool:
+    """执行非阻塞加锁：锁被他人持有返回 False；其他错误（如文件系统不支持锁）给出明确错误。"""
+    try:
+        acquire()
+    except OSError as exc:
+        if exc.errno in _BUSY_ERRNOS or isinstance(exc, BlockingIOError):
+            return False
+        raise ContractError(f"{lock}: 无法获取登记表锁（{exc}）") from exc
+    return True
+
+
+def _unlock(fd: int) -> None:
+    with contextlib.suppress(OSError):
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
 def _registry_lock(registry_dir: Path):
-    """以 ``O_EXCL`` 创建锁文件串行化登记；持锁进程消失后超过 ``LOCK_STALE_S`` 视为陈旧锁。"""
+    """用操作系统字节段锁串行化索引重建。
+
+    锁作用于持久的 0 字节 ``index.lock``：锁随持有进程结束自动释放，文件本身从不删除，
+    因此没有“按时间判定陈旧锁”的竞态——等待方要么在 ``LOCK_WAIT_S`` 内拿到锁，要么得到
+    明确错误（此时记录已安全发布，只是索引尚未刷新）。同一进程内的多个线程同样互斥。
+    """
     lock = registry_dir / LOCK_NAME
-    deadline = time.monotonic() + LOCK_WAIT_S
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except OSError as exc:
-            if not lock.exists() and not isinstance(exc, FileExistsError):
-                raise
-        try:
-            if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
-                lock.unlink()
-                continue
-        except FileNotFoundError:
-            continue
-        if time.monotonic() > deadline:
-            raise ContractError(f"{lock}: 登记表正被其他进程写入或锁未释放（{LOCK_STALE_S:g} s 后视为陈旧锁可自动清除）")
-        time.sleep(0.05)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT)
     try:
-        yield
+        if os.name == "nt":
+            import msvcrt
+
+            def acquire() -> None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+        else:
+            import fcntl
+
+            def acquire() -> None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while not _lock_call(lock, acquire):
+            if time.monotonic() > deadline:
+                raise ContractError(
+                    f"{lock}: 登记表索引锁正被其他进程更新（等待 {LOCK_WAIT_S:g} s 超时）；"
+                    "布局记录本身已安全发布，可重试 register 或用 load_registry(refresh=True) 重建索引"
+                )
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock(fd)
     finally:
         os.close(fd)
-        with contextlib.suppress(OSError):
-            lock.unlink()
 
 
 def _index_entry(doc: dict, file_name: str) -> dict:
@@ -473,38 +597,48 @@ def rebuild_index(registry_dir: str | Path) -> dict:
 
 
 def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool, dict]:
-    """把布局写入 ``<registry_dir>/<layout_id>.json`` 并重建 ``index.json``。
+    """把布局发布为 ``<registry_dir>/<layout_id>.json`` 并重建 ``index.json``。
 
-    - 同一次重试（内容一致）幂等：不重写文件，``created=False``。
-    - 同一 ``installation_id`` 但内容不同：拒绝，历史记录不会被覆盖。
-    - 不同安装记录 → 不同文件；写入原子、索引在锁内重建，并发或中断不损坏既有记录。
+    - 发布用“目标已存在即失败”的原子操作（Windows ``os.rename`` / POSIX ``os.link``）：
+      同一次重试且内容一致 → 幂等（``created=False``，不重写）；同一 ``installation_id``
+      内容不同 → 拒绝；已存在但无法解析 → 拒绝并提示人工核查。历史记录在任何路径下都不会被覆盖。
+    - 发布在取锁之前完成；索引在操作系统锁内重建（派生缓存，可覆盖）。即使索引锁超时，
+      记录也不会丢失。
     """
     check_layout_id(layout)
     registry_dir = Path(registry_dir)
     registry_dir.mkdir(parents=True, exist_ok=True)
     path = registry_dir / f"{layout['layout_id']}.json"
+    try:
+        created = _publish_no_replace(path, _json_bytes(layout))
+    except OSError as exc:
+        raise ContractError(f"{path}: 无法发布布局记录（{exc}）") from exc
+    if not created:
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ContractError(f"{path}: 已存在但无法解析（{exc}）；为保护历史记录不覆盖，请人工核查") from exc
+        if existing != layout:
+            raise ContractError(
+                f"{path}: 该安装记录已存在且内容不同；登记不覆盖历史，"
+                "条带移动/重贴/重印后请使用新的 installation_id"
+            )
     with _registry_lock(registry_dir):
-        created = False
-        if path.exists():
-            try:
-                existing = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ContractError(f"{path}: 已存在但无法解析（{exc}）；为保护历史记录不覆盖，请人工核查") from exc
-            if existing != layout:
-                raise ContractError(
-                    f"{path}: 该安装记录已存在且内容不同；登记不覆盖历史，"
-                    "条带移动/重贴/重印后请使用新的 installation_id"
-                )
-        else:
-            _atomic_write(path, _json_bytes(layout))
-            created = True
         index = rebuild_index(registry_dir)
         _atomic_write(registry_dir / INDEX_NAME, _json_bytes(index))
     return path, created, index
 
 
+def _record_files(registry_dir: Path) -> set[str]:
+    return {p.name for p in registry_dir.glob("*.json") if p.name != INDEX_NAME and not p.name.endswith(".tmp")}
+
+
 def load_registry(registry_dir: str | Path, *, refresh: bool = False) -> dict:
-    """读取登记表索引；``refresh=True`` 时由目录内文件重建（中断遗留的旧索引可据此修复）。"""
+    """读取登记表索引（派生缓存）。
+
+    ``refresh=True`` 时由目录内记录文件重建；索引与目录内记录文件集合不一致（其他进程
+    登记时被中断）也按记录文件重建后返回，不写回。记录文件才是事实来源。
+    """
     registry_dir = Path(registry_dir)
     index_path = registry_dir / INDEX_NAME
     if refresh or not index_path.exists():
@@ -512,6 +646,13 @@ def load_registry(registry_dir: str | Path, *, refresh: bool = False) -> dict:
     index = load_json_document(index_path, INDEX_NAME)
     if not isinstance(index, dict) or not isinstance(index.get("layouts"), list):
         raise ContractError(f"{index_path}: index.json 必须是含 layouts 数组的对象")
+    indexed = {e.get("path") for e in index["layouts"] if isinstance(e, dict)}
+    unreadable = index.get("unreadable", [])
+    if not isinstance(unreadable, list):
+        raise ContractError(f"{index_path}: index.json 的 unreadable 必须是数组")
+    indexed.update(unreadable)
+    if _record_files(registry_dir) != indexed:
+        return rebuild_index(registry_dir)
     return index
 
 

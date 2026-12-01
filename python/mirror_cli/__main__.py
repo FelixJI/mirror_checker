@@ -16,22 +16,19 @@ def _cmd_template(args: argparse.Namespace) -> int:
     import json
 
     from mirror_core import targets
+    from mirror_core.markers import builtin_family, load_codes_file
 
-    family = None
-    if args.codes_file:
-        from mirror_core.markers import load_codes_file
-
-        family = load_codes_file(args.codes_file)
+    if args.codes_file and args.family:
+        raise ContractError("--family 与 --codes-file 只能指定一个")
+    family = load_codes_file(args.codes_file) if args.codes_file else (builtin_family(args.family) if args.family else None)
     overrides = {}
     if args.page_size:
         overrides["page_size"] = args.page_size
     if args.tags_per_strip:
         overrides["tags_per_strip"] = args.tags_per_strip
-    if args.family:
-        overrides["family"] = args.family
     template = targets.build_template(args.preset, family=family, **overrides)
     paths = targets.write_template(template, args.output, svg=not args.no_svg)
-    # 回读校验：写出的 template.json 必须通过哈希核对，PDF 必须可解析
+    # 回读校验：写出的 template.json 必须通过语义校验，PDF 必须可解析
     targets.load_template(paths[0])
     print(f"条带模板已生成: {args.preset}（{template['title']}）")
     print(f"  页面: {template['page']['size']} 纵向，每段 {template['page']['segment_mm']:g} mm，标记边长 {template['strip']['tag_side_mm']:g} mm，间距 {template['strip']['pitch_mm']:g} mm")

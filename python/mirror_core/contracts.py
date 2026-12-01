@@ -139,7 +139,7 @@ def check_positive_int(value: object, field: str, where: str) -> int:
 
 
 #: 受限标识：用于拼接记录 ID 与文件路径，不允许路径分隔符、点号或空白。
-IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,40}$")
+IDENTIFIER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,40}\Z")
 
 
 def check_identifier(value: object, field: str, where: str) -> str:

@@ -124,12 +124,14 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
     T_C_L = T_L_C.inverse()
     cam_in_L = T_L_C.translation_m
     markers = []
+    all_pts_C: list[tuple[float, float, float]] = []
     strips_seen: dict[str, int] = {}
     strips_total = len(layout["strips"])
     for strip in layout["strips"]:
         for m in strip["markers"]:
             corners_L = [tuple(c) for c in m["corners_layout_m"]]
             pts_C = [T_C_L.apply_point(c) for c in corners_L]
+            all_pts_C.extend(pts_C)
             proj = [camera.project(p) for p in pts_C]
             center_L, normal_L = _marker_frame(corners_L)
             to_cam = [cam_in_L[i] - center_L[i] for i in range(3)]
@@ -141,6 +143,8 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
                 "strip_id": strip["strip_id"],
                 "distance_m": dist,
                 "incidence_deg": incidence,
+                # 投影面积比 = |cos 入射角|：对角线轴倾斜的“塌缩菱形”边长比仍接近 1，但面积比会明显下降
+                "area_ratio": abs(cos_inc),
                 "visible": False,
                 "inside_image": False,
                 "center_px": None,
@@ -158,7 +162,10 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
                     opts["border_px"] <= v <= camera.height_px - opts["border_px"] for _, v in proj
                 )
                 rec["inside_image"] = inside
-                rec["visible"] = inside and mn >= opts["min_tag_px"] * 0.5 and rec["foreshortening"] >= 0.2
+                # 可见 = 在画面内、像素够大，且边长比与投影面积比（入射角 < ~78°）都不过低
+                rec["visible"] = (
+                    inside and mn >= opts["min_tag_px"] * 0.5 and rec["foreshortening"] >= 0.2 and rec["area_ratio"] >= 0.2
+                )
             markers.append(rec)
             if rec["visible"]:
                 strips_seen[strip["strip_id"]] = strips_seen.get(strip["strip_id"], 0) + 1
@@ -187,12 +194,14 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
     big = [m for m in markers if m["visible"] and m["min_edge_px"] > 400]
     if big:
         issues.append({"code": "tag_very_large", "message": f"标记边长 > 400 px，条带整体视野可能不足", "hint": "略拉远或减少每站可见标记数"})
-    skew = [m for m in markers if m["visible"] and m["foreshortening"] < opts["min_foreshortening"]]
+    # 视角过斜：边长比（单轴压缩）与入射角（投影面积比）两条判据并用，
+    # 对角线轴倾斜的“塌缩菱形”边长比接近 1 但入射角很大，只看边长比会漏检
+    skew = [m for m in markers if m["visible"] and (m["foreshortening"] < opts["min_foreshortening"] or m["incidence_deg"] > opts["max_incidence_deg"])]
     if skew:
         issues.append(
             {
                 "code": "grazing_view",
-                "message": f"视角过斜（前缩比最小 {min(m['foreshortening'] for m in skew):.2f}，入射角最大 {max(m['incidence_deg'] for m in skew):.0f}°）",
+                "message": f"视角过斜（前缩比最小 {min(m['foreshortening'] for m in skew):.2f}，入射角最大 {max(m['incidence_deg'] for m in skew):.0f}° > {opts['max_incidence_deg']:g}°）",
                 "hint": "站位正对条带，避免边缘视角；平面位姿的某些分量会变得敏感",
             }
         )
@@ -213,14 +222,14 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
                 xs[s["strip_id"]] = sum(m["center_px"][0] for m in vis) / len(vis)
         if len(xs) >= 2 and abs(list(xs.values())[0] - list(xs.values())[1]) < 0.15 * camera.width_px:
             issues.append({"code": "small_lateral_baseline", "message": "两条条带在图中相距过近（<15% 画宽）", "hint": "横向基线不足，位姿对噪声敏感；增大条带间距或缩短距离"})
+    # 单站全见所有标记所需的最小工作距离：相机沿光轴后退 t 后每个角点需满足
+    # Z_i + t >= |X_i|·fx/(W/2 − border) 且 Z_i + t >= |Y_i|·fy/(H/2 − border)（横纵两轴、全部角点）。
+    # 以 L 原点沿光轴的深度表示，与相机当前距离无关，只取决于朝向与横向偏移。
     vis = [m for m in markers if m["visible"]]
-    required_distance = 0.0
-    for s in layout["strips"]:
-        for m in s["markers"]:
-            c = m["corners_layout_m"][0]
-            dx = abs(c[0] - cam_in_L[0])
-            required_distance = max(required_distance, dx / math.tan(math.radians(camera.hfov_deg) / 2))
-    required_distance += float(layout.get("template", {}).get("strip_width_mm", 40.0)) / 1000.0 / 2 / math.tan(math.radians(camera.hfov_deg) / 2)
+    half_w = max(camera.width_px / 2 - opts["border_px"], 1e-6)
+    half_h = max(camera.height_px / 2 - opts["border_px"], 1e-6)
+    need = [max(abs(p[0]) * camera.fx_px / half_w, abs(p[1]) * camera.fy_px / half_h) - p[2] for p in all_pts_C]
+    required_distance = max(0.0, T_C_L.apply_point((0.0, 0.0, 0.0))[2] + max(need)) if need else 0.0
 
     status = STATUS_OK
     if any(i["code"] in ("single_side_only", "no_tag_visible") for i in issues) or not vis:
@@ -246,6 +255,7 @@ def _options(options: dict | None) -> dict:
     opts = {
         "min_tag_px": DEFAULT_MIN_TAG_PX,
         "min_foreshortening": DEFAULT_MIN_FORESHORTENING,
+        "max_incidence_deg": DEFAULT_MAX_INCIDENCE_DEG,
         "min_tags_per_strip": 2,
         "border_px": None,
     }
@@ -325,6 +335,7 @@ def evaluate_path(
             "min_foreshortening": opts["min_foreshortening"],
             "min_tags_per_strip": opts["min_tags_per_strip"],
             "border_px": opts["border_px"],
+            "max_incidence_deg": opts["max_incidence_deg"],
         },
         "summary": {
             "stations": len(results),

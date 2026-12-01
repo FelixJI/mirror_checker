@@ -43,7 +43,7 @@ python -m mirror_cli template --preset bench_A --output out/bench_A [--page-size
 | 预设 | 纸张 | 每段 | 条带宽 | 标记边长 | 间距 | 端余量 | 标记数/条 | 条长 | 页数/条 | 两条中線标称间距 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `bench_A` | A4 纵向 | 240 | 40 | 30 | 60 | 15 | 7 | 420 | 2 | 200 |
-| `channel_B` | A4 纵向 | 240 | 40 | 30 | 60 | 15 | 19 | 1170 | 5 | 200 |
+| `channel_B` | A4 纵向 | 240 | 40 | 30 | 60 | 15 | 19 | 1140 | 5 | 200 |
 
 A3 时每段 360 mm。接缝只会落在两枚标记之间的空隙（`paginate()` 校验，否则报错）。
 
@@ -119,7 +119,7 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
 ```
 
 可选：`strips[i].pose.T_L_S`（from `S_<ID>`→`L`）直接给出条带实测位姿，用于表达非共面条带；
-`strips[i].tags.<tag_id>.horizontal_m/vertical_m` 逐枚覆盖边长。
+`strips[i].tags.<tag_id>.horizontal_m/vertical_m` 逐枚覆盖边长（未覆盖的轴沿用该条带的记录）。
 
 ## 4. 布局版本化与登记表
 
@@ -129,18 +129,29 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
 
 - **幂等**：同一安装记录、内容一致的重试不会重写文件（CLI 提示“幂等”）。
 - **不覆盖历史**：同一 `installation_id` 但内容不同（条带被移动、重贴、重印后复用了旧标识）
-  直接拒绝；必须换新的 `installation_id` 登记为新 `layout_id`，旧版本保留。
-- **索引是派生缓存**：`index.json` 每次登记都由目录内的记录文件重建，损坏或中断后
-  `load_registry(refresh=True)` 可修复；无法解析的文件列入 `unreadable` 而不被删除。
-- **并发/中断安全**：登记在 `index.lock`（`O_EXCL` 创建）下串行化，记录与索引都先写
-  `.tmp` 再 `os.replace`；持锁进程消失后锁超过 60 s 视为陈旧自动清理，等待超过 10 s
-  报契约错误。
+  直接拒绝；必须换新的 `installation_id` 登记为新 `layout_id`，旧版本保留。记录文件以
+  “不可替换”方式发布（Windows `os.rename`、POSIX `os.link`、后备 `O_EXCL` 创建），目标已存在时
+  任何情况下都不会被覆盖，即使是无法解析的旧文件也只报错不动它。
+- **索引是派生缓存**：`index.json` 在锁内由目录内的记录文件重建并原子写入。若记录文件集合与
+  索引不一致（例如进程在发布记录后、刷新索引前被中断），`load_registry` 直接按记录文件返回
+  结果而不写回；索引损坏则报错，`load_registry(refresh=True)` 重建；无法解析的记录列入
+  `unreadable` 而不被删除。
+- **并发/中断安全**：索引刷新由操作系统在常驻的 `index.lock` 上加锁串行化（Windows
+  `msvcrt.locking`、POSIX `fcntl.flock`）。锁文件是 0 字节、始终存在、**不按时间清理**：锁随持锁
+  进程结束由系统自动释放，因此既没有“陈旧锁”也没有误删活锁的风险；同进程内另一线程/句柄同样
+  会被阻塞。等待超过 10 s 报契约错误，此时记录本身已安全发布，重试 `register`（幂等）或
+  `load_registry(refresh=True)` 即可补齐索引。中断留下的 `*.tmp` 文件无害，可手动删除。
 - `check` 命令重新校验文档与 `layout_id`（必须等于 `layout_name--installation.installation_id`，
   标识模式不符或被篡改会被拒绝）。
 - 与模板的绑定：`template.template_id/template_version` 必须与测量一致，`template.nominal`
   保留标称尺寸供核对。
-- 打印缩放关于条带顶端均匀作用；接缝实测边距与标称之差累计作用于接缝以下的标记。
-- L 系：两条顶端中点连线的中点为原点，x 向右、y 向上、z 朝相机；角点顺序 TL, TR, BR, BL。
+- 打印缩放关于条带顶端均匀作用；接缝修正 = 实测边距 −（按打印缩放后的两枚标记中心距 −
+  两枚标记实测/标称边长之半的和），只累计作用于接缝以下的标记，因此按比例完美打印时修正为 0。
+- `longitudinal_origin_offset_m`（右条顶端相对左条顶端的高差 δ，向上为正）按差动方式进入几何：
+  左条整体 −δ/2、右条整体 +δ/2，于是 L 原点始终是两条顶端中点连线的中点，与操作者量 δ 的方式一致；
+  只贴一条时忽略。`strip_relations` 保留实测值。
+- L 系：两条顶端中点连线的中点为原点，x 向右、y 向上、z 朝相机；角点顺序 TL, TR, BR, BL
+  （`corners_layout_mm` 与 `corners_layout_m` 一致）。
 - `strip_relations` 由位姿派生；只有两条位姿都是实测时相对量才标为实测，否则 `"unknown"`。
 - `coplanar_assumption` 来自操作者的 `coplanarity`：`checked_coplanar`→true、`not_coplanar`→false、否则 `"unknown"`。
 
@@ -155,9 +166,17 @@ python -m mirror_cli visibility --layout L.json --camera camera.json --distance 
   `source`（`calibrated` | `estimated` | `nominal`）。针孔模型、不含畸变。
 - 缺省生成面向条带的横向扫描站位；`--path path.json`（`{"frame": "L"|"M", "stations": [{"station_id", "T"}]}`）
   给出实际路径，`frame: "M"` 时用布局的 `T_M_L` 转换。相机系 C：x 右、y 下、z 沿光轴向前。
-- 每站输出：可见条带、每枚标记的最小/最大边像素、前缩比、入射角、`required_distance_for_all_tags_m`，
-  以及两距离对焦提示（条带在 d、屏幕虚像约 2d，须同一对焦配置下都清晰）。
-- 状态：`ok`；`degraded`（标记 < 30 px、前缩比 < 0.5、两条太近、每条可见标记太少）；
+- 每站输出：可见条带、每枚标记的最小/最大边像素、前缩比（投影边长比）、入射角、面积比
+  `area_ratio`（投影面积 / 正对面积）、`required_distance_for_all_tags_m`，以及两距离对焦提示
+  （条带在 d、屏幕虚像约 2d，须同一对焦配置下都清晰）。
+- 标记“可见”需满足：全部角点在画面内（留边框）、最小边 ≥ 阈值的一半（15 px）、前缩比 ≥ 0.2 且
+  面积比 ≥ 0.2（相当于入射角 < ~78°）；介于该下限与 30 px / 0.5 之间的仍算可见但记为 `degraded`。
+- `required_distance_for_all_tags_m`：单站看到全部标记所需的最小工作距离，以 L 原点沿光轴的深度
+  表示——对每个角点取横、纵两轴的最远需求（`|X|·fx/(W/2−边框)`、`|Y|·fy/(H/2−边框)`），与相机
+  当前距离无关，只取决于朝向与横向偏移；长条由纵向决定。只要求标记可见，不要求纸边可见。
+- 状态：`ok`；`degraded`（标记 < 30 px、前缩比 < 0.5、两条太近、每条可见标记太少、`grazing_view`：
+  可见标记入射角 > `max_incidence_deg`（默认 60°，见 `thresholds`）——绕对角轴倾斜的“塌缩菱形”
+  边长比接近 1，只看前缩比会漏检）；
   `insufficient`（只剩单侧或无标记）。退出码 0 仅当全部站位 `ok`。
 - **估计/标称相机模型只作布局诊断**，报告带 `camera_model_is_estimate: true` 与免责声明；
   PR-06 标定后必须用实测模型重跑。

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +40,27 @@ def _meas(value, tool="steel ruler", err=0.0005):
     return {"measured": {"value": value, "tool": tool, "resolution_m": err, "error_estimate_m": err}}
 
 
+# 子进程：持锁 sleep（模拟慢写或崩溃的登记者）
+_LOCK_HOLDER_SNIPPET = """
+import sys, time
+from pathlib import Path
+from mirror_core import layout as L
+with L._registry_lock(Path(sys.argv[1])):
+    print("locked", flush=True)
+    time.sleep(float(sys.argv[2]))
+"""
+
+# 子进程：按给定的 installation_id 登记一个布局
+_REGISTER_SNIPPET = """
+import json, sys
+from pathlib import Path
+from mirror_core import layout as L, targets
+meas = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+meas["installation"]["installation_id"] = sys.argv[2]
+L.register_layout(L.build_layout(targets.build_template("bench_A"), meas), sys.argv[3])
+"""
+
+
 def _measurement(template: dict, installation_id: str = "inst-01") -> dict:
     return {
         "schema_version": SCHEMA_VERSION,
@@ -51,7 +74,7 @@ def _measurement(template: dict, installation_id: str = "inst-01") -> dict:
                 "tag_side": {"horizontal_m": _meas(0.0301, "caliper", 0.0002), "vertical_m": _meas(0.0299, "caliper", 0.0002)},
                 "seams": [{"seam_index": 1, "edge_gap_m": _meas(0.0315)}],
             },
-            {"strip_id": "right", "tag_side": {"horizontal_m": "unknown", "vertical_m": "unknown"}},
+            {"strip_id": "right", "tag_side": {"horizontal_m": "unknown", "vertical_m": "unknown"}, "tags": {"20": {"vertical_m": _meas(0.0311, "caliper", 0.0001)}}},
         ],
         "strip_relations": {
             "center_separation_m": _meas(0.2015, "tape", 0.001),
@@ -70,6 +93,16 @@ def _measurement(template: dict, installation_id: str = "inst-01") -> dict:
 
 
 class MarkerTests(unittest.TestCase):
+    def test_code_bits_are_msb_top_left_row_major(self) -> None:
+        from mirror_core.markers import code_bits
+
+        self.assertEqual(code_bits(1, 4)[3][3], 1)
+        self.assertEqual(sum(sum(r) for r in code_bits(1, 4)), 1)
+        self.assertEqual(code_bits(1 << 15, 4)[0][0], 1)
+        self.assertEqual(code_bits(0x8001, 4), [[1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 1]])
+        # 与 OpenCV bytesList 一致：第 2 行第 3 列（索引 6）对应位 1 << (15 - 6)
+        self.assertEqual(code_bits(1 << 9, 4)[1][2], 1)
+
     def test_builtin_tables_are_reproducible_and_rotation_safe(self) -> None:
         h5 = builtin_family("sofast16h5")
         h4 = builtin_family("sofast16h4")
@@ -136,6 +169,18 @@ class TargetTests(unittest.TestCase):
         self.assertEqual(len(ids), 38)
         self.assertEqual(len(set(ids)), 38)
         self.assertEqual(tpl["strips"][0]["page_count"], 5)
+        # 19 枚：2 × 15 mm 端距 + 30 mm 边长 + 18 × 60 mm 节距 = 1140 mm
+        self.assertEqual(tpl["strips"][0]["length_mm"], 1140.0)
+        # 角点顺序：左上、右上、右下、左下（L 系 y 向上；s 向下 → 左上 y 最大）
+        for strip in tpl["strips"]:
+            for mk in strip["markers"]:
+                c = mk["corners_layout_mm"]
+                self.assertEqual(c[0][0], c[3][0])
+                self.assertEqual(c[1][0], c[2][0])
+                self.assertGreater(c[0][1], c[3][1])
+                self.assertEqual(c[0][1], c[1][1])
+                self.assertEqual(c[2][1], c[3][1])
+        self.assertIn("角点顺序：左上、右上、右下、左下", tpl["layout_frame"]["description"])
 
     def test_paginate_rejects_seam_through_tag(self) -> None:
         with self.assertRaises(ContractError):
@@ -237,21 +282,78 @@ class LayoutTests(unittest.TestCase):
         self.assertAlmostEqual(c0[0][1], -(0.030 * 0.998) + 0.0299 / 2, places=5)
         self.assertAlmostEqual(c0[1][0] - c0[0][0], 0.0301, places=6)
         self.assertAlmostEqual(c0[2][1] - c0[1][1], -0.0299, places=6)
-        # 接缝 1 实测 31.5 mm（标称 30）→ 接缝以下标记整体下移 1.5 mm
+        # 角点顺序：左上、右上、右下、左下（y 向上）
+        self.assertEqual(c0[0][0], c0[3][0])
+        self.assertEqual(c0[1][0], c0[2][0])
+        self.assertGreater(c0[0][1], c0[2][1])
+        # 接缝 1 实测 31.5 mm；应有边距按缩放后中心与实测边长：60 mm × 0.998 − 29.9 mm = 29.98 mm
+        # → 接缝以下标记整体下移 1.52 mm
+        delta = 0.0315 - (0.060 * 0.998 - 0.0299)
+        self.assertAlmostEqual(delta, 0.00152, places=7)
         c6 = left["markers"][6]["corners_layout_m"]
-        self.assertAlmostEqual((c6[0][1] + c6[2][1]) / 2, -(0.390 * 0.998 + 0.0015), places=5)
+        self.assertAlmostEqual((c6[0][1] + c6[2][1]) / 2, -(0.390 * 0.998 + delta), places=6)
         # 右条未实测边长 → "unknown"，而不是模板默认值
-        self.assertEqual(right["markers"][0]["side_length_m"], "unknown")
-        self.assertEqual(left["markers"][0]["side_length_m"]["measured"]["value"], 0.030)
+        self.assertEqual(right["markers"][1]["side_length_m"], "unknown")
+        side0 = left["markers"][0]["side_length_m"]["measured"]
+        self.assertAlmostEqual(side0["value"], 0.030, places=6)
+        # 原始测量记录（工具/分辨率/误差估计）随派生均值一起保留
+        self.assertEqual(side0["horizontal"]["tool"], "caliper")
+        self.assertEqual(side0["vertical"]["error_estimate_m"], 0.0002)
+        self.assertEqual(side0["horizontal"]["resolution_m"], 0.0002)
+        self.assertEqual(side0["tool"], "caliper")
+        self.assertEqual(side0["error_estimate_m"], 0.0002)
+        # 右条条带级未实测但逐枚覆盖：覆盖值及其元数据保留，另一轴回到标称 × 缩放并标注非实测
+        side20 = right["markers"][0]["side_length_m"]["measured"]
+        self.assertAlmostEqual(side20["vertical_m"], 0.0311, places=6)
+        self.assertEqual(side20["vertical"]["tool"], "caliper")
+        self.assertEqual(side20["vertical"]["error_estimate_m"], 0.0001)
+        self.assertIn("非实测", side20["horizontal"]["source"])
+        self.assertAlmostEqual(side20["horizontal_m"], 0.030 * 1.002, places=7)
+        self.assertNotIn("tool", side20)
         # 右条中点 x = +间距/2，左条 −间距/2
         self.assertAlmostEqual(right["T_L_S"]["translation_m"][0], 0.2015 / 2)
         self.assertAlmostEqual(left["T_L_S"]["translation_m"][0], -0.2015 / 2)
+        # 纵向高差未实测 → 两条顶端等高、关系保持 "unknown"
+        self.assertEqual(left["T_L_S"]["translation_m"][1], 0.0)
+        self.assertEqual(lay["strip_relations"]["longitudinal_origin_offset_m"], "unknown")
         # 右条绕 x 轴倾斜 0.0175 rad → 标记角点有 z 分量
         self.assertTrue(any(abs(c[2]) > 1e-5 for c in right["markers"][0]["corners_layout_m"]))
         self.assertFalse(lay["strip_relations"]["coplanar_assumption"])
-        self.assertEqual(lay["strip_relations"]["longitudinal_origin_offset_m"], "unknown")
         self.assertIn("right.tag_side 未实测", " ".join(lay["measurement"]["assumptions"]))
         layout_mod.validate_layout_document(lay)
+
+    def test_perfectly_scaled_print_has_zero_seam_correction(self) -> None:
+        # 等比放大 1% 的打印：实测边长与边距都 = 标称 × 1.01 → 接缝修正量必须为 0
+        m = _measurement(self.tpl)
+        m["print_scale"] = {"x": _meas(1.01), "y": _meas(1.01)}
+        m["strip_relations"]["relative_tilt"] = "unknown"
+        for i in (0, 1):
+            m["strips"][i]["tag_side"] = {"horizontal_m": _meas(0.0303), "vertical_m": _meas(0.0303)}
+        m["strips"][0]["seams"] = [{"seam_index": 1, "edge_gap_m": _meas(0.0303)}]
+        lay = layout_mod.build_layout(self.tpl, m)
+        nominal = {mk["tag_id"]: mk["center_s_mm"] / 1000.0 for s in self.tpl["strips"] for mk in s["markers"]}
+        for strip in lay["strips"]:
+            for mk in strip["markers"]:
+                center_y = (mk["corners_layout_m"][0][1] + mk["corners_layout_m"][2][1]) / 2
+                self.assertAlmostEqual(center_y, -nominal[mk["tag_id"]] * 1.01, places=6)
+
+    def test_longitudinal_offset_enters_geometry_differentially(self) -> None:
+        m = copy.deepcopy(self.meas)
+        m["strip_relations"]["longitudinal_origin_offset_m"] = _meas(0.004)
+        m["strip_relations"]["relative_tilt"] = "unknown"
+        lay = layout_mod.build_layout(self.tpl, m)
+        left, right = lay["strips"]
+        # L 原点取两条顶端的中点：左条顶端 y=−2 mm、右条 +2 mm（右 − 左 = 4 mm）
+        self.assertAlmostEqual(left["T_L_S"]["translation_m"][1], -0.002, places=9)
+        self.assertAlmostEqual(right["T_L_S"]["translation_m"][1], 0.002, places=9)
+        self.assertAlmostEqual(lay["strip_relations"]["longitudinal_origin_offset_m"], 0.004, places=9)
+        self.assertNotIn("longitudinal_origin_offset 未知", " ".join(lay["measurement"]["assumptions"]))
+
+        def center_y(strip):
+            c = strip["markers"][0]["corners_layout_m"]
+            return (c[0][1] + c[2][1]) / 2
+
+        self.assertAlmostEqual(center_y(right) - center_y(left), 0.004, places=9)
 
     def test_schema_validation_with_jsonschema_if_available(self) -> None:
         try:
@@ -295,45 +397,100 @@ class LayoutTests(unittest.TestCase):
             with self.assertRaises(ContractError):
                 layout_mod.load_layout(layout_mod.write_json(Path(tmp) / "bad.json", bad))
 
+    def _start_lock_holder(self, tmp: str, env: dict, seconds: str):
+        proc = subprocess.Popen([sys.executable, "-c", _LOCK_HOLDER_SNIPPET, tmp, seconds], env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        line = proc.stdout.readline()
+        self.assertIn("locked", line)
+        return proc
+
+    @staticmethod
+    def _stop(proc: subprocess.Popen) -> None:
+        proc.wait(timeout=10)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
     def test_registry_index_is_derived_and_registration_is_concurrency_safe(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            layout_mod.register_layout(layout_mod.build_layout(self.tpl, self.meas), tmp)
-            # 索引只是派生缓存：损坏后按目录内记录重建
-            (Path(tmp) / "index.json").write_text("{broken", encoding="utf-8")
-            with self.assertRaises(ContractError):
-                layout_mod.load_registry(tmp)
-            self.assertEqual(len(layout_mod.load_registry(tmp, refresh=True)["layouts"]), 1)
-            # 持锁进程消失留下的陈旧锁 → 自动清理后继续
-            lock = Path(tmp) / layout_mod.LOCK_NAME
-            lock.write_text("", encoding="utf-8")
-            old = time.time() - 2 * layout_mod.LOCK_STALE_S
-            os.utime(lock, (old, old))
-            layout_mod.register_layout(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-02")), tmp)
-            self.assertFalse(lock.exists())
-            self.assertEqual(len(layout_mod.load_registry(tmp)["layouts"]), 2)
-            # 仍被持有的锁 → 等待超时后报契约错误，既有记录不受影响
-            lock.write_text("", encoding="utf-8")
-            with mock.patch.object(layout_mod, "LOCK_WAIT_S", 0.2):
-                with self.assertRaisesRegex(ContractError, "锁"):
-                    layout_mod.register_layout(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-03")), tmp)
-            lock.unlink()
-            self.assertEqual(len(layout_mod.load_registry(tmp)["layouts"]), 2)
-            # 并发登记不同安装记录：全部成功，索引一致，无临时文件/锁残留
-            results: list[str] = []
+        env = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "python"), PYTHONUTF8="1")
+        meas_path = Path(tempfile.mkdtemp()) / "meas.json"
+        meas_path.write_text(json.dumps(self.meas), encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                layout_mod.register_layout(layout_mod.build_layout(self.tpl, self.meas), tmp)
+                # 记录已发布但索引未刷新（其他进程被中断）→ load_registry 按记录文件自愈，不写回
+                layout_mod._publish_no_replace(Path(tmp) / "bench-A-01--inst-02.json", layout_mod._json_bytes(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-02"))))
+                stale = (Path(tmp) / "index.json").read_bytes()
+                self.assertEqual(len(layout_mod.load_registry(tmp)["layouts"]), 2)
+                self.assertEqual((Path(tmp) / "index.json").read_bytes(), stale)
+                layout_mod.register_layout(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-02")), tmp)
+                self.assertEqual(len(layout_mod.load_registry(tmp)["layouts"]), 2)
+                # 索引只是派生缓存：损坏后报错，可按目录内记录重建
+                (Path(tmp) / "index.json").write_text("{broken", encoding="utf-8")
+                with self.assertRaises(ContractError):
+                    layout_mod.load_registry(tmp)
+                self.assertEqual(len(layout_mod.load_registry(tmp, refresh=True)["layouts"]), 2)
+                layout_mod.register_layout(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-02")), tmp)
+                self.assertEqual(len(layout_mod.load_registry(tmp)["layouts"]), 2)
+                # 锁文件常驻；操作系统锁随持锁进程结束自动释放，不按计时删除
+                lock = Path(tmp) / layout_mod.LOCK_NAME
+                self.assertTrue(lock.exists())
+                # 持锁进程被杀 → 锁立即释放，登记继续（没有任何“陈旧锁”需要清理）
+                holder = self._start_lock_holder(tmp, env, "30")
+                holder.kill()
+                self._stop(holder)
+                t0 = time.monotonic()
+                _, created, _ = layout_mod.register_layout(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-03")), tmp)
+                self.assertTrue(created)
+                self.assertLess(time.monotonic() - t0, 5)
+                # 持锁进程仍在 → 等待超时给出契约错误，但记录已安全发布、索引未被改动
+                holder = self._start_lock_holder(tmp, env, "30")
+                index_before = (Path(tmp) / "index.json").read_bytes()
+                try:
+                    with mock.patch.object(layout_mod, "LOCK_WAIT_S", 0.3):
+                        with self.assertRaisesRegex(ContractError, "锁"):
+                            layout_mod.register_layout(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-04")), tmp)
+                finally:
+                    holder.kill()
+                    self._stop(holder)
+                self.assertTrue((Path(tmp) / "bench-A-01--inst-04.json").exists())
+                self.assertEqual((Path(tmp) / "index.json").read_bytes(), index_before)
+                # 重试：同一记录幂等（不重写），索引补齐
+                _, created, idx = layout_mod.register_layout(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-04")), tmp)
+                self.assertFalse(created)
+                self.assertEqual(len(idx["layouts"]), 4)
+                # 慢持锁者（1 s 后释放）→ 等待方在超时内拿到锁并成功
+                holder = self._start_lock_holder(tmp, env, "1")
+                _, created, idx = layout_mod.register_layout(layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-05")), tmp)
+                self.assertTrue(created)
+                self._stop(holder)
+                self.assertEqual(len(idx["layouts"]), 5)
+                # 跨进程并发登记不同安装记录：全部成功
+                procs = [subprocess.Popen([sys.executable, "-c", _REGISTER_SNIPPET, str(meas_path), f"inst-{i:02d}", tmp], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for i in range(10, 14)]
+                for p in procs:
+                    p.wait(timeout=60)
+                for p in procs:
+                    self.assertEqual(p.returncode, 0, p.stderr.read().decode("utf-8", "replace"))
+                for p in procs:
+                    self._stop(p)
+                # 线程并发登记：全部成功，索引一致，无临时文件残留（锁文件常驻属正常）
+                results: list[str] = []
 
-            def worker(i: int) -> None:
-                lay = layout_mod.build_layout(self.tpl, _measurement(self.tpl, f"inst-{i:02d}"))
-                results.append(layout_mod.register_layout(lay, tmp)[0].name)
+                def worker(i: int) -> None:
+                    lay = layout_mod.build_layout(self.tpl, _measurement(self.tpl, f"inst-{i:02d}"))
+                    results.append(layout_mod.register_layout(lay, tmp)[0].name)
 
-            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4, 10)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-            self.assertEqual(len(results), 6)
-            self.assertEqual(len(layout_mod.load_registry(tmp)["layouts"]), 8)
-            leftovers = [p.name for p in Path(tmp).iterdir() if p.name.endswith((".tmp", ".lock"))]
-            self.assertEqual(leftovers, [])
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(6, 10)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(len(results), 4)
+                self.assertEqual(len(layout_mod.load_registry(tmp)["layouts"]), 13)
+                leftovers = [p.name for p in Path(tmp).iterdir() if p.name.endswith(".tmp")]
+                self.assertEqual(leftovers, [])
+        finally:
+            meas_path.unlink(missing_ok=True)
+            meas_path.parent.rmdir()
 
     def test_rejects_mismatched_template_and_bad_values(self) -> None:
         wrong = _measurement(self.tpl)
@@ -392,8 +549,16 @@ class LayoutTests(unittest.TestCase):
 class VisibilityTests(unittest.TestCase):
     CAM = vis.CameraModel.from_mapping({"camera_id": "0", "source": "estimated", "width_px": 1920, "height_px": 1080, "hfov_deg": 60})
 
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
     def _layout(self) -> dict:
         return layout_mod.build_layout(targets.build_template("bench_A"), _measurement(targets.build_template("bench_A")))
+
+    def _nominal_layout(self, preset: str) -> dict:
+        tpl_file = targets.write_template(targets.build_template(preset), self.tmp / preset, svg=False)[0]
+        return vis.load_layout_for_visibility(tpl_file)
 
     def test_facing_transform_geometry(self) -> None:
         T = vis.facing_transform("C", "L", 0.1, 0.2, 0.5)
@@ -444,6 +609,41 @@ class VisibilityTests(unittest.TestCase):
         self.assertAlmostEqual(cam.hfov_deg, 60.0, delta=0.1)
         self.assertFalse(vis.evaluate_path(self._layout(), cam, vis.raster_stations(0, 0, 0.1, 0, 0.6))["camera_model_is_estimate"])
 
+    def test_required_distance_considers_both_axes_and_all_corners(self) -> None:
+        # 长条：纵向才是限制因素（19 枚、约 1.1 m），只看横向会把所需距离严重低估
+        long_layout = self._nominal_layout("channel_B")
+        st = vis.evaluate_station(long_layout, self.CAM, vis.facing_transform("C", "L", 0.0, 0.0, 0.6))
+        self.assertGreater(st["required_distance_for_all_tags_m"], 3.0)
+        # 与相机当前距离无关：退远后所需距离不变
+        st_far = vis.evaluate_station(long_layout, self.CAM, vis.facing_transform("C", "L", 0.0, 0.0, 3.0))
+        self.assertAlmostEqual(st_far["required_distance_for_all_tags_m"], st["required_distance_for_all_tags_m"], places=9)
+        # 短条：纵向（420 mm）而非横向决定所需距离
+        need_y = 0.405 * self.CAM.fy_px / (self.CAM.height_px / 2 - 8)
+        st = vis.evaluate_station(self._layout(), self.CAM, vis.facing_transform("C", "L", 0.0, 0.0, 0.6))
+        self.assertAlmostEqual(st["required_distance_for_all_tags_m"], need_y, delta=0.02)
+
+    def test_grazing_view_catches_diagonal_collapse(self) -> None:
+        # 标记绕对角轴 [1,1,0] 倾斜 75°：投影成“塌缩菱形”，边长比接近 1 但入射角很大
+        lay = self._layout()
+        R = rotation_from_axis_angle([1, 1, 0], math.radians(75.0))
+        for strip in lay["strips"]:
+            for m in strip["markers"]:
+                c = m["corners_layout_m"]
+                center = [sum(p[k] for p in c) / 4 for k in range(3)]
+                m["corners_layout_m"] = [[center[k] + sum(R[k][j] * (p[j] - center[j]) for j in range(3)) for k in range(3)] for p in c]
+        st = vis.evaluate_station(lay, self.CAM, vis.facing_transform("C", "L", 0.0, -0.2, 0.5))
+        visible = [m for m in st["markers"] if m["visible"]]
+        self.assertTrue(visible)
+        # 正对标记中心看：边长比接近 1（菱形），只有入射角判据能发现问题
+        center = [sum(p[k] for p in lay["strips"][0]["markers"][3]["corners_layout_m"]) / 4 for k in range(3)]
+        st = vis.evaluate_station(lay, self.CAM, vis.facing_transform("C", "L", center[0], center[1], 0.5))
+        central = [m for m in st["markers"] if m["visible"] and abs(m["center_px"][0] - self.CAM.width_px / 2) < 10 and abs(m["center_px"][1] - self.CAM.height_px / 2) < 10]
+        self.assertEqual([m["tag_id"] for m in central], [3])
+        self.assertGreater(central[0]["foreshortening"], 0.95)  # 边长比判据看不出问题
+        self.assertGreater(central[0]["incidence_deg"], 70)
+        self.assertLess(central[0]["area_ratio"], 0.3)
+        self.assertIn("grazing_view", {i["code"] for i in st["issues"]})
+
 
 class CliPr05Tests(unittest.TestCase):
     def test_template_register_check_visibility_chain(self) -> None:
@@ -455,12 +655,18 @@ class CliPr05Tests(unittest.TestCase):
                 r = subprocess.run([sys.executable, "-m", "mirror_cli", *args], cwd=REPO_ROOT, env=env, capture_output=True, text=True, encoding="utf-8")
                 return r
 
-            r = run("template", "--preset", "channel_B", "--output", str(tmp / "tpl"), "--no-svg")
+            r = run("template", "--preset", "channel_B", "--family", "sofast16h4", "--output", str(tmp / "tpl"), "--no-svg")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("template_id", r.stdout)
             self.assertNotIn("template_hash", r.stdout)
             self.assertTrue((tmp / "tpl" / "template.pdf").exists())
             tpl = targets.load_template(tmp / "tpl" / "template.json")
+            self.assertEqual(tpl["marker_family"]["family"], "sofast16h4")
+            # --family 与 --codes-file 互斥；未知族名 → 契约错误而非 traceback
+            r = run("template", "--preset", "bench_A", "--family", "nope", "--output", str(tmp / "tpl2"), "--no-svg")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("标记族", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
             meas = _measurement(tpl)
             (tmp / "meas.json").write_text(json.dumps(meas, ensure_ascii=False, indent=2), encoding="utf-8")
             r = run("register", "--template", str(tmp / "tpl" / "template.json"), "--measurement", str(tmp / "meas.json"), "--output", str(tmp / "layouts"))
