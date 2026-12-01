@@ -46,6 +46,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,6 +56,7 @@ import org.mirrorchecker.probe.CameraReport
 import org.mirrorchecker.probe.CameraSnapshot
 import org.mirrorchecker.probe.ControlClassifier
 import org.mirrorchecker.probe.DiagnosticPattern
+import org.mirrorchecker.probe.DiagnosticSessionStore
 import org.mirrorchecker.probe.DisplaySnapshot
 import org.mirrorchecker.probe.PatternKind
 import org.mirrorchecker.probe.PreviewMirroring
@@ -62,6 +64,7 @@ import org.mirrorchecker.probe.ProbeReport
 import org.mirrorchecker.probe.SensorSummary
 import org.mirrorchecker.probe.StreamPlanner
 import org.mirrorchecker.probe.TrialResult
+import java.io.File
 import java.time.Instant
 
 /**
@@ -70,8 +73,11 @@ import java.time.Instant
  * 本应用只做诊断：不等待几何标定即可采样，也不输出任何定量镜面结论（§5.1）。
  */
 class MainActivity : ComponentActivity() {
+    internal val diagnosticSessions by lazy { DiagnosticSessionStore(File(filesDir, "diagnostic-sessions")) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch(Dispatchers.IO) { diagnosticSessions.recoverInterrupted() }
         setContent {
             MaterialTheme {
                 AppRoot(this)

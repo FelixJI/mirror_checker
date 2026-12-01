@@ -42,7 +42,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -60,14 +59,14 @@ import org.mirrorchecker.probe.ProbeReport
 import org.mirrorchecker.probe.StreamCandidate
 import org.mirrorchecker.probe.StreamPlanner
 import org.mirrorchecker.probe.TrialRequest
-import java.io.File
+import org.mirrorchecker.probe.finishAbortedCapture
 
 private data class CaptureSelection(val camera: CameraSnapshot, val stream: StreamCandidate)
 
 @Composable
 fun DiagnosticCaptureScreen(activity: MainActivity, onExit: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val store = remember { DiagnosticSessionStore(File(activity.filesDir, "diagnostic-sessions")) }
+    val store = activity.diagnosticSessions
     var granted by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
@@ -367,8 +366,11 @@ private fun FullscreenCapture(
             val currentTree = if (tree.isAlive) tree else window.decorView.viewTreeObserver
             currentTree.removeOnWindowFocusChangeListener(focusListener)
             surface.onSurfaceChanged = {}
-            if (result == null) withContext(NonCancellable + Dispatchers.IO) { attempt?.discard() }
         }
-        onFinish(result, status)
+        if (result == null) {
+            finishAbortedCapture(attempt) { onFinish(null, status) }
+        } else {
+            onFinish(result, status)
+        }
     }
 }

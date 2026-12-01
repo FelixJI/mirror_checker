@@ -1,16 +1,29 @@
 package org.mirrorchecker.probe
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.mirrorchecker.contracts.SessionPackage
 import java.nio.ByteBuffer
+import java.util.UUID
 import java.util.zip.ZipFile
 
 class DiagnosticCaptureTest {
@@ -53,6 +66,27 @@ class DiagnosticCaptureTest {
     }
 
     @Test
+    fun `取消协程仍会先清理暂存再回到原线程结束采集`() = runBlocking {
+        val root = directory.newFolder()
+        val attempt = begin(DiagnosticSessionStore(root))
+        val caller = Thread.currentThread()
+        var returned = false
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                finishAbortedCapture(attempt) {
+                    assertSame(caller, Thread.currentThread())
+                    assertTrue(root.listFiles().orEmpty().isEmpty())
+                    returned = true
+                }
+            }
+        }
+        job.cancelAndJoin()
+        assertTrue(returned)
+    }
+
+    @Test
     fun `中止与中断隔离重采，已提交组可在新进程重新读取`() {
         val root = directory.newFolder()
         val store = DiagnosticSessionStore(root)
@@ -69,10 +103,22 @@ class DiagnosticCaptureTest {
         complete.prepare()
         assertEquals(emptyList<DiagnosticSessionStore.Completed>(), store.completed())
         val saved = complete.publish()
-        begin(store).append(DiagnosticCaptureRecipe.patterns.first(), 1, 300_000_001, frame(999_000_000))
+        val active = begin(store)
+        active.append(DiagnosticCaptureRecipe.patterns.first(), 1, 300_000_001, frame(999_000_000))
+        val liveDirectory = root.listFiles().orEmpty().single { it.name.startsWith("collecting-") }
+        val orphan = root.resolve("collecting-${UUID.randomUUID()}").apply {
+            check(mkdir())
+            resolve("unfinished.bin").writeBytes(raw)
+        }
+        val unrelated = root.resolve("collecting-unrelated").apply { check(mkdir()) }
 
         val restarted = DiagnosticSessionStore(root)
+        restarted.recoverInterrupted()
+        assertTrue(liveDirectory.isDirectory)
+        assertTrue(unrelated.isDirectory)
+        assertFalse(orphan.exists())
         assertEquals(listOf(saved), restarted.completed())
+        active.discard()
         val archive = directory.newFile()
         archive.outputStream().use { restarted.writeZip(saved, it) }
         val parsed = SessionPackage.open(archive)
@@ -80,6 +126,11 @@ class DiagnosticCaptureTest {
         assertEquals(1, parsed.attemptCount)
         assertEquals(DiagnosticCaptureRecipe.patterns.size, parsed.totalFrames)
         ZipFile(archive).use { zip ->
+            val device = zip.getInputStream(zip.getEntry("device.json"))
+                .bufferedReader().use { Json.parseToJsonElement(it.readText()).jsonObject }
+            val stream = device.getValue("camera").jsonObject.getValue("stream").jsonObject
+            assertEquals(JsonNull, stream["fps"])
+            assertEquals(JsonPrimitive(30), stream["target_fps"])
             val frame = zip.entries().asSequence().first { it.name.endsWith("/frames/0.bin") }
             assertArrayEquals(raw, zip.getInputStream(frame).readBytes())
         }

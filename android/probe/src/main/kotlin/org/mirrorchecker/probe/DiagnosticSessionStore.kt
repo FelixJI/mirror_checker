@@ -16,13 +16,35 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.time.Instant
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-class DiagnosticSessionStore(private val root: File) {
+class DiagnosticSessionStore(root: File) {
+    private val root = root.absoluteFile.normalize()
+
+    // Android 的 Activity 重建与目录回收可能和采集并行，活跃暂存在进程内共享。
+    private companion object {
+        val pendingLock = Any()
+        val activePending = mutableSetOf<File>()
+        val pendingName = Regex("collecting-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+    }
+
+    fun recoverInterrupted() {
+        synchronized(pendingLock) {
+            root.listFiles().orEmpty().forEach { directory ->
+                if (pendingName.matches(directory.name) && directory !in activePending &&
+                    Files.isDirectory(directory.toPath(), NOFOLLOW_LINKS)
+                ) {
+                    directory.deleteRecursively()
+                }
+            }
+        }
+    }
+
     data class Completed(val id: String, val createdUtc: String) {
         val fileName: String get() = "mirror-diagnostic-$id.zip"
     }
@@ -47,15 +69,22 @@ class DiagnosticSessionStore(private val root: File) {
         val created = Instant.now().toString()
         val id = UUID.randomUUID().toString()
         val attemptId = UUID.randomUUID().toString()
-        check(root.isDirectory || root.mkdirs()) { "无法创建本地会话目录" }
-        val estimatedBytes = stream.size.area * DiagnosticCaptureRecipe.patterns.size + 1024 * 1024
-        check(root.usableSpace >= estimatedBytes) { "本地空间不足，本组至少需要 $estimatedBytes 字节" }
-        val pending = File(root, "collecting-$id")
-        check(pending.mkdir()) { "无法创建尝试目录" }
+        val pending = synchronized(pendingLock) {
+            check(root.isDirectory || root.mkdirs()) { "无法创建本地会话目录" }
+            val estimatedBytes = stream.size.area * DiagnosticCaptureRecipe.patterns.size + 1024 * 1024
+            check(root.usableSpace >= estimatedBytes) { "本地空间不足，本组至少需要 $estimatedBytes 字节" }
+            File(root, "collecting-$id").also {
+                check(it.mkdir()) { "无法创建尝试目录" }
+                activePending.add(it)
+            }
+        }
         try {
             return Attempt(root, pending, id, attemptId, created, deviceId, model, camera, stream, request, display, platform)
         } catch (error: Exception) {
-            pending.deleteRecursively()
+            synchronized(pendingLock) {
+                pending.deleteRecursively()
+                activePending.remove(pending)
+            }
             throw error
         }
     }
@@ -115,7 +144,7 @@ class DiagnosticSessionStore(private val root: File) {
         ))
         private val streamJson = JsonObject(stream.toJson() + mapOf(
             "format" to JsonPrimitive("YUV_420_888"),
-            "fps" to JsonPrimitive(stream.targetFps),
+            "fps" to JsonNull,
         ))
         private val config = buildJsonObject {
             put("camera_id", camera.cameraId)
@@ -280,12 +309,18 @@ class DiagnosticSessionStore(private val root: File) {
         /** 仅在最后一次检查显示与相机状态后发布；临时目录始终不能导出。 */
         fun publish(): Completed {
             check(prepared) { "只有完整预写入的组才能提交" }
-            Files.move(directory.toPath(), File(root, "session-$sessionId").toPath(), ATOMIC_MOVE)
+            synchronized(pendingLock) {
+                Files.move(directory.toPath(), File(root, "session-$sessionId").toPath(), ATOMIC_MOVE)
+                activePending.remove(directory)
+            }
             return Completed(sessionId, created)
         }
 
         fun discard() {
-            directory.deleteRecursively()
+            synchronized(pendingLock) {
+                directory.deleteRecursively()
+                activePending.remove(directory)
+            }
         }
 
         private fun writeJson(path: String, data: JsonObject) = write(path, JsonUtil.canonicalJson(data).encodeToByteArray())

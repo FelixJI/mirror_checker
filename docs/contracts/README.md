@@ -103,6 +103,9 @@ experiment.json                                人工操作记录
 
 - 未登记参考布局时使用 `layout={"present": false}`，省略 `layout.json`；已有布局继续使用 `layout_id` 和 `path`。
 - 未测量物理发光尺寸时使用 `device.display.effective_luminous={"present": false}`，仍记录实际 Surface 像素尺寸。
+- 单帧触发诊断采集的 `camera.stream.fps` 为 `null`。计划值用 `target_fps`（Hz），Camera2
+  请求范围用 `fps_range_min` 和 `fps_range_max`。相机提供的实际帧周期逐帧写入
+  `capture_result.frame_duration_ns`，用于查看设备当时的传感器状态。
 - 未指定请求曝光或相机未提供实际曝光时，对应 `exposure_time_ns` 使用 `null`。有值时仍使用纳秒字符串。
 - `calibration.present` 独立记录是否具备适用的几何标定，未标定时为 `false`。
 - 完整性、文件清单、配方绑定和序列校验仍然生效。诊断采集仅供设备与时序检查。

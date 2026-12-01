@@ -217,6 +217,20 @@ class SessionPackage private constructor(
             val stream = camera.requireObject("stream", "device.json: camera")
             stream.requirePositiveInt("width_px", "device.json: camera.stream")
             stream.requirePositiveInt("height_px", "device.json: camera.stream")
+            val streamWhere = "device.json: camera.stream"
+            if (stream["fps"] == JsonNull) {
+                if (session["support_status"] != JsonPrimitive("diagnostic")) {
+                    throw ContractException("$streamWhere: 仅诊断会话可声明 fps=null")
+                }
+                val target = stream.requirePositiveInt("target_fps", streamWhere)
+                val min = stream.requirePositiveInt("fps_range_min", streamWhere)
+                val max = stream.requirePositiveInt("fps_range_max", streamWhere)
+                if (target !in min..max) {
+                    throw ContractException("$streamWhere: target_fps 不在请求范围内")
+                }
+            } else if (stream.requireNumber("fps", streamWhere) <= 0) {
+                throw ContractException("$streamWhere: fps 必须为正数")
+            }
             val luminous = device.requireObject("display", Contracts.DEVICE_PATH)
                 .requireObject("effective_luminous", "device.json: display")
             if (luminous["present"] == JsonPrimitive(false)) {

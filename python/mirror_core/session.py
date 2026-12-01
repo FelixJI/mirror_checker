@@ -334,6 +334,16 @@ def _validate_device(session: dict[str, Any], entries: dict[str, bytes]) -> dict
         raise ContractError(f"{where}: camera.stream 必须是对象")
     check_positive_int(stream.get("width_px"), "camera.stream.width_px", where)
     check_positive_int(stream.get("height_px"), "camera.stream.height_px", where)
+    if "fps" in stream and stream["fps"] is None:
+        if session.get("support_status") != "diagnostic":
+            raise ContractError(f"{where}: 仅诊断会话可声明 camera.stream.fps=null")
+        target = check_positive_int(stream.get("target_fps"), "camera.stream.target_fps", where)
+        min_fps = check_positive_int(stream.get("fps_range_min"), "camera.stream.fps_range_min", where)
+        max_fps = check_positive_int(stream.get("fps_range_max"), "camera.stream.fps_range_max", where)
+        if not min_fps <= target <= max_fps:
+            raise ContractError(f"{where}: camera.stream.target_fps 不在请求范围内")
+    elif check_number(stream.get("fps"), "camera.stream.fps", where) <= 0:
+        raise ContractError(f"{where}: camera.stream.fps 必须为正数")
 
     display = device.get("display")
     if not isinstance(display, dict):

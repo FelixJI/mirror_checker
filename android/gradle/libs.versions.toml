@@ -2,6 +2,7 @@
 [versions]
 kotlin = "2.0.21"
 kotlinx-serialization = "1.7.3"
+kotlinx-coroutines = "1.7.3"
 junit = "4.13.2"
 # PR-03：AGP/Compose 版本为无真机信息时的保守锁定，H03 首台平板报告后再确认
 agp = "8.7.3"
@@ -11,6 +12,7 @@ androidx-core = "1.13.1"
 androidx-lifecycle = "2.8.7"
 
 [libraries]
+kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "kotlinx-coroutines" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
 junit = { module = "junit:junit", version.ref = "junit" }
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "androidx-core" }

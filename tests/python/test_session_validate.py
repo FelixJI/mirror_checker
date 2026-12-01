@@ -36,6 +36,7 @@ class ValidSessionTests(unittest.TestCase):
         device = json.loads(entries["device.json"])
         recipe = json.loads(entries["recipe.json"])
         attempt = json.loads(entries[ATTEMPT_JSON])
+        device["camera"]["stream"].update(fps=None, target_fps=30, fps_range_min=15, fps_range_max=30)
         device["display"]["effective_luminous"] = {"present": False}
         device["device_config"]["display"] = device["display"]
         device["device_config_hash"] = canonical_sha256(device["device_config"])
@@ -62,7 +63,7 @@ class ValidSessionTests(unittest.TestCase):
             path = Path(tmp) / "session.zip"
             changes["session.json"] = canonical_json_bytes(session)
             path.write_bytes(rewrite(fixture_bytes(), changes))
-            with self.assertRaisesRegex(contracts.ContractError, "仅诊断会话"):
+            with self.assertRaisesRegex(contracts.ContractError, "仅诊断会话.*camera.stream.fps"):
                 SessionPackage.open(path)
             session["support_status"] = "diagnostic"
             changes["session.json"] = canonical_json_bytes(session)
@@ -70,6 +71,8 @@ class ValidSessionTests(unittest.TestCase):
             package = SessionPackage.open(path)
 
         self.assertEqual(package.summary()["support_status"], "diagnostic")
+        self.assertIsNone(package.device["camera"]["stream"]["fps"])
+        self.assertEqual(package.device["camera"]["stream"]["target_fps"], 30)
         self.assertIsNone(package.calibration_id)
         self.assertEqual(package.layout, {})
         self.assertEqual(package.total_frames, 18)
