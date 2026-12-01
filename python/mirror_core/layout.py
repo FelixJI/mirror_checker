@@ -27,6 +27,7 @@ from typing import Any
 
 from .contracts import SCHEMA_VERSION, PROVENANCES, ContractError, check_enum, check_identifier, check_number
 from .session import validate_layout_document
+from .targets import template_reference
 from .transforms import Transform, rotation_from_axis_angle
 
 MEASUREMENT_WHERE = "measurement.json"
@@ -85,6 +86,9 @@ def _side_record(side_in: dict, nominal_mm: float, scale_x: float, scale_y: floa
     v_in = _unknown_or_number(side_in.get("vertical_m"), f"{where}: tag_side.vertical_m")
     nominal_h = nominal_mm / 1000.0 * scale_x
     nominal_v = nominal_mm / 1000.0 * scale_y
+    for key, dimension in (("horizontal_m", h_in), ("vertical_m", v_in)):
+        if dimension is not None and dimension <= 0:
+            raise ContractError(f"{where}: tag_side.{key} 必须为正")
     if h_in is None and v_in is None:
         return nominal_h, nominal_v, UNKNOWN
 
@@ -96,7 +100,8 @@ def _side_record(side_in: dict, nominal_mm: float, scale_x: float, scale_y: floa
 
     h, rec_h = axis(h_in, nominal_h, "horizontal_m", "x")
     v, rec_v = axis(v_in, nominal_v, "vertical_m", "y")
-    measured: dict[str, Any] = {"value": (h + v) / 2, "horizontal_m": h, "vertical_m": v, "horizontal": rec_h, "vertical": rec_v}
+    measured_axes = [length for length in (h_in, v_in) if length is not None]
+    measured: dict[str, Any] = {"value": sum(measured_axes) / len(measured_axes), "horizontal_m": h, "vertical_m": v, "horizontal": rec_h, "vertical": rec_v}
     if h_in is not None and v_in is not None:
         if "tool" in rec_h and "tool" in rec_v:
             measured["tool"] = rec_h["tool"] if rec_h["tool"] == rec_v["tool"] else f"{rec_h['tool']} / {rec_v['tool']}"
@@ -118,6 +123,125 @@ def load_json_document(path: str | Path, where: str = "") -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _rotation_angle(rotation) -> float:
+    sine = math.hypot(rotation[2][1] - rotation[1][2], rotation[0][2] - rotation[2][0], rotation[1][0] - rotation[0][1])
+    cosine = sum(rotation[i][i] for i in range(3)) - 1
+    return math.atan2(sine, cosine)
+
+
+def _strip_poses(strips, template, relations, assumptions):
+    """在同一 L 系中求两条顶端的位置和姿态。显式位姿作为锚点。"""
+    ids = [s["strip_id"] for s in strips]
+    poses = {}
+    sources = {}
+    for s in strips:
+        sid = s["strip_id"]
+        if "pose" in s:
+            record = s["pose"]
+            pose = Transform.from_mapping(record.get("T_L_S") if isinstance(record, dict) else None, f"{sid}: pose.T_L_S")
+            if (pose.from_frame, pose.to_frame) != (f"S_{sid}".upper(), "L"):
+                raise ContractError(f"{sid}: pose.T_L_S 的 from/to 必须是 S_{sid.upper()} -> L")
+            poses[sid] = pose
+            sources[sid] = "measured_pose"
+    identity = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+    if len(ids) == 1:
+        sid = ids[0]
+        if sid not in poses:
+            poses[sid] = Transform.from_pose(f"S_{sid}".upper(), "L", identity, (0, 0, 0))
+            sources[sid] = "nominal"
+        return poses, sources, {"coplanar_assumption": UNKNOWN}
+    if len(ids) != 2:
+        raise ContractError("双条相对关系要求恰好两条有确定左右顺序的条带")
+    left, right = ids
+    sep_key, dy_key = "center_separation_m", "longitudinal_origin_offset_m"
+    sep = _unknown_or_number(relations.get(sep_key), sep_key)
+    dy = _unknown_or_number(relations.get(dy_key), dy_key)
+    if sep is not None and sep <= 0:
+        raise ContractError(f"{sep_key} 必须是正数")
+    tilt = relations.get("relative_tilt", UNKNOWN)
+    expected_rotation = Transform.from_pose("L", "L", identity, (0, 0, 0))
+    if tilt != UNKNOWN:
+        if not isinstance(tilt, dict):
+            raise ContractError("relative_tilt 必须包含 axis 与 angle_rad")
+        angle = check_number(tilt.get("angle_rad"), "angle_rad", "relative_tilt")
+        axis = tilt.get("axis", [1, 0, 0])
+        if not isinstance(axis, list) or len(axis) != 3:
+            raise ContractError("relative_tilt.axis 必须包含三个有限数值")
+        axis = [check_number(v, "axis", "relative_tilt") for v in axis]
+        for key in ("resolution_rad", "error_estimate_rad"):
+            if key in tilt:
+                check_number(tilt[key], key, "relative_tilt", minimum=0)
+        expected_rotation = Transform.from_pose("L", "L", rotation_from_axis_angle(axis, angle), (0, 0, 0))
+    coplanarity = relations.get("coplanarity", UNKNOWN)
+    if coplanarity not in (UNKNOWN, "checked_coplanar", "not_coplanar"):
+        raise ContractError("coplanarity 必须为 checked_coplanar、not_coplanar 或 unknown")
+
+    both_measured = len(poses) == 2
+    if not both_measured:
+        dx = sep if sep is not None else template["nominal_center_separation_mm"] / 1000
+        height = dy if dy is not None else 0.0
+        if sep is None:
+            assumptions.append("center_separation 未知：几何采用模板标称间距")
+        if dy is None:
+            assumptions.append("longitudinal_origin_offset 未知：两条顶端按等高处理")
+        if tilt == UNKNOWN:
+            assumptions.append("relative_tilt 未知：几何采用相同朝向（非实测）")
+        if not poses:
+            poses[left] = Transform.from_pose(f"S_{left}".upper(), "L", identity, (-dx / 2, -height / 2, 0))
+            sources[left] = "nominal_with_measured_relations"
+        anchor, missing, sign = (left, right, 1) if left in poses else (right, left, -1)
+        known = poses[anchor]
+        rel = expected_rotation if sign == 1 else expected_rotation.inverse()
+        r = rel.compose(known).rotation
+        x, y, z = known.translation_m
+        dz = 0.0
+        if coplanarity == "checked_coplanar":
+            nx, ny, nz = known.apply_vector((0, 0, 1))
+            if abs(nz) > 1e-10:
+                dz = -(nx * dx + ny * height) / nz
+        else:
+            assumptions.append("顶端沿 L.z 的间距未测：几何按零处理")
+        poses[missing] = Transform.from_pose(f"S_{missing}".upper(), "L", r, (x + sign * dx, y + sign * height, z + sign * dz))
+        sources[missing] = "nominal_with_measured_relations"
+
+    pl, pr = poses[left], poses[right]
+    delta = tuple(b - a for a, b in zip(pl.translation_m, pr.translation_m))
+    if delta[0] <= 0:
+        raise ContractError("显式位姿与模板的条带左右顺序冲突")
+    # 在 L 系表达从左条朝向旋转到右条朝向的旋转，不依赖条带输入顺序。
+    rl = Transform.from_pose("L", "L", pl.rotation, (0, 0, 0))
+    rr = Transform.from_pose("L", "L", pr.rotation, (0, 0, 0))
+    relative = rr.compose(rl.inverse())
+    if both_measured:
+        for key, measured, actual in ((sep_key, sep, delta[0]), (dy_key, dy, delta[1])):
+            if measured is not None:
+                tolerance = relations[key]["measured"].get("error_estimate_m", 0)
+                if abs(actual - measured) > tolerance + 1e-9:
+                    raise ContractError(f"{key} 与两条显式位姿冲突（{measured:g} / {actual:g} m）")
+        if tilt != UNKNOWN and _rotation_angle(relative.compose(expected_rotation.inverse()).rotation) > tilt.get("error_estimate_rad", 0) + 1e-9:
+            raise ContractError("relative_tilt 与两条显式位姿冲突")
+
+    nl = pl.apply_vector((0, 0, 1))
+    nr = pr.apply_vector((0, 0, 1))
+    parallel = min(math.dist(nl, nr), math.dist(nl, tuple(-v for v in nr))) < 1e-8
+    same_plane = parallel and abs(sum(n * d for n, d in zip(nl, delta))) < 1e-9
+    if coplanarity == "checked_coplanar" and not same_plane:
+        raise ContractError("checked_coplanar 与条带位姿或相对倾斜冲突")
+    if coplanarity == "not_coplanar" and (same_plane or (not both_measured and parallel)):
+        raise ContractError("not_coplanar 需要能表达非共面的实测位姿或倾角")
+
+    resolved = {
+        sep_key: relations.get(sep_key, UNKNOWN),
+        dy_key: delta[1] if both_measured or dy is not None else UNKNOWN,
+        "relative_tilt": tilt,
+        "coplanar_assumption": {"checked_coplanar": True, "not_coplanar": False}.get(coplanarity, UNKNOWN),
+    }
+    if both_measured:
+        resolved[sep_key] = {"measured": {"value": delta[0], "derived_from": "measured strip poses"}}
+        resolved["relative_tilt"] = {"angle_rad": _rotation_angle(relative.rotation), "rotation": [list(row) for row in relative.rotation], "source": "measured strip poses"}
+    return poses, sources, resolved
+
+
 def build_layout(template: dict, measurement: dict) -> dict:
     """根据 template.json 与实测记录生成 layout.json（含派生的 layout_id）。"""
     where = MEASUREMENT_WHERE
@@ -133,10 +257,11 @@ def build_layout(template: dict, measurement: dict) -> dict:
     tpl_ref = measurement["template"]
     if not isinstance(tpl_ref, dict):
         raise ContractError(f"{where}: template 必须是对象（template_id、template_version）")
-    for key in ("template_id", "template_version"):
-        if tpl_ref.get(key) != template.get(key):
+    reference = template_reference(template)
+    for key, expected in reference.items():
+        if tpl_ref.get(key) != expected:
             raise ContractError(
-                f"{where}: template.{key} 与模板不匹配（测量 {tpl_ref.get(key)!r}，模板 {template.get(key)!r}）；"
+                f"{where}: template.{key} 与打印模板引用不匹配或缺失；"
                 "重印或改动模板后必须按新模板重新测量"
             )
 
@@ -178,60 +303,14 @@ def build_layout(template: dict, measurement: dict) -> dict:
     relations_in = measurement.get("strip_relations", {})
     if not isinstance(relations_in, dict):
         raise ContractError(f"{where}: strip_relations 必须是对象")
-    sep_meas = _unknown_or_number(relations_in.get("center_separation_m"), f"{where}: strip_relations.center_separation_m")
-    offset_meas = _unknown_or_number(relations_in.get("longitudinal_origin_offset_m"), f"{where}: strip_relations.longitudinal_origin_offset_m")
-    tilt_in = relations_in.get("relative_tilt", UNKNOWN)
-    tilt_angle = None
-    tilt_axis = (1.0, 0.0, 0.0)
-    if tilt_in != UNKNOWN and tilt_in is not None:
-        if not isinstance(tilt_in, dict) or "angle_rad" not in tilt_in:
-            raise ContractError(f'{where}: relative_tilt 必须是 {{"axis": [..], "angle_rad": ..}} 或 "unknown"')
-        tilt_angle = check_number(tilt_in["angle_rad"], "relative_tilt.angle_rad", where)
-        tilt_axis = tilt_in.get("axis", [1.0, 0.0, 0.0])
-        if not isinstance(tilt_axis, list) or len(tilt_axis) != 3:
-            raise ContractError(f"{where}: relative_tilt.axis 必须是 3 个数值分量")
-    coplanarity = relations_in.get("coplanarity", UNKNOWN)
-    if coplanarity not in (UNKNOWN, "checked_coplanar", "not_coplanar"):
-        raise ContractError(f'{where}: coplanarity 必须是 "checked_coplanar"、"not_coplanar" 或 "unknown"')
-
-    nominal_sep_mm = float(template["nominal_center_separation_mm"])
-    sep_m = sep_meas if sep_meas is not None else nominal_sep_mm / 1000.0
-    if sep_meas is None:
-        assumptions.append("center_separation 未知：按模板标称间距处理（非实测）")
-
+    measured_strips = sorted(measured_strips, key=lambda strip: template_strips[strip["strip_id"]]["x_center_layout_mm"])
+    poses, pose_sources, relations_out = _strip_poses(measured_strips, template, relations_in, assumptions)
     strips_out = []
     for s in measured_strips:
         sid = s["strip_id"]
         sw = f"{where}: strips[{sid}]"
         tstrip = template_strips[sid]
-        x_nominal_mm = tstrip["x_center_layout_mm"]
-        # 标称位姿：中线位置；两条时左负右正；间距用实测值
-        if len(template_strips) >= 2 and x_nominal_mm != 0:
-            x_pose = (-sep_m / 2) if x_nominal_mm < 0 else (sep_m / 2)
-        else:
-            x_pose = 0.0
-        # 纵向高差 δ = 右条顶端 − 左条顶端：差分进入几何——L 原点取两条顶端的中点，
-        # 左条顶端 y = −δ/2、右条 y = +δ/2（与 layout_frame 描述一致）；单条或未实测时为 0
-        if offset_meas is not None and len(template_strips) >= 2 and x_nominal_mm != 0:
-            dy_pose = offset_meas / 2 if x_nominal_mm > 0 else -offset_meas / 2
-        else:
-            dy_pose = 0.0
-        if offset_meas is None and len(template_strips) >= 2 and x_nominal_mm > 0:
-            assumptions.append("longitudinal_origin_offset 未知：右条顶端按与左条等高处理（非实测）")
-        pose_in = s.get("pose")
-        if pose_in:
-            T_L_S = Transform.from_mapping(pose_in.get("T_L_S"), f"{sw}: pose.T_L_S")
-            if T_L_S.from_frame != f"S_{sid}".upper() or T_L_S.to_frame != "L":
-                raise ContractError(f"{sw}: pose.T_L_S 的 from/to 必须是 S_{sid.upper()} -> L")
-            pose_source = "measured_pose"
-        else:
-            R = rotation_from_axis_angle(tilt_axis, tilt_angle, f"{where}: relative_tilt.axis") if (tilt_angle and x_nominal_mm > 0) else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-            T_L_S = Transform.from_pose(f"S_{sid}".upper(), "L", R, (x_pose, dy_pose, 0.0))
-            pose_source = "nominal_with_measured_relations"
-            if tilt_angle and x_nominal_mm > 0:
-                assumptions.append("relative_tilt 仅作用于右条（相对左条）")
-        if sep_meas is None and len(template_strips) >= 2 and x_nominal_mm != 0:
-            assumptions.append(f"{sid}: 中线位置按标称间距处理（非实测）")
+        T_L_S = poses[sid]
 
         # 标记边长：条带级实测 + 逐枚覆盖；未实测的分量按标称边长 × 打印缩放处理（非实测）
         side_nominal_mm = float(template["strip"]["tag_side_mm"])
@@ -261,30 +340,33 @@ def build_layout(template: dict, measurement: dict) -> dict:
         seams_in = s.get("seams", [])
         if not isinstance(seams_in, list):
             raise ContractError(f"{sw}: seams 必须是数组")
-        measured_seam_ids = set()
+        gaps = {}
         for j, seam in enumerate(seams_in):
             seamw = f"{sw}: seams[{j}]"
-            if not isinstance(seam, dict) or isinstance(seam.get("seam_index"), bool) or not isinstance(seam.get("seam_index"), int):
+            if not isinstance(seam, dict) or type(seam.get("seam_index")) is not int:
                 raise ContractError(f"{seamw}: 必须是含整数 seam_index 的对象")
-            match = [t for t in tstrip["seams"] if t["seam_index"] == seam["seam_index"]]
-            if not match:
-                raise ContractError(f"{seamw}: seam_index={seam['seam_index']} 不在模板中（可用：{[t['seam_index'] for t in tstrip['seams']]}）")
-            tseam = match[0]
-            measured_seam_ids.add(seam["seam_index"])
-            gap = _measured_number(seam.get("edge_gap_m"), f"{seamw}: edge_gap_m")
-            # 应有边距按缩放后的标记中心与实际（实测/覆盖）边长计算，而不是标称值：
-            # 完美等比缩放的打印实测边距 = 标称边距 × scale，修正量应为 0
-            above, below = tseam["tag_above"], tseam["tag_below"]
-            expected = (center_s_mm[below] / 1000.0 * scale_y - sides[below][1] / 2) - (center_s_mm[above] / 1000.0 * scale_y + sides[above][1] / 2)
-            delta = gap - expected
-            for tag_id in seam_shift_m:
-                if tag_id >= tseam["tag_below"]:
-                    seam_shift_m[tag_id] += delta
-            tseam = dict(tseam)
-            tseam["measured_edge_gap_m"] = gap
+            index = seam["seam_index"]
+            if index in gaps:
+                raise ContractError(f"{seamw}: seam_index={index} 重复")
+            if index not in {row["seam_index"] for row in tstrip["seams"]}:
+                raise ContractError(f"{seamw}: seam_index={index} 不在模板中")
+            gaps[index] = parse_measurement_value(seam.get("edge_gap_m", UNKNOWN), f"{seamw}: edge_gap_m")
+        seams_out = []
         for tseam in tstrip["seams"]:
-            if tseam["seam_index"] not in measured_seam_ids:
-                assumptions.append(f"{sid} 接缝 {tseam['seam_index']} 未实测：按标称边距处理（非实测）")
+            index = tseam["seam_index"]
+            record = gaps.get(index, UNKNOWN)
+            seams_out.append({**tseam, "edge_gap_m": record})
+            if record == UNKNOWN:
+                assumptions.append(f"{sid} 接缝 {index} 未实测：按缩放后的标记位置处理")
+                continue
+            above, below = tseam["tag_above"], tseam["tag_below"]
+            expected = (center_s_mm[below] - center_s_mm[above]) / 1000 * scale_y - (sides[above][1] + sides[below][1]) / 2
+            gap = record["measured"]["value"]
+            if gap < 0:
+                raise ContractError(f"{sw}: 接缝 {index} 边距不能为负")
+            for tag_id in seam_shift_m:
+                if center_s_mm[tag_id] >= center_s_mm[below]:
+                    seam_shift_m[tag_id] += gap - expected
 
         markers_out = []
         for m in tstrip["markers"]:
@@ -300,39 +382,12 @@ def build_layout(template: dict, measurement: dict) -> dict:
             {
                 "strip_id": sid,
                 "T_L_S": T_L_S.to_mapping(),
-                "pose_source": pose_source,
+                "pose_source": pose_sources[sid],
+                **({"pose_measurement": s["pose"]} if "pose" in s else {}),
+                "seams": seams_out,
                 "markers": markers_out,
             }
         )
-
-    # 派生 strip_relations（按位姿计算，保留实测来源；标称值不冒充实测）
-    relations_out: dict[str, Any] = {"coplanar_assumption": UNKNOWN}
-    # 只有两条位姿都为实测时，相对量才算实测派生；否则保持 "unknown"
-    poses_measured = all(s["pose_source"] == "measured_pose" for s in strips_out)
-    if len(strips_out) >= 2:
-        left, right = strips_out[0], strips_out[1]
-        T_L_SL = Transform.from_mapping(left["T_L_S"], "T_L_SL")
-        T_L_SR = Transform.from_mapping(right["T_L_S"], "T_L_SR")
-        o_l, o_r = T_L_SL.translation_m, T_L_SR.translation_m
-        if sep_meas is not None:
-            relations_out["center_separation_m"] = {"measured": {"value": sep_meas, "source": "measured center_separation_m"}}
-        elif poses_measured:
-            relations_out["center_separation_m"] = {"measured": {"value": abs(o_r[0] - o_l[0]), "derived_from": "measured strip poses"}}
-        else:
-            relations_out["center_separation_m"] = UNKNOWN  # 标称间距只写在 assumptions
-        if offset_meas is not None:
-            relations_out["longitudinal_origin_offset_m"] = offset_meas
-        elif poses_measured:
-            relations_out["longitudinal_origin_offset_m"] = o_r[1] - o_l[1]
-        else:
-            relations_out["longitudinal_origin_offset_m"] = UNKNOWN
-        R_rel = tuple(tuple(sum(T_L_SR.rotation[i][k] * T_L_SL.rotation[j][k] for k in range(3)) for j in range(3)) for i in range(3))
-        trace = sum(R_rel[i][i] for i in range(3))
-        angle = math.acos(max(-1.0, min(1.0, (trace - 1) / 2)))
-        relations_out["relative_tilt"] = {"angle_rad": round(angle, 9), "source": "derived from strip poses"}
-        relations_out["coplanar_assumption"] = {"checked_coplanar": True, "not_coplanar": False}.get(coplanarity, UNKNOWN)
-    else:
-        relations_out["coplanar_assumption"] = UNKNOWN
 
     mirror_in = measurement["mirror_reference"]
     if not isinstance(mirror_in, dict):
@@ -345,7 +400,7 @@ def build_layout(template: dict, measurement: dict) -> dict:
         raise ContractError(f"{where}: mirror_reference.method 必须是非空字符串（说明参考关系如何得到）")
     glass = mirror_in.get("glass_thickness", UNKNOWN)
     if glass != UNKNOWN:
-        parse_measurement_value(glass, f"{where}: glass_thickness")
+        check_number(_measured_number(glass, f"{where}: glass_thickness"), "glass_thickness", where, minimum=0)
     unc = mirror_in.get("uncertainty", UNKNOWN)
     if unc != UNKNOWN and not isinstance(unc, dict):
         raise ContractError(f"{where}: mirror_reference.uncertainty 必须是对象或 \"unknown\"")
@@ -364,8 +419,7 @@ def build_layout(template: dict, measurement: dict) -> dict:
         "layout_id": layout_id_for(name, install_id),
         "layout_name": name,
         "template": {
-            "template_id": template["template_id"],
-            "template_version": template["template_version"],
+            **reference,
             # 可核对的语义字段：与每页页眉 "TEMPLATE <id> v<n>" 和页面上的标称尺寸对照
             "nominal": {
                 "page_size": template["page"]["size"],
@@ -384,11 +438,16 @@ def build_layout(template: dict, measurement: dict) -> dict:
             "grid_size": template["marker_family"]["grid_size"],
             "border_cells": template["marker_family"]["border_cells"],
         },
-        "layout_frame": template["layout_frame"],
+        "layout_frame": {
+            **template["layout_frame"],
+            **({"description": "由实测 T_L_S 确定的 L 系；x 向右、y 向上，z 朝相机。"} if any("pose" in s for s in measured_strips) else {}),
+        },
         "strips": strips_out,
         "strip_relations": relations_out,
-        "mirror_reference": {"T_M_L": T_M_L.to_mapping(), "method": method, "glass_thickness": glass, "uncertainty": unc},
+        "mirror_reference": {"T_M_L": T_M_L.to_mapping(), "method": method, "glass_thickness": glass["measured"]["value"] if glass != UNKNOWN else UNKNOWN, "uncertainty": unc},
         "measurement": {
+            "glass_thickness": glass,
+            "strip_relations": {key: relations_in.get(key, UNKNOWN) for key in ("center_separation_m", "longitudinal_origin_offset_m", "relative_tilt", "coplanarity")},
             "print_scale": {"x": scale.get("x", UNKNOWN), "y": scale.get("y", UNKNOWN)},
             "assumptions": assumptions,
             "notes": measurement.get("notes", []),
@@ -459,7 +518,7 @@ def _publish_no_replace(path: Path, data: bytes) -> bool:
     """以“目标已存在即失败”的原子操作发布记录文件，返回是否由本次创建。
 
     Windows 用 ``os.rename``（目标存在抛 FileExistsError）；POSIX 用 ``os.link``
-    再删临时文件；文件系统不支持硬链接时回退 ``O_CREAT | O_EXCL`` 直接写入。
+    再删临时文件；文件系统无法原子发布时直接报错。
     任何路径都不会覆盖已存在的记录。
     """
     if path.exists():
@@ -475,16 +534,7 @@ def _publish_no_replace(path: Path, data: bytes) -> bool:
         except FileExistsError:
             return False
         except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.EMLINK, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
-                raise
-            try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                return False
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
+            raise ContractError(f"{path}: 无法原子发布不可覆盖的记录，请检查目录权限或使用支持原子发布的文件系统（{exc}）") from exc
         return True
     finally:
         with contextlib.suppress(OSError):

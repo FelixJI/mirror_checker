@@ -48,17 +48,23 @@ class CameraModel:
         w = check_positive_int(doc.get("width_px"), "width_px", where)
         h = check_positive_int(doc.get("height_px"), "height_px", where)
         fx, fy, cx, cy = doc.get("fx_px"), doc.get("fy_px"), doc.get("cx_px"), doc.get("cy_px")
+        cx = w / 2 if cx is None else check_number(cx, "cx_px", where)
+        cy = h / 2 if cy is None else check_number(cy, "cy_px", where)
         if fx is None:
             hfov = check_number(doc.get("hfov_deg"), "hfov_deg（缺少 fx_px 时必须给出）", where, minimum=0)
-            fx = (w / 2) / math.tan(math.radians(hfov) / 2)
+            if hfov >= 180 or not 0 < cx < w:
+                raise ContractError(f"{where}: 从水平视场角反推焦距需要 0 < hfov_deg < 180 且主点在画宽内")
+            # atan(cx/fx) + atan((w-cx)/fx) = hfov。
+            b = w / math.tan(math.radians(hfov))
+            product = cx * (w - cx)
+            root = math.hypot(b, 2 * math.sqrt(product))
+            fx = (b + root) / 2 if b >= 0 else 2 * product / (root - b)
             fy = fy if fy is not None else fx
             note_hfov = f"由 hfov_deg={hfov:g} 推得 fx={fx:.1f}px；"
         else:
             note_hfov = ""
         fx = check_number(fx, "fx_px", where, minimum=0)
         fy = fx if fy is None else check_number(fy, "fy_px", where, minimum=0)
-        cx = w / 2 if cx is None else check_number(cx, "cx_px", where)
-        cy = h / 2 if cy is None else check_number(cy, "cy_px", where)
         source = doc.get("source", "estimated")
         if source not in ("calibrated", "estimated", "nominal"):
             raise ContractError(f'{where}: source 必须是 "calibrated"、"estimated" 或 "nominal"（实际 {source!r}）')
@@ -66,7 +72,7 @@ class CameraModel:
 
     @property
     def hfov_deg(self) -> float:
-        return math.degrees(2 * math.atan(self.width_px / 2 / self.fx_px))
+        return math.degrees(math.atan2(self.cx_px, self.fx_px) + math.atan2(self.width_px - self.cx_px, self.fx_px))
 
     def project(self, point_C):
         x, y, z = point_C
@@ -222,14 +228,8 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
                 xs[s["strip_id"]] = sum(m["center_px"][0] for m in vis) / len(vis)
         if len(xs) >= 2 and abs(list(xs.values())[0] - list(xs.values())[1]) < 0.15 * camera.width_px:
             issues.append({"code": "small_lateral_baseline", "message": "两条条带在图中相距过近（<15% 画宽）", "hint": "横向基线不足，位姿对噪声敏感；增大条带间距或缩短距离"})
-    # 单站全见所有标记所需的最小工作距离：相机沿光轴后退 t 后每个角点需满足
-    # Z_i + t >= |X_i|·fx/(W/2 − border) 且 Z_i + t >= |Y_i|·fy/(H/2 − border)（横纵两轴、全部角点）。
-    # 以 L 原点沿光轴的深度表示，与相机当前距离无关，只取决于朝向与横向偏移。
     vis = [m for m in markers if m["visible"]]
-    half_w = max(camera.width_px / 2 - opts["border_px"], 1e-6)
-    half_h = max(camera.height_px / 2 - opts["border_px"], 1e-6)
-    need = [max(abs(p[0]) * camera.fx_px / half_w, abs(p[1]) * camera.fy_px / half_h) - p[2] for p in all_pts_C]
-    required_distance = max(0.0, T_C_L.apply_point((0.0, 0.0, 0.0))[2] + max(need)) if need else 0.0
+    required_distance = _framing_distance(camera, all_pts_C, T_C_L.translation_m[2], opts["border_px"])
 
     status = STATUS_OK
     if any(i["code"] in ("single_side_only", "no_tag_visible") for i in issues) or not vis:
@@ -249,6 +249,29 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
         "required_distance_for_all_tags_m": required_distance,
         "issues": issues,
     }
+
+
+def _framing_distance(camera: CameraModel, corners_C: list, origin_depth: float, border: float) -> float | None:
+    """光轴平移后的 L 原点深度；偏心主点可能使可行区间有上界或为空。"""
+    if border < 0 or 2 * border >= min(camera.width_px, camera.height_px):
+        raise ContractError("border_px 必须保留非空画面")
+    lower, upper = -origin_depth, math.inf
+    for x, y, z in corners_C:
+        lower = max(lower, 1e-9 - z)
+        # 四条边各给出 margin * (z + 后退量) >= projected_offset。
+        for margin, projected_offset in (
+            (camera.cx_px - border, -camera.fx_px * x),
+            (camera.width_px - border - camera.cx_px, camera.fx_px * x),
+            (camera.cy_px - border, -camera.fy_px * y),
+            (camera.height_px - border - camera.cy_px, camera.fy_px * y),
+        ):
+            if margin > 0:
+                lower = max(lower, projected_offset / margin - z)
+            elif margin < 0:
+                upper = min(upper, projected_offset / margin - z)
+            elif projected_offset > 0:
+                return None
+    return origin_depth + lower if lower <= upper else None
 
 
 def _options(options: dict | None) -> dict:
@@ -318,6 +341,7 @@ def evaluate_path(
     counts = {s: sum(1 for r in results if r["status"] == s) for s in (STATUS_OK, STATUS_DEGRADED, STATUS_INSUFFICIENT)}
     overall = STATUS_INSUFFICIENT if counts[STATUS_INSUFFICIENT] else (STATUS_DEGRADED if counts[STATUS_DEGRADED] else STATUS_OK)
     worst_px = min((r["min_tag_px"] for r in results if r["min_tag_px"] is not None), default=None)
+    distances = [r["required_distance_for_all_tags_m"] for r in results]
     report = {
         "schema_version": layout["schema_version"],
         "layout_id": layout["layout_id"],
@@ -342,7 +366,7 @@ def evaluate_path(
             **counts,
             "status": overall,
             "worst_min_tag_px": worst_px,
-            "max_required_distance_for_all_tags_m": max(r["required_distance_for_all_tags_m"] for r in results),
+            "max_required_distance_for_all_tags_m": max(distances) if all(d is not None for d in distances) else None,
         },
         "stations": results,
     }
@@ -360,10 +384,12 @@ def summarize_lines(report: dict) -> list[str]:
     ]
     for st in report["stations"]:
         flag = "OK" if st["status"] == STATUS_OK else st["status"].upper()
+        distance = st["required_distance_for_all_tags_m"]
+        framing = f"全见需 ≥ {distance:.2f} m" if distance is not None else "沿当前光轴无全见距离"
         px = f"{st['min_tag_px']:.0f}px" if st["min_tag_px"] is not None else "无标记"
         lines.append(
             f"  [{flag}] {st['station_id']}: 条带 {','.join(st['strips_visible']) or '无'}，最小边长 {px}，"
-            f"全见需 ≥ {st['required_distance_for_all_tags_m']:.2f} m"
+            f"{framing}"
         )
         for issue in st["issues"]:
             lines.append(f"      - {issue['message']}；{issue['hint']}")

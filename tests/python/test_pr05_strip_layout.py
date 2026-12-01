@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import math
 import os
@@ -66,7 +67,7 @@ def _measurement(template: dict, installation_id: str = "inst-01") -> dict:
         "schema_version": SCHEMA_VERSION,
         "provenance": "device",
         "layout_name": "bench-A-01",
-        "template": {"template_id": template["template_id"], "template_version": template["template_version"]},
+        "template": targets.template_reference(template),
         "print_scale": {"x": _meas(1.002), "y": _meas(0.998)},
         "strips": [
             {
@@ -221,6 +222,15 @@ class TargetTests(unittest.TestCase):
             with self.assertRaises(ContractError):
                 targets.validate_template(broken)
 
+    def test_labels_after_white_marker_cells_are_printed_in_black(self) -> None:
+        pages = targets.draw_template_pages(targets.build_template("bench_A"))
+        for page in pages:
+            stream = targets.page_to_pdf_content(page).splitlines()
+            self.assertTrue(any(b"1 1 1 rg" in line for line in stream))
+            labels = [line for line in stream if b"Tj ET" in line]
+            self.assertTrue(any(b"ID " in line for line in labels))
+            self.assertTrue(all(line.startswith(b"0 0 0 rg BT ") for line in labels))
+
     def test_pdf_structure(self) -> None:
         tpl = targets.build_template("bench_A")
         data = (targets.write_pdf(targets.draw_template_pages(tpl)))
@@ -305,6 +315,7 @@ class LayoutTests(unittest.TestCase):
         # 右条条带级未实测但逐枚覆盖：覆盖值及其元数据保留，另一轴回到标称 × 缩放并标注非实测
         side20 = right["markers"][0]["side_length_m"]["measured"]
         self.assertAlmostEqual(side20["vertical_m"], 0.0311, places=6)
+        self.assertEqual(side20["value"], 0.0311)
         self.assertEqual(side20["vertical"]["tool"], "caliper")
         self.assertEqual(side20["vertical"]["error_estimate_m"], 0.0001)
         self.assertIn("非实测", side20["horizontal"]["source"])
@@ -327,6 +338,7 @@ class LayoutTests(unittest.TestCase):
         m = _measurement(self.tpl)
         m["print_scale"] = {"x": _meas(1.01), "y": _meas(1.01)}
         m["strip_relations"]["relative_tilt"] = "unknown"
+        m["strip_relations"]["coplanarity"] = "unknown"
         for i in (0, 1):
             m["strips"][i]["tag_side"] = {"horizontal_m": _meas(0.0303), "vertical_m": _meas(0.0303)}
         m["strips"][0]["seams"] = [{"seam_index": 1, "edge_gap_m": _meas(0.0303)}]
@@ -341,6 +353,7 @@ class LayoutTests(unittest.TestCase):
         m = copy.deepcopy(self.meas)
         m["strip_relations"]["longitudinal_origin_offset_m"] = _meas(0.004)
         m["strip_relations"]["relative_tilt"] = "unknown"
+        m["strip_relations"]["coplanarity"] = "unknown"
         lay = layout_mod.build_layout(self.tpl, m)
         left, right = lay["strips"]
         # L 原点取两条顶端的中点：左条顶端 y=−2 mm、右条 +2 mm（右 − 左 = 4 mm）
@@ -363,6 +376,8 @@ class LayoutTests(unittest.TestCase):
         schema = json.loads((REPO_ROOT / "schemas" / "session" / "layout.schema.json").read_text(encoding="utf-8"))
         lay = layout_mod.build_layout(self.tpl, self.meas)
         jsonschema.validate(lay, schema)
+        self.meas["mirror_reference"]["glass_thickness"] = _meas(0.005, "caliper")
+        jsonschema.validate(layout_mod.build_layout(self.tpl, self.meas), schema)
 
     def test_registry_separates_installations_and_is_idempotent(self) -> None:
         lay = layout_mod.build_layout(self.tpl, self.meas)
@@ -533,6 +548,99 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             layout_mod.build_layout(self.tpl, m)
 
+    def test_template_reference_binds_pages_seams_and_printed_codewords(self) -> None:
+        for alternate in (
+            targets.build_template("bench_A", page_size="A3"),
+            targets.build_template("bench_A", family=builtin_family("sofast16h4")),
+        ):
+            with self.assertRaisesRegex(ContractError, "template"):
+                layout_mod.build_layout(alternate, self.meas)
+        for key in ("pages", "seams"):
+            template = copy.deepcopy(self.tpl)
+            template["strips"][0][key][0]["page_index" if key == "pages" else "tag_below"] += 1
+            with self.assertRaisesRegex(ContractError, "template.strips"):
+                layout_mod.build_layout(template, self.meas)
+        template = copy.deepcopy(self.tpl)
+        template["marker_family"]["codes"][0] ^= 1
+        with self.assertRaisesRegex(ContractError, "marker_family"):
+            layout_mod.build_layout(template, self.meas)
+        with tempfile.TemporaryDirectory() as tmp:
+            targets.write_template(self.tpl, tmp, svg=False)
+            self.assertEqual(json.loads((Path(tmp) / "template-reference.json").read_text(encoding="utf-8")), self.meas["template"])
+
+    def test_measured_gaps_relations_and_glass_round_trip(self) -> None:
+        m = self.meas
+        m["strips"][1]["seams"] = [{"seam_index": 1, "edge_gap_m": "unknown"}]
+        m["strip_relations"]["longitudinal_origin_offset_m"] = _meas(0.004, "height gauge")
+        m["strip_relations"]["relative_tilt"].update(tool="inclinometer", error_estimate_rad=0.001, resolution_rad=0.0005)
+        glass = _meas(0.0042, "caliper")
+        m["mirror_reference"]["glass_thickness"] = glass
+        lay = layout_mod.build_layout(self.tpl, m)
+        self.assertEqual(lay["strips"][0]["seams"][0]["edge_gap_m"], m["strips"][0]["seams"][0]["edge_gap_m"])
+        self.assertEqual(lay["strips"][1]["seams"][0]["edge_gap_m"], "unknown")
+        self.assertEqual(lay["measurement"]["strip_relations"], m["strip_relations"])
+        self.assertEqual(lay["measurement"]["glass_thickness"], glass)
+        self.assertEqual(lay["mirror_reference"]["glass_thickness"], 0.0042)
+        with tempfile.TemporaryDirectory() as tmp:
+            file, _, _ = layout_mod.register_layout(lay, tmp)
+            m["strips"][0]["seams"][0]["edge_gap_m"]["measured"]["tool"] = "another ruler"
+            with self.assertRaisesRegex(ContractError, "不覆盖历史"):
+                layout_mod.register_layout(layout_mod.build_layout(self.tpl, m), tmp)
+            self.assertEqual(layout_mod.load_layout(file)["strips"][0]["seams"][0]["edge_gap_m"]["measured"]["tool"], "steel ruler")
+        m["strips"][0]["seams"] *= 2
+        with self.assertRaisesRegex(ContractError, "seam_index=1 重复"):
+            layout_mod.build_layout(self.tpl, m)
+
+    def test_pose_constraints_preserve_left_right_geometry_and_check_conflicts(self) -> None:
+        identity = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+        m = self.meas
+        rel = m["strip_relations"]
+        rel.update(longitudinal_origin_offset_m=_meas(0.004), relative_tilt="unknown", coplanarity="checked_coplanar")
+        for index, sid, x, y in ((0, "left", -0.1, 0.001), (1, "right", 0.1015, 0.005)):
+            m["strips"][index]["pose"] = {"T_L_S": Transform.from_pose("S_" + sid.upper(), "L", identity, (x, y, 0)).to_mapping()}
+            lay = layout_mod.build_layout(self.tpl, m)
+            left, right = lay["strips"]
+            self.assertAlmostEqual(left["T_L_S"]["translation_m"][1], 0.001)
+            self.assertAlmostEqual(right["T_L_S"]["translation_m"][1], 0.005)
+            self.assertAlmostEqual(lay["strip_relations"]["longitudinal_origin_offset_m"], 0.004)
+            def center(strip):
+                corners = strip["markers"][0]["corners_layout_m"]
+                return sum(c[1] for c in corners) / 4
+            self.assertAlmostEqual(center(right) - center(left), 0.004)
+            self.assertEqual(lay, layout_mod.build_layout(self.tpl, {**m, "strips": m["strips"][::-1]}))
+        for key, value in (("center_separation_m", _meas(0.21)), ("longitudinal_origin_offset_m", _meas(-0.004)),
+                           ("relative_tilt", {"angle_rad": 0.1, "axis": [0, 1, 0]}), ("coplanarity", "not_coplanar")):
+            with self.subTest(key=key), self.assertRaises(ContractError):
+                layout_mod.build_layout(self.tpl, {**m, "strip_relations": {**rel, key: value}})
+        del m["strips"][0]["pose"]
+        lay = layout_mod.build_layout(self.tpl, m)
+        self.assertAlmostEqual(lay["strips"][0]["T_L_S"]["translation_m"][1], 0.001)
+        del m["strips"][1]["pose"]
+        rel.update(relative_tilt={"axis": [1, 0, 0], "angle_rad": 0.1})
+        with self.assertRaisesRegex(ContractError, "checked_coplanar"):
+            layout_mod.build_layout(self.tpl, m)
+
+    def test_parallel_depth_difference_requires_measured_poses(self) -> None:
+        m = self.meas
+        rotation = rotation_from_axis_angle([0, 1, 0], 0.1)
+        m["strips"][0]["pose"] = {"T_L_S": Transform.from_pose("S_LEFT", "L", rotation, (-0.1, 0, 0)).to_mapping()}
+        m["strip_relations"].update(coplanarity="not_coplanar", relative_tilt="unknown")
+        with self.assertRaisesRegex(ContractError, "not_coplanar"):
+            layout_mod.build_layout(self.tpl, m)
+        m["strips"][1]["pose"] = {"T_L_S": Transform.from_pose("S_RIGHT", "L", rotation, (0.1015, 0, 0)).to_mapping()}
+        self.assertFalse(layout_mod.build_layout(self.tpl, m)["strip_relations"]["coplanar_assumption"])
+
+    def test_atomic_publish_unsupported_leaves_registry_retryable(self) -> None:
+        lay = layout_mod.build_layout(self.tpl, self.meas)
+        primitive = "rename" if os.name == "nt" else "link"
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(layout_mod.os, primitive, side_effect=OSError(errno.ENOTSUP, "unsupported")):
+                with self.assertRaisesRegex(ContractError, "原子发布"):
+                    layout_mod.register_layout(lay, tmp)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            self.assertTrue(layout_mod.register_layout(lay, tmp)[1])
+            self.assertFalse(layout_mod.register_layout(lay, tmp)[1])
+
     def test_transform_inverse_compose(self) -> None:
         T = Transform.from_pose("C", "L", rotation_from_axis_angle([0, 0, 1], 0.3), (0.1, -0.2, 0.5))
         p = (0.3, 0.4, 1.0)
@@ -621,6 +729,23 @@ class VisibilityTests(unittest.TestCase):
         need_y = 0.405 * self.CAM.fy_px / (self.CAM.height_px / 2 - 8)
         st = vis.evaluate_station(self._layout(), self.CAM, vis.facing_transform("C", "L", 0.0, 0.0, 0.6))
         self.assertAlmostEqual(st["required_distance_for_all_tags_m"], need_y, delta=0.02)
+
+    def test_offset_principal_point_uses_each_edge(self) -> None:
+        # 角点跨度 0.22 x 0.22 m。每次将一条边置于距主点 92 px 处。
+        corners = [[-0.11, 0.11, 0], [0.11, 0.11, 0], [0.11, -0.11, 0], [-0.11, -0.11, 0]]
+        layout = {"strips": [{"strip_id": "left", "markers": [{"tag_id": 0, "corners_layout_m": corners}]}]}
+        station = vis.facing_transform("C", "L", 0, 0, 0.2)
+        for cx, cy in ((900, 500), (100, 500), (500, 900), (500, 100)):
+            cam = vis.CameraModel(1000, 1000, 1000, 1000, cx, cy, "calibrated")
+            required = vis.evaluate_station(layout, cam, station)["required_distance_for_all_tags_m"]
+            self.assertAlmostEqual(required, 110 / 92)
+            pts = [cam.project((x, -y, required)) for x, y, _ in corners]
+            self.assertTrue(all(8 - 1e-9 <= v <= 992 + 1e-9 for pt in pts for v in pt))
+        for hfov in (60, 115):
+            cam = vis.CameraModel.from_mapping({"width_px": 1000, "height_px": 1000, "cx_px": 900, "hfov_deg": hfov})
+            self.assertAlmostEqual(cam.hfov_deg, hfov)
+        cam = vis.CameraModel(1000, 1000, 1000, 1000, 0, 500, "calibrated")
+        self.assertIsNone(vis.evaluate_station(layout, cam, station)["required_distance_for_all_tags_m"])
 
     def test_grazing_view_catches_diagonal_collapse(self) -> None:
         # 标记绕对角轴 [1,1,0] 倾斜 75°：投影成“塌缩菱形”，边长比接近 1 但入射角很大

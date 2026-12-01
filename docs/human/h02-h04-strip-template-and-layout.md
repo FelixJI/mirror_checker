@@ -47,7 +47,7 @@ python -m mirror_cli template --preset bench_A --output out/bench_A [--page-size
 
 A3 时每段 360 mm。接缝只会落在两枚标记之间的空隙（`paginate()` 校验，否则报错）。
 
-输出：`template.json`（身份为 `template_id` + `template_version`，回读时做**语义校验**：必需字段、
+输出包含 `template-reference.json`（附在测量表上的打印配置引用）、`template.json`（回读时校验必需字段、
 受限标识、标称尺寸、标签 ID 唯一且属于标记族码表；没有内容哈希）、`template.pdf`（矢量，
 Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘）。PDF 标签为 ASCII；
 图例对照：
@@ -79,18 +79,21 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
 **未知值写 `"unknown"`，不要填模板默认值**；未测项会在 `measurement.assumptions`
 中列出并进入误差分析。
 
-**与模板绑定**：`measurement.template` 填写所用模板的 `template_id` 与 `template_version`
-（即每页页眉 `TEMPLATE bench_A v1`），不一致会被拒绝；布局中的 `template.nominal` 保留
-模板的标称尺寸，便于与打印页核对。
+**绑定打印件。** 打印当天保存 PDF 和同批生成的 `template-reference.json`。
+对照纸面页号、标记 ID、族名及接缝，将这个引用文件的整个 JSON 对象放入测量表的
+`template` 字段。登记会逐项核对纸张、条带尺寸、每页标记与接缝、标记族定义以及实际打印的码字。
+旧测量表只有名称和版本时，请先核对原打印件与当时的模板再补全。已登记布局可继续读取。
 
 ### measurement.json 示例
+
+先把以下 JSON 保存为 `out/bench_A/measurement.json`，再运行示例下方的 PowerShell 命令填入模板引用。
 
 ```json
 {
   "schema_version": "1.0.0",
   "provenance": "device",
   "layout_name": "bench-A-01",
-  "template": {"template_id": "bench_A", "template_version": 1},
+  "template": {},
   "print_scale": {
     "x": {"measured": {"value": 1.002, "tool": "steel ruler", "resolution_m": 0.0005, "error_estimate_m": 0.0005}},
     "y": {"measured": {"value": 0.998, "tool": "steel ruler", "resolution_m": 0.0005, "error_estimate_m": 0.0005}}
@@ -118,8 +121,15 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
 }
 ```
 
-可选：`strips[i].pose.T_L_S`（from `S_<ID>`→`L`）直接给出条带实测位姿，用于表达非共面条带；
-`strips[i].tags.<tag_id>.horizontal_m/vertical_m` 逐枚覆盖边长（未覆盖的轴沿用该条带的记录）。
+```powershell
+$measurementFile = 'out/bench_A/measurement.json'
+$measurement = Get-Content -Raw $measurementFile | ConvertFrom-Json
+$measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' | ConvertFrom-Json
+[IO.File]::WriteAllText((Resolve-Path $measurementFile), ($measurement | ConvertTo-Json -Depth 64), [Text.UTF8Encoding]::new($false))
+```
+
+可选：`strips[i].pose.T_L_S`（from `S_<ID>`→`L`）直接给出条带实测位姿。已知玻璃厚度用与边长相同的米制测量对象录入；布局的 `mirror_reference.glass_thickness` 保留米数，`measurement.glass_thickness` 保留工具、分辨率及误差。
+`strips[i].tags.<tag_id>.horizontal_m/vertical_m` 逐枚覆盖边长（未覆盖的轴沿用该条带的记录）。标记边长汇总值取已测轴的平均值；单轴已测时仅取这一轴的读数。
 
 ## 4. 布局版本化与登记表
 
@@ -130,7 +140,7 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
 - **幂等**：同一安装记录、内容一致的重试不会重写文件（CLI 提示“幂等”）。
 - **不覆盖历史**：同一 `installation_id` 但内容不同（条带被移动、重贴、重印后复用了旧标识）
   直接拒绝；必须换新的 `installation_id` 登记为新 `layout_id`，旧版本保留。记录文件以
-  “不可替换”方式发布（Windows `os.rename`、POSIX `os.link`、后备 `O_EXCL` 创建），目标已存在时
+  “不可替换”方式发布（Windows `os.rename`、POSIX `os.link`；不支持时安全失败并可换用支持的文件系统），目标已存在时
   任何情况下都不会被覆盖，即使是无法解析的旧文件也只报错不动它。
 - **索引是派生缓存**：`index.json` 在锁内由目录内的记录文件重建并原子写入。若记录文件集合与
   索引不一致（例如进程在发布记录后、刷新索引前被中断），`load_registry` 直接按记录文件返回
@@ -143,17 +153,12 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
   `load_registry(refresh=True)` 即可补齐索引。中断留下的 `*.tmp` 文件无害，可手动删除。
 - `check` 命令重新校验文档与 `layout_id`（必须等于 `layout_name--installation.installation_id`，
   标识模式不符或被篡改会被拒绝）。
-- 与模板的绑定：`template.template_id/template_version` 必须与测量一致，`template.nominal`
-  保留标称尺寸供核对。
-- 打印缩放关于条带顶端均匀作用；接缝修正 = 实测边距 −（按打印缩放后的两枚标记中心距 −
-  两枚标记实测/标称边长之半的和），只累计作用于接缝以下的标记，因此按比例完美打印时修正为 0。
-- `longitudinal_origin_offset_m`（右条顶端相对左条顶端的高差 δ，向上为正）按差动方式进入几何：
-  左条整体 −δ/2、右条整体 +δ/2，于是 L 原点始终是两条顶端中点连线的中点，与操作者量 δ 的方式一致；
-  只贴一条时忽略。`strip_relations` 保留实测值。
-- L 系：两条顶端中点连线的中点为原点，x 向右、y 向上、z 朝相机；角点顺序 TL, TR, BR, BL
-  （`corners_layout_mm` 与 `corners_layout_m` 一致）。
-- `strip_relations` 由位姿派生；只有两条位姿都是实测时相对量才标为实测，否则 `"unknown"`。
-- `coplanar_assumption` 来自操作者的 `coplanarity`：`checked_coplanar`→true、`not_coplanar`→false、否则 `"unknown"`。
+- 布局 `template` 随记录保存本次打印配置。每条 `seams` 包含模板中每个接缝及其 `edge_gap_m` 测量对象或 `"unknown"`。重复接缝编号会报错。
+- 打印缩放关于条带顶端均匀作用。各接缝以下的标记累计修正量等于实测边距与预计边距之差。预计边距用缩放后的中心距减去相邻两枚标记各自的半边长。
+- 两条都未登记绝对位姿时，L 原点为两顶端中点，右减左的顶端高差 δ 分别给出左条 −δ/2、右条 +δ/2。L.x 向右、L.y 向上、L.z 朝相机，角点顺序为左上、右上、右下、左下。
+- 只测一个 `T_L_S` 时，以这个顶端为锚点，由横向间距和顶端高差求另一端。相对倾角以 L 系轴表达从左条到右条的旋转。左右按模板的横向位置确定，录入顺序任意。
+- 两个 `T_L_S` 都已测量时，角点与公布的相对几何由这两个位姿确定。同时给出独立测量时，间距、高差和旋转必须在所报 `error_estimate_m` 或 `error_estimate_rad` 内一致。未提供误差时仅容许浮点舍入差异。`measurement.strip_relations` 保存直接测量及其原始来源。无直接测量、也无双实测位姿时，对应相对量为 `"unknown"`。
+- `coplanarity` 可记录 `checked_coplanar`、`not_coplanar`、`unknown`。已知共面时两条顶端须在同一平面，法线须平行；已知不共面时请测出两条法线的夹角；平行但错面的情况须提供两侧实测位姿。
 
 ## 5. 路径可见性检查
 
@@ -172,8 +177,8 @@ python -m mirror_cli visibility --layout L.json --camera camera.json --distance 
 - 标记“可见”需满足：全部角点在画面内（留边框）、最小边 ≥ 阈值的一半（15 px）、前缩比 ≥ 0.2 且
   面积比 ≥ 0.2（相当于入射角 < ~78°）；介于该下限与 30 px / 0.5 之间的仍算可见但记为 `degraded`。
 - `required_distance_for_all_tags_m`：单站看到全部标记所需的最小工作距离，以 L 原点沿光轴的深度
-  表示——对每个角点取横、纵两轴的最远需求（`|X|·fx/(W/2−边框)`、`|Y|·fy/(H/2−边框)`），与相机
-  当前距离无关，只取决于朝向与横向偏移；长条由纵向决定。只要求标记可见，不要求纸边可见。
+  表示——对每个角点取横、纵两轴的最远需求（四条边的可用像素距离分别为 `cx−边框`、`W−边框−cx`、`cy−边框`、`H−边框−cy`），与相机
+  当前距离无关，只取决于朝向与横向偏移；长条由纵向决定。计算范围为标记角点；给定朝向下沿光轴无法使所有角点入画时返回 `null`。
 - 状态：`ok`；`degraded`（标记 < 30 px、前缩比 < 0.5、两条太近、每条可见标记太少、`grazing_view`：
   可见标记入射角 > `max_incidence_deg`（默认 60°，见 `thresholds`）——绕对角轴倾斜的“塌缩菱形”
   边长比接近 1，只看前缩比会漏检）；

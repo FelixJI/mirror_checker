@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -387,7 +388,7 @@ def page_to_pdf_content(page: Page) -> bytes:
             xp = (x * _PT) - shift
             yp = (page.height_mm - y) * _PT
             font = "/F2" if bold else "/F1"
-            out.append(f"BT {font} {size:g} Tf {xp:.3f} {yp:.3f} Td ({text}) Tj ET")
+            out.append(f"0 0 0 rg BT {font} {size:g} Tf {xp:.3f} {yp:.3f} Td ({text}) Tj ET")
     return ("\n".join(out) + "\n").encode("latin-1")
 
 
@@ -562,12 +563,42 @@ def _seam_line(page: Page, x0: float, x1: float, y: float, *, top_seam: bool, k:
         )
 
 
+def template_reference(template: dict) -> dict:
+    """打印时保存的测量表引用，可逐页核对纸张、标记、位图与接缝。"""
+    family = template["marker_family"]
+    ids = sorted(m["tag_id"] for strip in template["strips"] for m in strip["markers"])
+    return {
+        "template_id": template["template_id"],
+        "template_version": template["template_version"],
+        "page": dict(template["page"]),
+        "strip": dict(template["strip"]),
+        "nominal_center_separation_mm": template["nominal_center_separation_mm"],
+        "marker_family": {
+            **{key: family[key] for key in ("family", "detector", "boundary", "grid_size", "border_cells", "bit_layout")},
+            "printed_codes": {str(tag): family["codes"][tag] for tag in ids},
+        },
+        "strips": [
+            {
+                "strip_id": strip["strip_id"],
+                "x_center_layout_mm": strip["x_center_layout_mm"],
+                "pages": deepcopy(strip["pages"]),
+                "seams": deepcopy(strip["seams"]),
+                "markers": [{key: m[key] for key in ("tag_id", "center_s_mm", "page_index")} for m in strip["markers"]],
+            }
+            for strip in template["strips"]
+        ],
+    }
+
+
 def write_template(template: dict, out_dir: str | Path, *, svg: bool = True) -> list[Path]:
     """写出 template.json、template.pdf（多页）及可选的逐页 SVG，返回路径列表。"""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = [out_dir / "template.json", out_dir / "template.pdf"]
     paths[0].write_text(json.dumps(template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    reference_path = out_dir / "template-reference.json"
+    reference_path.write_text(json.dumps(template_reference(template), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    paths.append(reference_path)
     pages = draw_template_pages(template)
     paths[1].write_bytes(write_pdf(pages))
     if svg:
