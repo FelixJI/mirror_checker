@@ -73,7 +73,7 @@
       "type": "object",
       "required": ["exposure_time_ns"],
       "properties": {
-        "exposure_time_ns": { "$ref": "#/$defs/ns_timestamp" },
+        "exposure_time_ns": { "oneOf": [{ "$ref": "#/$defs/ns_timestamp" }, { "type": "null" }] },
         "sensor_sensitivity_iso": { "type": "number" },
         "ae_locked": { "type": "boolean" }
       }

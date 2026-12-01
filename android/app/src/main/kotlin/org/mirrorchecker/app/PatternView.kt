@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import org.mirrorchecker.probe.DiagnosticPattern
@@ -32,6 +33,12 @@ class PatternView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     var lastRenderedPatternId: String = ""
         private set
 
+    var lastPostedElapsedRealtimeNs: Long = 0
+        private set
+    var surfaceGeneration: Int = 0
+        private set
+    var onSurfaceChanged: () -> Unit = {}
+
     init {
         holder.addCallback(this)
     }
@@ -39,10 +46,18 @@ class PatternView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     override fun surfaceCreated(holder: SurfaceHolder) = Unit
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        surfaceGeneration++
+        onSurfaceChanged()
         render(width, height)
     }
 
-    override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceGeneration++
+        lastRenderedWidthPx = 0
+        lastRenderedHeightPx = 0
+        lastPostedElapsedRealtimeNs = 0
+        onSurfaceChanged()
+    }
 
     private fun renderIfReady() {
         val (width, height) = holder.surfaceFrame.let { it.width() to it.height() }
@@ -50,13 +65,16 @@ class PatternView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     }
 
     private fun render(width: Int, height: Int) {
-        if (holder.surface == null || !holder.surface.isValid) return
+        lastPostedElapsedRealtimeNs = 0
+        if (!holder.surface.isValid) return
         val luminance = PatternRenderer.renderRowMajor(pattern, width, height)
         val pixels = IntArray(luminance.size) { index ->
             val v = luminance[index].toInt() and 0xFF
             Color.rgb(v, v, v)
         }
-        val bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        val bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888).apply {
+            density = Bitmap.DENSITY_NONE
+        }
         val canvas: Canvas = holder.lockCanvas() ?: return
         try {
             // 1:1 绘制：位图尺寸即 Surface 尺寸，无缩放、无滤波
@@ -67,5 +85,6 @@ class PatternView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         lastRenderedWidthPx = width
         lastRenderedHeightPx = height
         lastRenderedPatternId = pattern.patternId
+        lastPostedElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
     }
 }

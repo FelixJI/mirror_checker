@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from mirror_core import contracts
+from mirror_core.canonical import canonical_json_bytes, canonical_sha256, hash_object_excluding
 from mirror_core.session import SessionPackage
 
 from .util import edit_json, fixture_bytes, read_entries, rewrite
@@ -27,6 +28,54 @@ class ValidSessionTests(unittest.TestCase):
         self.assertEqual(package.total_frames, 18)
         self.assertEqual(len(package.attempts), 1)
         self.assertEqual(package.session_id, "5f2c1a4e-8b3d-4c6a-9e0f-1a2b3c4d5e6f")
+
+
+    def test_diagnostic_can_record_missing_geometry_and_exposure(self):
+        entries = read_entries(fixture_bytes())
+        session = json.loads(entries["session.json"])
+        device = json.loads(entries["device.json"])
+        recipe = json.loads(entries["recipe.json"])
+        attempt = json.loads(entries[ATTEMPT_JSON])
+        device["camera"]["stream"].update(fps=None, target_fps=30, fps_range_min=15, fps_range_max=30)
+        device["display"]["effective_luminous"] = {"present": False}
+        device["device_config"]["display"] = device["display"]
+        device["device_config_hash"] = canonical_sha256(device["device_config"])
+        recipe["applicable_calibration_id"] = None
+        recipe["applicable_device_config_hash"] = device["device_config_hash"]
+        recipe["camera"]["exposure_time_ns"] = None
+        recipe["recipe_hash"] = hash_object_excluding(recipe, "recipe_hash")
+        attempt["calibration_id"] = None
+        attempt["device_config_hash"] = device["device_config_hash"]
+        attempt["recipe_hash"] = recipe["recipe_hash"]
+        attempt["frames"][0]["exposure_time_ns"] = None
+        session["device"]["config_hash"] = device["device_config_hash"]
+        session["recipe"]["recipe_hash"] = recipe["recipe_hash"]
+        session["calibration"] = {"present": False, "calibration_id": None}
+        session["layout"] = {"present": False}
+        changes = {
+            "device.json": canonical_json_bytes(device),
+            "recipe.json": canonical_json_bytes(recipe),
+            ATTEMPT_JSON: canonical_json_bytes(attempt),
+            "layout.json": None,
+            **{name: None for name in entries if name.startswith("calibration/")},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.zip"
+            changes["session.json"] = canonical_json_bytes(session)
+            path.write_bytes(rewrite(fixture_bytes(), changes))
+            with self.assertRaisesRegex(contracts.ContractError, "仅诊断会话.*camera.stream.fps"):
+                SessionPackage.open(path)
+            session["support_status"] = "diagnostic"
+            changes["session.json"] = canonical_json_bytes(session)
+            path.write_bytes(rewrite(fixture_bytes(), changes))
+            package = SessionPackage.open(path)
+
+        self.assertEqual(package.summary()["support_status"], "diagnostic")
+        self.assertIsNone(package.device["camera"]["stream"]["fps"])
+        self.assertEqual(package.device["camera"]["stream"]["target_fps"], 30)
+        self.assertIsNone(package.calibration_id)
+        self.assertEqual(package.layout, {})
+        self.assertEqual(package.total_frames, 18)
 
 
 class SessionValidationFailureTests(unittest.TestCase):

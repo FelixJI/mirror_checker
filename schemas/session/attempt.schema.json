@@ -61,7 +61,7 @@
             "$ref": "#/$defs/ns_timestamp",
             "description": "图像时间戳（首行曝光开始），与 SENSOR_TIMESTAMP 同源配对"
           },
-          "exposure_time_ns": { "$ref": "#/$defs/ns_timestamp" },
+          "exposure_time_ns": { "oneOf": [{ "$ref": "#/$defs/ns_timestamp" }, { "type": "null" }] },
           "timestamp_source": {
             "enum": ["REALTIME", "UNKNOWN"],
             "description": "REALTIME 与 UNKNOWN 的可比较范围不同，必须记录来源"

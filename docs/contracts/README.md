@@ -12,7 +12,7 @@
 session.json                                   清单、状态与引用
 device.json                                    设备能力与配置快照
 calibration/index.json (+ 条目文件)            本次使用的标定内容
-layout.json                                    条带标记布局与镜面参考关系
+layout.json                                    条带标记布局与镜面参考关系（诊断会话允许缺省）
 recipe.json                                    采集配方（不可变、带哈希）
 patches/<PID>/attempts/<AID>/attempt.json      一次尝试的绑定与逐帧元数据
 patches/<PID>/attempts/<AID>/frames/<N>.bin    无损帧数据（raw8）
@@ -98,6 +98,19 @@ experiment.json                                人工操作记录
 - 会话标记 `complete` 时，所有尝试必须 `complete` 且帧序列完整；
   未完整落盘的组不得标为 `complete`。
 - 中止后重采创建新 `attempt_id`；不得从两次尝试拼凑相移序列。
+
+显式标记为 `support_status=diagnostic` 的会话可独立登记下列缺项：
+
+- 未登记参考布局时使用 `layout={"present": false}`，省略 `layout.json`；已有布局继续使用 `layout_id` 和 `path`。
+- 未测量物理发光尺寸时使用 `device.display.effective_luminous={"present": false}`，仍记录实际 Surface 像素尺寸。
+- 单帧触发诊断采集的 `camera.stream.fps` 为 `null`。计划值用 `target_fps`（Hz），Camera2
+  请求范围用 `fps_range_min` 和 `fps_range_max`。相机提供的实际帧周期逐帧写入
+  `capture_result.frame_duration_ns`，用于查看设备当时的传感器状态。
+- 未指定请求曝光或相机未提供实际曝光时，对应 `exposure_time_ns` 使用 `null`。有值时仍使用纳秒字符串。
+- `calibration.present` 独立记录是否具备适用的几何标定，未标定时为 `false`。
+- 完整性、文件清单、配方绑定和序列校验仍然生效。诊断采集仅供设备与时序检查。
+
+已有 1.0.0 会话可继续读取。包含上述诊断缺项的包应使用支持该扩展的验证器。
 
 ## 5. 绑定与完整性
 
