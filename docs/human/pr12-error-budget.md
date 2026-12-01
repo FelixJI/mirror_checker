@@ -37,7 +37,7 @@
 | E01 | 逐帧相位噪声 | L1 | `frames/*.bin`（raw8）、`recipe.json.repeats` | 同一 attempt 内 `repeats>1` 的帧间差；或 H06-A 的逐像素相位标准差 |
 | E02 | 显示—曝光时序（混帧、抖动） | L1 | `attempt.json.frames[].exposure_time_ns / sensor_timestamp_ns / timestamp_source` | H03/H05 黑白切换与编码边缘检查；作为**门槛**处理，不按高斯传播 |
 | E03 | 组内微动 | L2 | `observations.json.stationarity.max_corner_motion_px`、`imu.segments` | H06 全部 attempt 的分布；像素→米用标签边长与距离换算 |
-| E04 | 标记定位位姿 | L3 | `observations.json.preliminary_pose`（`T_L_C`、`reprojection_error_px`、`assumptions`） | 同一站位重复 attempt 的 `T_L_C` 离散度；平面位姿歧义按 PR-05 预检记录 |
+| E04 | 标记定位位姿 | L3 | `observations.json.preliminary_pose`（`T_L_C`、`reprojection_error_px`、`assumptions`） | 各站相对于独立位姿基准的平移与旋转误差（m、rad）；平面位姿歧义按 PR-05 预检记录 |
 | E05 | 距离约束 | L3 | `DistanceOpticScreen`（M 原点到屏幕中心，§6.3 端点语义） | 尺具 3 次读数的标准差 + 分辨率 + 视差 |
 | E06 | 相机内参与畸变 | L4 | `calibration/index.json` 的 `camera_intrinsics` | 留出视角重投影残差；≥ 3 次独立标定的参数离散度 |
 | E07 | 屏幕物理映射 | L4 | `device.json.display.effective_luminous.width_m/height_m` | 检查线图案下实测 2 次，工具分辨率 |
@@ -58,7 +58,7 @@
 最低要求：
 
 - E01/E03：来自 H06-A 的 10 个 attempt，不得用更少样本估计标准差。
-- E04：每个站位 ≥ 2 个 attempt 的 `T_L_C` 平移与旋转离散度；`reprojection_error_px`
+- E04：各站实测 `T_L_C` 相对独立基准的平移（m）、小旋转（rad）分量及协方差或界限，注明坐标系与基准不确定度；同站 ≥ 2 个 attempt 的离散度用于识别组内噪声；`reprojection_error_px`
   只是辅助，平面位姿假设须从 `assumptions` 读出并记入 T-09。
 - E05：尺具分辨率、读数次数、视差估计；端点定义写入备注。
 - E06/E08：PR-06 解算的留出残差；重复标定 ≥ 3 次。只有一次标定时，σ 记「未知」，
@@ -121,9 +121,8 @@ res = solve.solve_from_observations(case, reference_plane=surface.reference_plan
   跨会话/跨日再加 `σ_L4²`。H06-A/B 直接给出前两项。
 - 以每站 k 个 attempt 的均值为统计单位时（H06-B 的 k = 2）：`Var(均值) = Var_fixed / k + σ_L3²`，
   反推 `σ_L3² = Var(均值) − Var_fixed / k`；不得把均值方差直接当作单个 attempt 的方差。
-  反推值 ≤ 0 属正常抽样结果：按协议 §2.3 记 `σ_L3 = 0（未检出）`，并填 95% 上界
-  `sqrt((r−1)·Var(均值)/χ²_{0.05, r−1})`（r = 重摆次数；r = 5 时因子 5.63，r = 9 时 2.93）；
-  Level 1 抽样用上界并注明「上界」。不得开方负数，不得把负值传入传播。
+  这些方差分别由 Mx、My 的输出换算为百分点²。T-02 记录各自开方后的经验 L3 标准差（百分点）；估计 ≤ 0 时记录未检出及实物协议 §2.3 的 95% 上界。
+- T-10 采用自下而上的物理传播形成 L3 预算：以独立测得的 E04 位姿输入（m、rad）、E05 距离输入（m）及其他已识别的站位输入联合传播，保留相关性，同一测量驱动多个参数时只扰动一次。另列其输出标准差与 T-02 的经验 L3 对照；经验值或上界均不作为输入乘敏感度，也不加入随机合计。物理输入缺失或实测与传播的差异无法解释时，标记未约束。
 - N 站平均：`Var(mean_N) = (σ_L1² + σ_L2² + σ_L3²) / N + σ_L4²` —— L4 **不随 N 缩小**。
 - 对单条链独立随机贡献可按方和根合成。系统偏差保留方向；仅知界限时传播上下界。标识输出为 SOFAST 本身、独立参考或两者差值。
 - H07 按格与方向计算 d = 100(M_SOFAST−M_ref)，两端均用百分点。构建真实差值区间时，将两链的有符号误差（估计值减真值）相减；若差值误差区间为 [l,h]，真实差值区间为 [d−h,d−l]。互换噪声、复装、独立相机与参考镜残差进入参考侧，按实物协议 §3.3 区分随机量和系统界限。SOFAST 的独立误差进入 SOFAST 侧。E16 不加入设备自身的重复性。
