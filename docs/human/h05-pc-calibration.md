@@ -10,19 +10,19 @@
 | 条目 | 来源 | 能给出 | 不能给出（会明示为缺失或 unknown） |
 | --- | --- | --- | --- |
 | `screen_mapping.json` | 实测有效发光尺寸 + device.json 的 Surface 像素 | 像素→米比例、每像素不确定度、遮挡区（米） | 未实测尺寸则**拒绝生成** |
-| `gray_response.json` | 黑/白/灰 solid 帧的有界像素 ROI | 各灰阶 ROI 均值、黑白端点、对比度、截止比例；≥6 级灰时给出 γ 拟合 | 3 级（黑/白/128）**不拟合 γ**；不做留出检查 |
+| `gray_response.json` | 黑/白/灰 solid 帧的有界像素 ROI | 各灰阶均值、端点、对比度、截止比例及逐行跳变。至少 6 级含黑白端点，亮度和曝光条件固定时拟合 γ | 自动模式、证据缺失或实际曝光/ISO 漂移时仅输出诊断统计 |
 | `display_exposure_timing.json` | 帧元数据（曝光、时间戳源、回调等待） | 实际曝光时间、回调域等待是否满足配方 | **不证明曝光落在稳定显示窗口**（记 `unknown`） |
 | `camera_intrinsics.json` / `screen_extrinsics.json` | 几何工具 `python -m mirror_core.calibration_geometry` | 原样转发，含逐姿态 fit/holdout 视图与独立距离核对 | 本工具不生成几何条目；缺则明示 |
 
 绑定关系只使用会话 `device.json` 既有的 `device_config_hash`，不另造哈希；标定档只对同一
 `device_config_hash` 的配置有效，旋转/分屏/窗口尺寸变化都会使其失效。`device_config_hash`
 **不覆盖**采集时的焦点、裁切与畸变校正状态——这三项由索引 `applicable_conditions.observed_camera`
-按帧记录（见 §2.5）。
+按帧记录（见 §2.5）。索引 `applicable_conditions.source_device` 复制原包的 `device_id`、型号和可用的 Android 版本、SDK 及固件标识。固件相同的多台平板可能具有相同标识，导入前须由操作者确认同一台实物设备。旧档缺设备或相机条件时会明示。即使是同一台平板，系统、亮度、实际曝光或几何条件变化也须复核。
 
 ## 1. 准备
 
 1. 电脑安装 Python 3.11+（仅标准库即可运行；运行测试套件需 `jsonschema`）。
-2. 取得已通过契约校验的诊断会话 ZIP（H03 §4），先在仓库根目录执行：
+2. 取得已通过契约校验的诊断会话 ZIP（H03 §4），会话及每次 attempt 均须为 `complete`。先在仓库根目录执行：
 
    ```powershell
    $env:PYTHONPATH='python'
@@ -54,9 +54,9 @@
 帧元数据里的 `surface_buffer_post_elapsed_realtime_ns` / `request_submit_elapsed_realtime_ns`
 属于应用回调时钟域（elapsedRealtimeNanos），`sensor_timestamp_ns` 属于传感器时间戳源
 （REALTIME/UNKNOWN）。**没有实测依据时保持 `clock_domain_relation_verified: false`**；
-只有做了明确的映射实测（例如同时记录 LED 闪烁在两域的时刻）才置 `true` 并填写 `method`。
-无论哪种情况，"曝光窗口内屏幕是否稳定发光"都记为 `unknown`——它需要黑白切换/混帧检查等
-独立证据，不能由回调时刻推出。
+仅当每帧时间戳源均声明 Android `REALTIME`，且操作者确认并记录核对方法，工具才利用它与 elapsedRealtimeNanos 的共同基准比较先后。任一帧为 `UNKNOWN` 时，布尔声明或文字说明均不启用跨域比较。缺少部分回调时，工具可报告已观察到的违例，不能据此宣布全序列达标。
+
+黑白序列可在 `gray_response.points[].frames[]` 中按 attempt 和 frame_index 定位原帧。逐帧的 `row_mean_range_y`、`max_adjacent_row_jump_y`、`max_jump_row_px` 记录 ROI 内行均值极差、最大相邻行跳变及跳变后首行的原图行号。照明不均也可造成跳变；统计仅覆盖该 ROI 与已采帧，曝光窗口内是否稳定保持 `unknown`。
 
 ### 2.4 measurement.json 模板
 
@@ -116,18 +116,18 @@
 **原样转发**，不改写、不补写任何字段。核对内容：
 
 - 顶层 `kind` 与文件一致、`schema_version`、`status`、`provenance`、`device_config_hash`；
-  `device_config_hash` 必须等于源会话的哈希（几何工具须基于同一原包的观测）；
+  `device_config_hash` 必须等于源会话的配置哈希。几何观测可来自同一台设备、同一配置下的不同会话。通过各视图的 `source` 追溯原帧，并人工核对焦点、裁切、系统与屏幕条件；
 - `provenance` 必须与会话一致；合成会话的条目只能是 `synthetic`，真机会话只能是 `preliminary`；
   声明 `validated` 的条目会被拒绝下发（资格由 PR-12 授予）；
 - `image_size_px` 必须等于会话相机流的宽高（分辨率不同的解算不能套用）；
 - `views[]` 每个姿态含 `pose_id`、`source`、`split`（`fit`/`holdout`）与 `rms_px`，`rms_px` 不得超过
-  条目自身的 `max_pose_rms_px`，**fit 与 holdout 两类视图都必须存在**（没有留出检查的外参不能转发）；
+  条目自身的 `max_pose_rms_px`，至少 3 个独立拟合姿态与 1 个留出姿态；
 - 内参：`camera_matrix_px` 为 `[[fx,0,cx],[0,fy,cy],[0,0,1]]`、主点在图像内、`pixel_origin` 为
   `top_left_pixel_corner`、`distortion_model` 为 `brown_conrady`、系数与 `distortion_order` 一一对应、
   `fixed_zero` 声明的系数确实为 0；
 - 外参：`T_C_D` 必须 `from_frame=D`、`to_frame=C`，旋转矩阵正交且行列式 +1；`width_m/height_m`
   必须与本次实测输入在 `error_estimate_m` 内一致（几何解算所用屏幕尺寸与本档实测记录不同则拒绝）；
-  每个镜面视图含单位法向的 `reference_plane`；`center_distance_error_m` 不超过独立距离核对的容差。
+  每个镜面视图含单位法向的 `reference_plane`。工具重算平移向量的模与独立 `distance_m` 的绝对差，核对 `center_distance_error_m` 和 `tolerance_m`。
 
 ## 4. 生成标定档
 
@@ -141,7 +141,7 @@ python -m mirror_cli calibrate path\to\session.zip --measurement measurement.jso
 - `--roi X0,Y0,X1,Y1`：临时覆盖 ROI（优先于 measurement.json 的 `roi_px`）。
 - `--geometry-dir DIR`：读取目录内的 `camera_intrinsics.json` 与 `screen_extrinsics.json`（两份都必须存在）。
 - `--camera-intrinsics FILE` / `--screen-extrinsics FILE`：显式指定单份文件（不能与 `--geometry-dir` 同用）。
-- `--report report.json`：另写 JSON 报告（索引 + 几何条目逐视图 fit/holdout、K、T_C_D 摘要 + 源会话 SHA-256）。
+- `--report report.json`：另写 JSON 报告，记录索引、几何条目 fit/holdout 与 K、T_C_D 摘要、源会话路径和 session_id。回溯帧使用原包既有清单。
 - `--require-geometry`：缺几何条目时退出码 1（ZIP 仍写出）。
 
 预期输出示例（合成范例包，1 级灰，无几何条目）：
@@ -155,7 +155,7 @@ python -m mirror_cli calibrate path\to\session.zip --measurement measurement.jso
   相机实际状态（18 帧 CaptureResult）: 焦点距离 待复核（全部 18 帧的 capture_result 都没有 focus_distance_diopters（相机未上报或采集端未写入））；畸变校正模式 待复核（…）；裁切区域 待复核（…）
           待复核字段未建立固定条件，不得视为已匹配；几何条目与灰度响应仅在焦点/裁切/校正固定时有效
   屏幕映射: 0.2000 m × 0.1350 m / 1280×800 px → 156.2 × 168.8 µm/px（±0.78 / ±1.25）
-  灰阶响应: 1 级 [127]，黑/白端点缺失，γ 未拟合（灰阶不足）；ROI [16,48)×[12,36)（operator）
+  灰阶响应: 1 级 [127]，黑/白端点缺失，γ 未拟合（详见条目原因）；ROI [16,48)×[12,36)（operator）
   时序: 曝光 5.00–5.00 ms；无回调等待记录；时钟域映射未验证；曝光窗口内屏幕稳定: unknown
   备注: 合成预标定档：条目状态 synthetic，不授予定量检测资格；缺少几何条目 camera_intrinsics, screen_extrinsics。
   安卓不可导入：provenance=synthetic，合成档案仅用于契约回归，不能套用到真机
@@ -176,7 +176,7 @@ python -m mirror_cli calibrate path\to\session.zip --measurement measurement.jso
    固定条件（自动对焦、相机不上报或旧采集端），几何条目不能视为在该配置下已验证，需按 §2.5 重采。
 4. `几何条目`：`holdout` 视图数必须 ≥1，留出 RMS 小于上限；`T_C_D` 的屏幕尺寸应与实测输入一致。
 5. `灰阶响应`：诊断 APK 的黑/白/128 只有 3 级，γ 不会拟合；要得到响应曲线需采集 ≥6 级灰
-   并做留出检查（见 §6）。若出现「黑端/白端可能截止」「ROI 未指定」等提示，按提示重测。
+   并保持设备固定亮度与配方一致。真实采集需选手动或 AE 锁定模式，每帧有对应 CaptureResult，实际曝光时间与 ISO 均固定。拟合结果记录上述条件，留出检查仍待独立完成。
 6. `时序`：「曝光窗口内屏幕稳定」必须显示 `unknown`；若显示「时钟域映射已验证」，确认
    measurement.json 中记录了实测方法。
 7. `屏幕映射`：µm/px 与平板规格书数量级一致（10 英寸级约 100–200 µm/px）。
@@ -196,7 +196,7 @@ python -m mirror_cli check-calibration cal-tablet01.zip --device-config-hash <de
 - `index.json` 符合 calibration-index 1.0.0、`applicable_conditions.device_config_hash` 为 64 位哈希；
   `observed_camera` 若存在，`fixed` 字段必须带值、`diagnostic_review` 字段必须 `value: null`；
 - 每个条目文件存在、为 JSON 对象、无未登记文件、kind 不重复；条目正文的 `kind/status/provenance`
-  若存在必须与索引登记一致（旧版 1.0 条目没有这些字段时跳过）。
+  及 `device_config_hash/calibration_id/schema_version` 若存在必须与索引登记一致（旧版 1.0 条目没有这些字段时跳过）。
 
 **适用边界**：`check-calibration` 通过只表示档案结构完好、绑定到给定 `device_config_hash`；
 它**不等于**安卓可导入。摘要末行按安卓 `CalibrationProfile` 的规则给出结论：只有
@@ -204,8 +204,7 @@ python -m mirror_cli check-calibration cal-tablet01.zip --device-config-hash <de
 `make-sample` 与本工具对合成会话的产物）只用于契约回归，含 `validated` 的档案只能核对结构，
 资格由 PR-12 授予。安卓导入后也只用于诊断与布局检查，不授予定量资格。
 
-写出安全性：`calibrate` 先在同一目录写临时文件，回读自检通过后才原子替换目标；任何失败
-（磁盘写入错误、回读失败、目标被占用）都不会留下半写的目标文件，既有输出原样保留。
+工具在写文件前检查 ZIP 和报告路径，禁止任一输出与原包、测量记录、几何输入或另一输出指向同一文件，包括软链接与硬链接。ZIP 在同目录的临时文件中写入并回读，成功后原子替换目标。
 
 标定 ZIP 的结构（平铺，索引复用 `schemas/session/calibration-index.schema.json`）：
 
@@ -231,7 +230,7 @@ screen_extrinsics.json   （可选，原样转发）
 | `ROI … 超出帧` / `每边至少 8 像素` | ROI 越界或过小 | 重新选 ROI |
 | `没有黑/白/灰 solid 帧` | 会话只采了条纹/掩膜 | 用诊断配方（黑白 + 灰阶）重新采集 |
 | `status='validated'；本工具只下发 …` | 几何条目声明了 validated | 改为 preliminary；资格走 PR-12 |
-| `device_config_hash=… 与会话 … 不一致` | 几何条目不是基于同一原包解算 | 用同一会话的观测重跑几何工具 |
+| `device_config_hash=… 与会话 … 不一致` | 几何观测与本次标定的配置不同 | 依据各视图 source 找回同配置观测重跑 |
 | `image_size_px=… 与会话相机流 … 不一致` | 几何解算的分辨率与采集配置不同 | 用相同流配置的观测重跑 |
 | `views 缺少 split=['holdout'] 的姿态` | 外参/内参没有留出视图 | 补留出姿态后重跑几何工具 |
 | `rms_px=… 超出条目上限 max_pose_rms_px` | 某姿态重投影误差超限 | 检查该姿态观测质量后重跑 |
@@ -255,6 +254,4 @@ python -m unittest discover -s tests -p "test_*.py" -t .
 缺留出视图/超限 RMS/分辨率或屏幕尺寸不一致/外参帧约定错误/validated 等拒绝、ROI/实测缺失/
 配置冲突/时钟域声明等失败路径、`observed_camera` 的固定/待复核判定与篡改拒绝、篡改 ZIP 与
 超限/不安全条目的回读拒绝、旧版 1.0 内容平铺后的核对与适用边界、写出失败不破坏既有输出，
-以及真实 CLI 的退出码。其中组合测试直接调用几何模块的真实解算并复用其测试夹具
-（不修改对方文件；仅在该测试内为 pip 版 OpenCV 缺失的 `cv2.undistortPointsIter` 打等价垫片，
-结束后恢复）。
+以及真实 CLI 的退出码。几何组合测试使用仓库锁定的 CPython 3.11、NumPy 和 OpenCV，直接调用几何模块解算。

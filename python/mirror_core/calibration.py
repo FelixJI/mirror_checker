@@ -57,7 +57,6 @@ from pathlib import Path
 from statistics import fmean, median, pstdev
 from typing import Any
 
-from .canonical import sha256_hex
 from .contracts import (
     PROVENANCES,
     SCHEMA_VERSION,
@@ -241,15 +240,18 @@ def roi_stats(data: bytes, frame_width: int, roi: dict) -> dict:
     variance = sum(v * v for v in pixels) / n - mean * mean
     mid_x, mid_y = x0 + (x1 - x0) // 2, y0 + (y1 - y0) // 2
     sums, counts = [[0, 0], [0, 0]], [[0, 0], [0, 0]]
+    row_means = []
     for y in range(y0, y1):
         row = view[y * frame_width + x0 : y * frame_width + x1]
         by = 0 if y < mid_y else 1
         left, right = row[: mid_x - x0], row[mid_x - x0 :]
         sums[by][0] += sum(left)
         sums[by][1] += sum(right)
+        row_means.append(sum(row) / len(row))
         counts[by][0] += len(left)
         counts[by][1] += len(right)
     blocks = [[sums[b][a] / counts[b][a] for a in (0, 1)] for b in (0, 1)]
+    jumps = [abs(b - a) for a, b in zip(row_means, row_means[1:])]
     return {
         "n_pixels": n,
         "mean_y": mean,
@@ -260,6 +262,9 @@ def roi_stats(data: bytes, frame_width: int, roi: dict) -> dict:
         "full_scale_fraction": pixels.count(255) / n,
         "block_means_y_2x2": blocks,
         "max_block_spread_y": max(map(max, blocks)) - min(map(min, blocks)),
+        "row_mean_range_y": max(row_means) - min(row_means),
+        "max_adjacent_row_jump_y": max(jumps),
+        "max_jump_row_px": y0 + jumps.index(max(jumps)) + 1,
     }
 
 
@@ -303,11 +308,58 @@ def fit_gamma(points: list[dict]) -> dict:
     }
 
 
+def _gamma_conditions(package: SessionPackage, frames: list[dict]) -> tuple[dict | None, str]:
+    """只使用固定显示配置与 solid 帧的实际相机结果。"""
+    config = package.device["device_config"]
+    display = config.get("display", {})
+    brightness = display.get("brightness_value") if isinstance(display, dict) else None
+    fixed = isinstance(display, dict) and display.get("brightness_mode") in ("manual", "window_override")
+    if package.provenance == "synthetic" and "display" not in config:
+        brightness = config.get("display_brightness")
+        fixed = True
+    setting = package.recipe["display"].get("brightness_setting")
+    if (not fixed or type(brightness) not in (float, int) or not math.isfinite(brightness)
+            or brightness <= 0 or type(setting) not in (float, int) or brightness != setting):
+        return None, "设备配置没有与配方一致的固定显示亮度"
+    camera = package.recipe["camera"]
+    mode = camera.get("mode")
+    if mode is None and package.provenance == "synthetic" and camera.get("ae_locked") is True:
+        mode = "ae_lock"
+    if mode not in ("manual", "ae_lock") or camera.get("ae_locked") is not True:
+        return None, "配方使用自动曝光或未记录固定曝光模式"
+    if package.provenance == "device":
+        request = config.get("camera_request")
+        if not isinstance(request, dict) or request.get("mode") != mode:
+            return None, "设备相机请求模式与固定曝光配方不一致或缺失"
+    actual = set()
+    for frame in frames:
+        result = frame.get("capture_result")
+        if not isinstance(result, dict):
+            return None, "部分灰阶帧缺少 CaptureResult"
+        exposure = _ns(frame.get("exposure_time_ns"))
+        iso = result.get("sensitivity_iso", result.get("sensor_sensitivity_iso"))
+        if exposure is None or exposure <= 0 or type(iso) is not int or iso <= 0:
+            return None, "部分灰阶帧缺少实际曝光或 ISO"
+        ae_mode, state = result.get("ae_mode"), result.get("ae_state")
+        if mode == "manual":
+            controlled = type(ae_mode) is int and ae_mode == 0 and state in (0, "INACTIVE", None)
+        else:
+            controlled = state in (3, "LOCKED") and result.get("ae_locked") is not False and ae_mode != 0
+        if not controlled:
+            return None, "部分灰阶帧缺少 AE 已关闭或已锁定的实际证据"
+        actual.add((exposure, iso))
+    if len(actual) != 1:
+        return None, "实际曝光或 ISO 在灰阶帧间漂移"
+    exposure, iso = actual.pop()
+    return {"brightness": brightness, "camera_mode": mode, "exposure_time_ns": str(exposure), "sensitivity_iso": iso}, ""
+
+
 def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dict:
     """对所有 attempt 的黑/白/灰 solid 帧在 ROI 内统计，按显示灰阶汇总。"""
     patterns = {p["pattern_id"]: p for p in package.recipe["patterns"]}
     by_level: dict[int, list[dict]] = {}
     rois: list[dict] = []
+    solid_frames = []
     with zipfile.ZipFile(package.path) as zf:
         for attempt in package.attempts:
             base_dir = attempt["_path"].rsplit("/", 1)[0]
@@ -315,6 +367,7 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
                 level = _solid_level(patterns[frame["pattern_id"]])
                 if level is None:
                     continue
+                solid_frames.append(frame)
                 roi = resolve_roi(roi_spec, frame["width_px"], frame["height_px"])
                 rois.append(roi)
                 stats = roi_stats(zf.read(f"{base_dir}/{frame['file']}"), frame["width_px"], roi)
@@ -367,8 +420,12 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
     elif black_y is None or white_y is None or white_y <= black_y:
         reasons.append("缺少黑/白端点或白不高于黑，不拟合响应曲线 γ")
     else:
-        gamma_fit = fit_gamma(points)
-        reasons.append("γ 由本会话全部灰阶拟合，无留出检查；需独立留出帧与相位残差验证后才能升级")
+        conditions, reason = _gamma_conditions(package, solid_frames)
+        if conditions is None:
+            reasons.append(f"{reason}，仅保留诊断统计，不拟合 γ")
+        else:
+            gamma_fit = {**fit_gamma(points), "conditions": conditions}
+            reasons.append("γ 由本会话全部灰阶拟合，无留出检查；需独立留出帧与相位残差验证后才能升级")
     if all(p["n_frames"] == 1 for p in points):
         reasons.append("每个灰阶只有 1 帧，没有重复性证据（重复标准差未知）")
     elif any(p["repeat_std_y"] is not None and p["repeat_std_y"] > 1.0 for p in points):
@@ -407,7 +464,11 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
 
 
 def _ns(value: Any) -> int | None:
-    return None if value is None else int(value)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        raise ContractError(f"时间戳或时长必须为十进制纳秒字符串，实际 {value!r}")
+    return int(value)
 
 
 def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
@@ -415,7 +476,9 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
     recipe = package.recipe
     wait = recipe.get("wait_strategy") if isinstance(recipe.get("wait_strategy"), dict) else {}
     min_gap_ns = _ns(wait.get("min_gap_ns"))
-    verified = timing_input["clock_domain_relation_verified"]
+    verified = timing_input["clock_domain_relation_verified"] and all(
+        frame.get("timestamp_source") == "REALTIME" for attempt in package.attempts for frame in attempt["frames"]
+    )
 
     attempts_out, all_waits, exposures, after_submit = [], [], [], []
     all_sources: set[str] = set()
@@ -439,7 +502,7 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
                 waits.append(wait_ns)
                 all_waits.append(wait_ns)
             after = None
-            if verified and submit is not None:
+            if verified and wait_ns is not None:
                 after = ts >= submit
                 after_submit.append(after)
             result = frame.get("capture_result")
@@ -457,35 +520,45 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
                 }
             )
             frames_total += 1
-        intervals = [b - a for a, b in zip(timestamps, timestamps[1:])]
+        sources = sorted({str(f["timestamp_source"]) for f in frames})
+        intervals = [b - a for a, b in zip(timestamps, timestamps[1:])] if len(sources) == 1 else []
         attempts_out.append(
             {
                 "attempt": f"{attempt['_patch_id']}/{attempt['attempt_id']}",
                 "capture_status": attempt.get("capture_status"),
                 "n_frames": len(frames),
-                "timestamp_sources": sorted({str(f.get("timestamp_source")) for f in frames}),
+                "timestamp_sources": sources,
                 "frame_interval_ns": {"min": min(intervals), "max": max(intervals), "median": median(intervals)} if intervals else None,
                 "callback_wait_ns": {"min": min(waits), "max": max(waits)} if waits else None,
                 "frames": records,
             }
         )
 
-    callback_meets_gap = min(all_waits) >= min_gap_ns if min_gap_ns is not None and all_waits else None
+    callback_meets_gap = None
+    if min_gap_ns is not None and all_waits:
+        if min(all_waits) < min_gap_ns:
+            callback_meets_gap = False
+        elif len(all_waits) == frames_total:
+            callback_meets_gap = True
     limits = [
         "surface_buffer_post / request_submit 属于应用回调时钟域（elapsedRealtimeNanos），sensor_timestamp_ns 属于传感器"
         "时间戳源（REALTIME/UNKNOWN）；"
-        + ("已按实测方法验证两域映射，可比较先后" if verified else "未验证两域映射，本档不比较二者先后")
+        + ("所有传感器时间戳报告 REALTIME，与 elapsedRealtimeNanos 同基准，可比较先后" if verified else "未验证两域映射，本档不比较二者先后")
         + "。Choreographer/Surface 提交不等于屏幕已稳定发光。",
         "屏幕稳定发光时刻未实测（需黑白切换、编码图案混帧检查与逐行检查）；本档不证明曝光窗口落在稳定显示区间，"
         "display_stable_during_exposure 记为 unknown。",
         f"配方 repeats={recipe.get('repeats')}；同一图案的重复帧只用于重复性统计，不构成时序稳定性证明。",
+        "黑白切换可按 gray_response.points[].frames 的帧号复核 ROI 行均值的极差、最大相邻行跳变和行号；静态不均匀亦能产生跳变，ROI 外与帧间变化未观测。",
     ]
     if not exposures_known:
         limits.append("部分帧未提供实际曝光时间（exposure_time_ns=null），曝光条件未知")
     if "UNKNOWN" in all_sources:
         limits.append("时间戳源为 UNKNOWN：传感器时间戳只能在相机内部配对，不能与其他时钟比较")
-    if not all_waits:
-        limits.append("帧元数据没有回调等待记录；配方等待策略只是计划值，不是实测")
+    if len(all_waits) < frames_total:
+        limits.append(f"{frames_total - len(all_waits)} 帧缺少完整回调等待记录；配方等待策略只是计划值")
+    after_all = all(after_submit) if len(after_submit) == frames_total else None
+    if False in after_submit:
+        after_all = False
     reasons = list(limits)
     if callback_meets_gap is False:
         reasons.append(f"回调域等待小于配方 min_gap_ns={min_gap_ns}，配方等待策略未被遵守")
@@ -496,13 +569,13 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
         "recipe_wait_strategy": wait,
         "repeats": recipe.get("repeats"),
         "clock_domain_relation_verified": verified,
-        "clock_domain_method": timing_input["method"],
+        "clock_domain_method": timing_input["method"] if verified else None,
         "exposure_known": exposures_known,
         "exposure_time_ns": {"min": min(exposures), "max": max(exposures)} if exposures else None,
         "timestamp_sources": sorted(all_sources),
         "callback_wait_ns": {"min": min(all_waits), "max": max(all_waits)} if all_waits else None,
         "callback_wait_meets_recipe_min_gap": callback_meets_gap,
-        "exposure_after_request_submit": all(after_submit) if after_submit else None,
+        "exposure_after_request_submit": after_all,
         "display_stable_during_exposure": "unknown",
         "frames_total": frames_total,
         "attempts": attempts_out,
@@ -589,6 +662,17 @@ def _canonical_key(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
+def _observed_value_valid(name: str, value: Any) -> bool:
+    if name == "focus_distance_diopters":
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    if name == "distortion_correction_mode":
+        return type(value) is int
+    if name == "crop_region_px":
+        return (isinstance(value, dict) and all(type(value.get(k)) is int for k in ("left", "top", "width", "height"))
+                and value["width"] > 0 and value["height"] > 0)
+    return value is not None
+
+
 def observed_camera_conditions(package: SessionPackage) -> dict:
     """逐帧核对 CaptureResult 实际值：只有全部帧一致可读的字段才记为固定值。
 
@@ -603,7 +687,8 @@ def observed_camera_conditions(package: SessionPackage) -> dict:
         values = []
         for frame in frames:
             result = frame.get("capture_result") if isinstance(frame, dict) else None
-            values.append(result.get(name) if isinstance(result, dict) else None)
+            value = result.get(name) if isinstance(result, dict) else None
+            values.append(value if _observed_value_valid(name, value) else None)
         present = [v for v in values if v is not None]
         distinct: list[Any] = []
         for value in present:
@@ -614,7 +699,7 @@ def observed_camera_conditions(package: SessionPackage) -> dict:
             continue
         missing = len(values) - len(present)
         if not present:
-            reason = f"全部 {len(values)} 帧的 capture_result 都没有 {name}（相机未上报或采集端未写入）"
+            reason = f"全部 {len(values)} 帧的 capture_result 都没有可用的 {name}（缺失或类型错误）"
         elif missing:
             reason = f"{missing}/{len(values)} 帧缺失 {name}"
         else:
@@ -658,6 +743,8 @@ def _validate_observed_camera(observed: Any, where: str) -> None:
         if status == OBSERVED_CAMERA_FIXED:
             if field.get("value") is None:
                 raise ContractError(f"{fw}: status=fixed 的字段必须带固定值")
+            if not _observed_value_valid(name, field["value"]):
+                raise ContractError(f"{fw}: 固定值与相机字段类型不符")
             fixed.append(name)
         elif status == OBSERVED_CAMERA_REVIEW:
             if field.get("value") is not None:
@@ -706,6 +793,11 @@ def build_profile(
         )
     if roi_override is not None:
         measurement["roi_px"] = roi_override
+    indexed_attempts = (a for patch in package.session["patches"] for a in patch["attempts"])
+    if (package.capture_status != "complete" or not package.attempts
+            or any(a.get("capture_status") != "complete" for a in indexed_attempts)
+            or any(a.get("capture_status") != "complete" for a in package.attempts)):
+        raise ContractError("标定需要完整会话及全部 attempt 的 capture_status=complete")
     geometry = dict(geometry or {})
     for kind, data in geometry.items():
         if kind not in GEOMETRY_FILES:
@@ -726,11 +818,12 @@ def build_profile(
     provenance = package.provenance
     status = "synthetic" if provenance == "synthetic" else "preliminary"
     created = measurement["created_utc"] or utc_now()
-    session_sha = sha256_hex(Path(package.path).read_bytes())
     common_reasons = [
         "PR-06 生成工具不授予设备资格；validated 须经 PR-12 独立验证后才能用于定量采集",
         "相机焦点/裁切/畸变校正条件待复核，本档各条目只在复核确认的采集条件下有效" if observed["diagnostic_review"] else "相机焦点/裁切/畸变校正已记为固定条件，条件改变后须重新验证",
     ]
+    if provenance == "device":
+        common_reasons.append("需人工确认同一台实物设备；系统、显示或相机采集条件改变后须重新验证")
 
     def item(kind: str, analysis: dict, extra_reasons: list[str]) -> dict:
         return {
@@ -743,7 +836,7 @@ def build_profile(
             "calibration_id": measurement["calibration_id"],
             "created_utc": created,
             "operator": measurement["operator"],
-            "source": {"session_zip_sha256": session_sha, "generator": "mirror_cli calibrate (PR-06)"},
+            "source": {"session_id": package.session_id, "generator": "mirror_cli calibrate (PR-06)"},
             "qualification": {"validated": False, "reasons": common_reasons + extra_reasons},
         }
 
@@ -760,10 +853,11 @@ def build_profile(
         "provenance": provenance,
         "calibration_id": measurement["calibration_id"],
         "created_utc": created,
-        "items": [{"kind": kind, "status": status, "file": name, "sha256": sha256_hex(files[name])} for kind, name in {**ANALYZED_FILES, **GEOMETRY_FILES}.items() if name in files],
+        "items": [{"kind": kind, "status": status, "file": name} for kind, name in {**ANALYZED_FILES, **GEOMETRY_FILES}.items() if name in files],
         "applicable_conditions": {
             "device_config_hash": device_hash,
             "missing_kinds": missing,
+            "source_device": {k: package.device[k] for k in ("device_id", "model", "android", "build_fingerprint") if k in package.device},
             "quantitative_ready": False,
             "observed_camera": observed,
             "notes": (
@@ -807,13 +901,14 @@ def _split_views(views: Any, limit: float, where: str, *, plane_required: bool) 
         raise ContractError(f"{where}: views 必须是非空数组（逐姿态 pose_id/source/split/rms_px），实际为 {views!r}")
     splits: dict[str, list[dict]] = {s: [] for s in _SPLITS}
     poses, sources = set(), set()
+    planes = []
     for i, view in enumerate(views):
         vw = f"{where}: views[{i}]"
         if not isinstance(view, dict):
             raise ContractError(f"{vw}: 必须是对象")
         pose_id, source = _text(view.get("pose_id"), vw, "pose_id"), _text(view.get("source"), vw, "source")
         split = view.get("split")
-        if split not in splits:
+        if split not in _SPLITS:
             raise ContractError(f"{vw}: split={split!r} 必须是 fit 或 holdout")
         rms = _number(view.get("rms_px"), vw, "rms_px")
         if rms < 0 or rms > limit:
@@ -831,11 +926,16 @@ def _split_views(views: Any, limit: float, where: str, *, plane_required: bool) 
             normal = _vector3(plane.get("unit_normal_C"), pw, "unit_normal_C")
             if abs(math.sqrt(sum(n * n for n in normal)) - 1.0) > _ORTHONORMAL_TOL:
                 raise ContractError(f"{pw}: unit_normal_C 不是单位向量，实际 {normal}")
-            _number(plane.get("offset_m"), pw, "offset_m", positive=True)
+            offset = _number(plane.get("offset_m"), pw, "offset_m", positive=True)
+            if any(math.dist(normal, n) < 1e-3 and abs(offset - d) < 1e-4 for n, d in planes):
+                raise ContractError(f"{pw}: 参考平面姿态重合，不能作为独立姿态")
+            planes.append((normal, offset))
         splits[split].append(view)
     missing = [s for s in _SPLITS if not splits[s]]
     if missing:
         raise ContractError(f"{where}: views 缺少 split={missing} 的姿态（fit 与 holdout 两类都必须存在，留出检查不可缺）")
+    if len(splits["fit"]) < 3:
+        raise ContractError(f"{where}: views 至少需要 3 个独立拟合姿态")
     return splits
 
 
@@ -875,12 +975,6 @@ def _validate_camera_intrinsics(doc: dict, where: str, size: list[int], limit: f
     _split_views(doc.get("views"), limit, where, plane_required=False)
 
 
-def _measured_axis(measurement: dict, axis: str) -> dict:
-    """实测输入既可能是 H05 原始文档（{\"measured\": {...}}）也可能是 parse_measurement 的规范化结果。"""
-    record = measurement["screen"]["effective_luminous"][axis]
-    return record["measured"] if isinstance(record, dict) and isinstance(record.get("measured"), dict) else record
-
-
 def _validate_screen_extrinsics(doc: dict, where: str, limit: float, measurement: dict) -> None:
     transform = Transform.from_mapping(doc.get("T_C_D"), f"{where}: T_C_D")
     if (transform.from_frame, transform.to_frame) != ("D", "C"):
@@ -902,7 +996,7 @@ def _validate_screen_extrinsics(doc: dict, where: str, limit: float, measurement
     _text(doc.get("screen_axes"), where, "screen_axes")
     for axis in ("width_m", "height_m"):
         value = _number(doc.get(axis), where, axis, positive=True)
-        measured = _measured_axis(measurement, axis)
+        measured = measurement["screen"]["effective_luminous"][axis]
         expected, tolerance = float(measured["value"]), float(measured["error_estimate_m"])
         if abs(value - expected) > tolerance:
             raise ContractError(
@@ -915,11 +1009,14 @@ def _validate_screen_extrinsics(doc: dict, where: str, limit: float, measurement
         raise ContractError(f"{where}: independent_center_distance 必须是对象 {{source, distance_m, tolerance_m}}")
     bw = f"{where}: independent_center_distance"
     _text(baseline.get("source"), bw, "source")
-    _number(baseline.get("distance_m"), bw, "distance_m", positive=True)
+    distance = _number(baseline.get("distance_m"), bw, "distance_m", positive=True)
     tolerance = _number(baseline.get("tolerance_m"), bw, "tolerance_m", positive=True)
     error = _number(doc.get("center_distance_error_m"), where, "center_distance_error_m")
     if abs(error) > tolerance:
         raise ContractError(f"{where}: center_distance_error_m={error} 超过容差 {tolerance} m（独立距离核对未通过）")
+    actual = abs(math.hypot(*transform.translation_m) - distance)
+    if actual > tolerance or not math.isclose(actual, error, abs_tol=1e-12, rel_tol=1e-8):
+        raise ContractError(f"{where}: T_C_D 平移模与独立 distance_m 的偏差 {actual} m，申报 {error} m，容差 {tolerance} m")
 
 
 def validate_geometry_doc(doc: Any, kind: str, where: str, package: SessionPackage, measurement: dict) -> dict:
@@ -941,7 +1038,7 @@ def validate_geometry_doc(doc: Any, kind: str, where: str, package: SessionPacka
     device_hash = package.device["device_config_hash"]
     if bound != device_hash:
         raise ContractError(
-            f"{where}: device_config_hash={bound} 与会话 {device_hash} 不一致（标定/配置不匹配）；几何工具必须基于同一原包的观测解算"
+            f"{where}: device_config_hash={bound} 与会话 {device_hash} 不一致（标定/配置不匹配）"
         )
     status = check_enum(doc.get("status"), ITEM_STATUSES, "status", where)
     expected = "synthetic" if item_provenance == "synthetic" else "preliminary"
@@ -969,23 +1066,14 @@ def validate_geometry_doc(doc: Any, kind: str, where: str, package: SessionPacka
     return doc
 
 
-def load_geometry_item(path: str | Path, kind: str, *, package: SessionPackage, measurement: dict) -> bytes:
-    """读取几何工具输出文件，核对后返回原始字节（原样转发，不改写任何字段）。"""
-    if kind not in GEOMETRY_FILES:
-        raise ContractError(f"不支持的几何条目类型 {kind!r}（可选 {'/'.join(GEOMETRY_FILES)}）")
+def read_geometry_file(path: str | Path) -> bytes:
+    """有界读取几何工具输出。build_profile 先验证 measurement，再核对几何正文。"""
     path = Path(path)
     try:
-        data = path.read_bytes()
+        with path.open("rb") as stream:
+            return _read_bounded(stream, MAX_ENTRY_BYTES, str(path))
     except OSError as exc:
         raise ContractError(f"{path}: 无法读取几何条目（{exc}）") from exc
-    if len(data) > MAX_ENTRY_BYTES:
-        raise ContractError(f"{path}: 文件超过单文件上限 {MAX_ENTRY_BYTES} 字节")
-    try:
-        doc = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ContractError(f"{path}: JSON 解析失败（{exc}）") from exc
-    validate_geometry_doc(doc, kind, str(path), package, measurement)
-    return data
 
 
 def geometry_summary(data: bytes) -> dict:
@@ -996,8 +1084,9 @@ def geometry_summary(data: bytes) -> dict:
     views = doc.get("views") if isinstance(doc.get("views"), list) else []
     by_split: dict[str, list[dict]] = {s: [] for s in _SPLITS}
     for view in views:
-        if isinstance(view, dict) and view.get("split") in by_split:
-            by_split[view["split"]].append(view)
+        if not isinstance(view, dict) or view.get("split") not in _SPLITS:
+            raise ContractError("几何条目: views[].split 必须是 fit 或 holdout")
+        by_split[view["split"]].append(view)
 
     def worst(rows: list[dict]) -> float | None:
         values = [float(v["rms_px"]) for v in rows if isinstance(v.get("rms_px"), (int, float)) and not isinstance(v.get("rms_px"), bool)]
@@ -1149,9 +1238,11 @@ def read_archive(path: str | Path) -> dict[str, bytes]:
             total = 0
             for info in infos:
                 name = info.filename
+                if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise ContractError(f"{where}: {name} 使用安卓不支持的压缩方法 {info.compress_type}")
                 if info.is_dir():
                     raise ContractError(f"{where}: 不支持目录条目 {name!r}（标定 ZIP 必须平铺）")
-                if not SAFE_FILE.match(name):
+                if not SAFE_FILE.fullmatch(info.orig_filename):
                     raise ContractError(
                         f"{where}: 条目 {name!r} 必须是根目录下的安全文件名（字母数字开头，仅含 [A-Za-z0-9._-]，无路径分隔、无 ..）"
                     )
@@ -1194,8 +1285,7 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
     check_schema_version(index.get("schema_version"), iw)
     provenance = check_enum(index.get("provenance"), PROVENANCES, "provenance", iw)
     check_identifier(index.get("calibration_id"), "calibration_id", iw)
-    if not isinstance(index.get("created_utc"), str):
-        raise ContractError(f"{iw}: created_utc 必须是字符串")
+    _text(index.get("created_utc"), iw, "created_utc")
     items = index.get("items")
     if not isinstance(items, list) or not items:
         raise ContractError(f"{iw}: items 必须是非空数组")
@@ -1207,6 +1297,15 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
         raise ContractError(f"{iw}: device_config_hash={bound} 与给定 {device_config_hash} 不匹配，标定档不适用于该配置")
     if conditions.get("observed_camera") is not None:
         _validate_observed_camera(conditions["observed_camera"], iw)
+    source = conditions.get("source_device")
+    if source is not None and (not isinstance(source, dict)
+                               or (source.get("device_id") is not None and not isinstance(source["device_id"], str))):
+        raise ContractError(f"{iw}: source_device 必须是对象，device_id 应为字符串")
+    if "missing_kinds" in conditions and (not isinstance(conditions["missing_kinds"], list)
+            or any(not isinstance(k, str) for k in conditions["missing_kinds"])):
+        raise ContractError(f"{iw}: missing_kinds 必须是字符串数组")
+    if conditions.get("notes") is not None and not isinstance(conditions["notes"], str):
+        raise ContractError(f"{iw}: notes 必须是字符串")
     statuses: dict[str, str] = {}
     listed: set[str] = set()
     for i, item in enumerate(items):
@@ -1219,7 +1318,9 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
         if kind in statuses:
             raise ContractError(f"{item_where}: kind={kind!r} 重复")
         check_enum(status, ITEM_STATUSES, "status", item_where)
-        if not isinstance(file_name, str) or not SAFE_FILE.match(file_name):
+        if (provenance == "synthetic") != (status == "synthetic"):
+            raise ContractError(f"{item_where}: status={status!r} 与 provenance={provenance!r} 不一致")
+        if not isinstance(file_name, str) or not SAFE_FILE.fullmatch(file_name):
             raise ContractError(f"{item_where}: file={file_name!r} 必须是根目录下的安全文件名（不含路径分隔或 ..）")
         if file_name == INDEX_NAME or file_name in listed:
             raise ContractError(f"{item_where}: 条目文件名重复或与 {INDEX_NAME} 冲突：{file_name}")
@@ -1228,15 +1329,11 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
         listed.add(file_name)
         statuses[kind] = status
         body = _json_object(entries[file_name], f"{where}/{file_name}")
-        body_status = body.get("status")
-        if body_status is not None and body_status != status:
-            raise ContractError(f"{where}/{file_name}: status={body_status!r} 与索引登记的 {status!r} 不一致（档案损坏）")
-        body_provenance = body.get("provenance")
-        if body_provenance is not None and body_provenance != provenance:
-            raise ContractError(f"{where}/{file_name}: provenance={body_provenance!r} 与索引的 {provenance!r} 不一致（档案损坏）")
-        body_kind = body.get("kind")
-        if body_kind is not None and body_kind != kind:
-            raise ContractError(f"{where}/{file_name}: kind={body_kind!r} 与索引登记的 {kind!r} 不一致（档案损坏）")
+        bindings = {"kind": kind, "status": status, "provenance": provenance, "device_config_hash": bound,
+                    "calibration_id": index["calibration_id"], "schema_version": index["schema_version"]}
+        for key, expected in bindings.items():
+            if key in body and body[key] != expected:
+                raise ContractError(f"{where}/{file_name}: {key}={body[key]!r} 与索引登记的 {expected!r} 不一致（档案损坏）")
     extra = sorted(set(entries) - listed - {INDEX_NAME})
     if extra:
         raise ContractError(f"{where}: ZIP 内存在未登记条目 {extra}（每个文件都必须列在 index.items 中）")
@@ -1264,7 +1361,7 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
     doc = _json_object(data, item["file"])
     if kind == "gray_response" and "roi" in doc and "distinct_levels" in doc:
         g = doc.get("gamma_fit")
-        fit = f"γ={g['gamma']:.3f}（rms {g['rms_residual_y']:.2f} Y）" if g else "γ 未拟合（灰阶不足）"
+        fit = f"γ={g['gamma']:.3f}（rms {g['rms_residual_y']:.2f} Y）" if g is not None else "γ 未拟合（详见条目原因）"
         black, white = doc.get("black_level_y"), doc.get("white_level_y")
         ends = f"黑 {black:.1f} / 白 {white:.1f} Y" if black is not None and white is not None else "黑/白端点缺失"
         roi = doc["roi"]
@@ -1333,8 +1430,19 @@ def summarize(profile: dict) -> list[str]:
         lines.append("缺项: 索引未声明 missing_kinds（1.0 旧版索引）")
     if isinstance(conditions.get("observed_camera"), dict):
         lines.extend(observed_camera_lines(conditions["observed_camera"]))
+    else:
+        lines.append("旧档未记录 observed_camera，需复核焦点、裁切与畸变校正")
+    source = conditions.get("source_device") or {}
+    lines.append(f"源设备 device_id={source.get('device_id') or '旧档未记录'}，型号 {source.get('model') or '未知'}")
+    if index["provenance"] == "device":
+        lines.append("导入前须人工确认同一台实物设备，并复核系统版本、亮度、曝光与几何条件")
     for item in index["items"]:
-        lines.extend(_item_lines(item, entries[item["file"]]))
+        try:
+            lines.extend(_item_lines(item, entries[item["file"]]))
+        except ContractError:
+            raise
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+            raise ContractError(f"{item['file']}: 分析摘要字段缺失或类型错误（{exc}）") from exc
     if conditions.get("notes"):
         lines.append("备注: " + conditions["notes"])
     lines.append(android_importability(profile)[1])

@@ -208,14 +208,14 @@ def geometry_bytes(kind, *, provenance="synthetic", status="synthetic", device_h
                     {
                         "pose_id": f"mirror-{i}",
                         "source": f"synthetic/mirror/{i}/Y",
-                        "split": "fit" if i < 2 else "holdout",
+                        "split": "fit" if i < 3 else "holdout",
                         "rms_px": 0.002 * (i + 1),
-                        "reference_plane": {"source": f"synthetic/metrology/plane-{i}", "unit_normal_C": [0.0, 0.0, 1.0], "offset_m": 0.44},
+                        "reference_plane": {"source": f"synthetic/metrology/plane-{i}", "unit_normal_C": [0.0, 0.0, 1.0], "offset_m": 0.44 + 0.02 * i},
                     }
-                    for i in range(3)
+                    for i in range(4)
                 ],
-                "independent_center_distance": {"source": "synthetic/baseline", "distance_m": 0.074, "tolerance_m": 0.0002},
-                "center_distance_error_m": 0.0001,
+                "independent_center_distance": {"source": "synthetic/baseline", "distance_m": 0.0742, "tolerance_m": 0.0002},
+                "center_distance_error_m": abs(math.hypot(0.013, 0.073, -0.003) - 0.0742),
             }
         )
     doc.update(extra)
@@ -257,7 +257,12 @@ class BuildProfileTests(TempCase):
             self.assertEqual(doc["status"], "synthetic")
             self.assertEqual(doc["device_config_hash"], fixture.device["device_config_hash"])
             self.assertFalse(doc["qualification"]["validated"])
-            self.assertEqual(doc["source"]["session_zip_sha256"], sha256_hex(fixture_bytes()))
+            self.assertEqual(doc["source"]["session_id"], fixture.session_id)
+            self.assertNotIn("session_zip_sha256", doc["source"])
+            self.assertNotIn("sha256", item)
+        source_device = index["applicable_conditions"]["source_device"]
+        for key in ("device_id", "model", "android"):
+            self.assertEqual(source_device[key], fixture.device[key])
         try:
             import jsonschema
         except ImportError:
@@ -349,9 +354,9 @@ class GeometryImportTests(TempCase):
         self.assertFalse(profile["index"]["applicable_conditions"]["quantitative_ready"])
         summary = cal.geometry_summary(ext)
         self.assertEqual(summary["views"]["holdout_count"], 1)
-        self.assertEqual(summary["views"]["fit_count"], 2)
-        self.assertEqual(summary["views"]["max_rms_px_holdout"], 0.006)
-        self.assertEqual(summary["views"]["holdout_pose_ids"], ["mirror-2"])
+        self.assertEqual(summary["views"]["fit_count"], 3)
+        self.assertEqual(summary["views"]["max_rms_px_holdout"], 0.008)
+        self.assertEqual(summary["views"]["holdout_pose_ids"], ["mirror-3"])
         self.assertEqual((summary["provenance"], summary["status"]), ("synthetic", "synthetic"))
         self.assertEqual((summary["screen"]["T_C_D"]["from_frame"], summary["screen"]["T_C_D"]["to_frame"]), ("D", "C"))
         self.assertAlmostEqual(summary["screen"]["translation_norm_m"], math.sqrt(0.013**2 + 0.073**2 + 0.003**2))
@@ -359,7 +364,7 @@ class GeometryImportTests(TempCase):
         self.assertEqual((camera["fx"], camera["fy"], camera["cx"], camera["cy"]), (500.0, 500.0, 32.0, 24.0))
         self.assertEqual(camera["distortion_coefficients"]["k3"], 0.0)
         lines = "\n".join(cal.summarize(profile))
-        self.assertIn("几何条目 screen_extrinsics: status=synthetic，图像 64×48 px，视图 fit 2 / holdout 1，留出最大 RMS 0.0060 px（上限 0.05）", lines)
+        self.assertIn("几何条目 screen_extrinsics: status=synthetic，图像 64×48 px，视图 fit 3 / holdout 1，留出最大 RMS 0.0080 px（上限 0.05）", lines)
         self.assertIn("K fx=500.0 fy=500.0 cx=32.0 cy=24.0 px，brown_conrady", lines)
         self.assertIn("安卓不可导入：provenance=synthetic", lines)
 
@@ -399,14 +404,17 @@ class GeometryImportTests(TempCase):
             "screen-size": (geometry_bytes("screen_extrinsics", width_m=0.216), "width_m=0.216", "screen_extrinsics"),
             "plane": (mutated("screen_extrinsics", lambda d: d["views"][0].pop("reference_plane")), "reference_plane", "screen_extrinsics"),
             "distance": (mutated("screen_extrinsics", lambda d: d.update(center_distance_error_m=0.001)), "超过容差", "screen_extrinsics"),
+            "forged-distance": (mutated("screen_extrinsics", lambda d: d["T_C_D"].update(translation_m=[1, 0, 0])), "平移模", "screen_extrinsics"),
+            "fit-count": (mutated("camera_intrinsics", lambda d: d["views"].pop(0)), "3 个独立", "camera_intrinsics"),
+            "split-type": (mutated("camera_intrinsics", lambda d: d["views"][0].update(split=[])), "split=", "camera_intrinsics"),
         }
         for label, (data, needle, kind) in cases.items():
             with self.subTest(label):
                 _write(data, path)
                 with self.assertRaises(ContractError) as ctx:
-                    cal.load_geometry_item(path, kind, package=package, measurement=measurement)
+                    cal.validate_geometry_doc(json.loads(cal.read_geometry_file(path)), kind, str(path), package, measurement)
                 self.assertIn(needle, str(ctx.exception))
-        # 直接传字节（未经 load_geometry_item）不会绕过：build_profile 按同一规则复核
+        # build_profile 的字节入口同样核对
         bad = json.loads(geometry_bytes("camera_intrinsics"))
         bad["views"] = []
         with self.assertRaisesRegex(ContractError, "views"):
@@ -431,6 +439,67 @@ class GeometryImportTests(TempCase):
 
 
 class FailurePathTests(TempCase):
+    def test_complete_session_and_indexed_attempt_required(self):
+        for change in (
+            lambda s: s.update(capture_status="aborted"),
+            lambda s: s["patches"][0]["attempts"][0].update(capture_status="collecting"),
+        ):
+            self.assertIn("完整会话", self.build_expect(_rewrite_full(fixture_bytes(), {}, session_patch=change)))
+
+    def test_gamma_uses_recorded_device_and_camera_results(self):
+        levels = [0, 32, 64, 128, 192, 255]
+        package = SessionPackage.open(_write(gray_session(levels), self.tmp / "source.zip"))
+        package.session["provenance"] = "device"
+        package.recipe["camera"].update(mode="manual", ae_locked=True)
+        config = package.device["device_config"]
+        config.update(camera_request={"mode": "manual"}, display={"brightness_mode": "window_override", "brightness_value": 1.0})
+        package.recipe["display"]["brightness_setting"] = 1.0
+        for f in package.attempts[0]["frames"]:
+            f["capture_result"] = {"sensitivity_iso": 100, "ae_mode": 0, "ae_state": 0}
+        def gray():
+            return cal.analyze_gray_response(package, None)
+        self.assertEqual(gray()["gamma_fit"]["conditions"]["sensitivity_iso"], 100)
+        first = package.attempts[0]["frames"][0]
+        for obj, key, value in (
+            (config["display"], "brightness_mode", "automatic"),
+            (config["display"], "brightness_value", None),
+            (package.recipe["camera"], "mode", "auto"),
+            (first, "exposure_time_ns", "1"),
+            (first["capture_result"], "ae_mode", 1),
+            (first["capture_result"], "sensitivity_iso", 101),
+            (first["capture_result"], "sensitivity_iso", None),
+        ):
+            with self.subTest(key=key, value=value), mock.patch.dict(obj, {key: value}):
+                result = gray()
+                self.assertIsNone(result["gamma_fit"])
+                self.assertEqual(result["levels"], levels)
+
+    def test_timing_requires_realtime_and_complete_callback_coverage(self):
+        session = gray_session([0, 255], callbacks=True)
+        package = SessionPackage.open(_write(session, self.tmp / "timing.zip"))
+        package.recipe["wait_strategy"]["min_gap_ns"] = "1"
+        measure = {"clock_domain_relation_verified": True, "method": "操作员说明"}
+        frames = package.attempts[0]["frames"]
+        frames[0]["timestamp_source"] = "UNKNOWN"
+        timing = cal.analyze_timing(package, measure)
+        self.assertFalse(timing["clock_domain_relation_verified"])
+        self.assertIsNone(timing["exposure_after_request_submit"])
+        self.assertIsNone(timing["attempts"][0]["frame_interval_ns"])
+        frames[0]["timestamp_source"] = "REALTIME"
+        del frames[0]["surface_buffer_post_elapsed_realtime_ns"]
+        timing = cal.analyze_timing(package, measure)
+        self.assertIsNone(timing["callback_wait_meets_recipe_min_gap"])
+        self.assertIsNone(timing["exposure_after_request_submit"])
+        self.assertEqual(timing["display_stable_during_exposure"], "unknown")
+
+    def test_black_white_row_transition_is_traceable(self):
+        session = gray_session([0, 255])
+        pixels = bytes([200]) * (sample.FRAME_W * 24) + bytes([20]) * (sample.FRAME_W * (sample.FRAME_H - 24))
+        session = _rewrite_full(session, {f"{BASE_DIR}/frames/0001.bin": pixels})
+        entries = cal.open_profile(self.build(session))["entries"]
+        row = json.loads(entries["gray_response.json"])["points"][1]["frames"][0]
+        self.assertEqual((row["frame_index"], row["max_jump_row_px"], row["max_adjacent_row_jump_y"]), (1, 24, 180))
+
     def build_expect(self, session, measurement=None, **kw):
         session_path = _write(session, self.tmp / "session.zip")
         package = SessionPackage.open(session_path)
@@ -520,14 +589,14 @@ class FailurePathTests(TempCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("缺项: 无", result.stdout)
         self.assertIn("几何条目 camera_intrinsics: status=synthetic，图像 64×48 px，视图 fit 3 / holdout 1，留出最大 RMS 0.0040 px", result.stdout)
-        self.assertIn("几何条目 screen_extrinsics: status=synthetic，图像 64×48 px，视图 fit 2 / holdout 1", result.stdout)
+        self.assertIn("几何条目 screen_extrinsics: status=synthetic，图像 64×48 px，视图 fit 3 / holdout 1", result.stdout)
         self.assertIn("安卓不可导入：provenance=synthetic", result.stdout)
         with zipfile.ZipFile(output) as zf:
             self.assertEqual(zf.read("camera_intrinsics.json"), intr)
             self.assertEqual(zf.read("screen_extrinsics.json"), ext)
         geometry = json.loads(report.read_text(encoding="utf-8"))["geometry"]
         self.assertEqual(geometry["screen_extrinsics"]["views"]["holdout_count"], 1)
-        self.assertEqual(geometry["screen_extrinsics"]["views"]["max_rms_px_holdout"], 0.006)
+        self.assertEqual(geometry["screen_extrinsics"]["views"]["max_rms_px_holdout"], 0.008)
         self.assertEqual((geometry["screen_extrinsics"]["provenance"], geometry["screen_extrinsics"]["status"]), ("synthetic", "synthetic"))
         self.assertEqual(geometry["camera_intrinsics"]["camera"]["fx"], 500.0)
         # validated 几何条目：拒绝下发，既有输出原样保留，目录内无半写的临时文件
@@ -595,6 +664,7 @@ class OpenProfileTests(TempCase):
             "nested": _zip_raw(good + [("calibration/index.json", good[0][1])]),
             "parent": _zip_raw(good + [("../evil.json", b"{}")]),
             "leading-dot": _zip_raw(good + [(".hidden.json", b"{}")]),
+            "newline": _zip_raw(good + [("a.json\n", b"{}")]),
             "backslash": _zip_raw(good + [("sub\\evil.json", b"{}")]),
             "directory": _zip_raw(good + [("calibration/", b"")]),
             "duplicate": _zip_raw(good + [("index.json", good[0][1])]),
@@ -608,6 +678,7 @@ class OpenProfileTests(TempCase):
             "nested": "安全文件名",
             "parent": "安全文件名",
             "leading-dot": "安全文件名",
+            "newline": "安全文件名",
             "backslash": "安全文件名",
             "directory": "目录条目",
             "duplicate": "重名",
@@ -632,6 +703,7 @@ class OpenProfileTests(TempCase):
             "status": {**good, "gray_response.json": _dumps({**body, "status": "validated"})},
             "provenance": {**good, "gray_response.json": _dumps({**body, "provenance": "device"})},
             "kind": {**good, "gray_response.json": _dumps({**body, "kind": "screen_mapping"})},
+            "body-config": {**good, "gray_response.json": _dumps({**body, "device_config_hash": "f" * 64})},
         }
         for label, entries in cases.items():
             with self.subTest(label):
@@ -718,6 +790,55 @@ class OpenProfileTests(TempCase):
 
 
 class WriteSafetyTests(TempCase):
+    def test_cli_preflights_all_input_and_output_aliases(self):
+        session = _write(fixture_bytes(), self.tmp / "session.zip")
+        measure = _write(_dumps(measurement_doc()), self.tmp / "measure.json")
+        geometry = _write(geometry_bytes("screen_extrinsics"), self.tmp / "ext.json")
+        output = _write(b"existing output", self.tmp / "out.zip")
+        args = ["calibrate", str(session), "--measurement", str(measure), "--screen-extrinsics", str(geometry)]
+        for target, report in [(session, None), (measure, None), (geometry, None), (output, output),
+                               (output, session), (output, measure), (output, geometry)]:
+            with self.subTest(target=target, report=report):
+                result = run_cli(*args, "--output", str(target), *(["--report", str(report)] if report else []))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("输出路径冲突", result.stderr)
+                self.assertEqual(output.read_bytes(), b"existing output")
+        for link in (os.link, os.symlink):
+            with self.subTest(link=link.__name__):
+                alias = self.tmp / link.__name__
+                try:
+                    link(geometry, alias)
+                except OSError as exc:
+                    if not isinstance(exc, PermissionError) and getattr(exc, "winerror", None) != 1314:
+                        raise
+                    self.skipTest(f"当前 Windows 权限不允许 {link.__name__}: {exc}")
+                for target, report in ((alias, output), (output, alias)):
+                    result = run_cli(*args, "--output", str(target), "--report", str(report))
+                    self.assertIn("输出路径冲突", result.stderr)
+                    self.assertEqual(result.returncode, 1)
+                self.assertEqual(output.read_bytes(), b"existing output")
+        self.assertEqual(session.read_bytes(), fixture_bytes())
+        self.assertEqual(geometry.read_bytes(), geometry_bytes("screen_extrinsics"))
+        self.assertEqual(measure.read_bytes(), _dumps(measurement_doc()))
+
+    def test_cli_fails_cleanly_for_malformed_measurement_and_profile_summary(self):
+        profile = self.build(fixture_bytes())
+        session = self.tmp / "session.zip"
+        measure = _write(_dumps({"schema_version": "1.0.0"}), self.tmp / "measurement.json")
+        ext = _write(geometry_bytes("screen_extrinsics"), self.tmp / "ext.json")
+        result = run_cli("calibrate", str(session), "--measurement", str(measure), "--output", str(profile), "--screen-extrinsics", str(ext))
+        self.assertIn("measurement.json", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        entries = read_entries(profile.read_bytes())
+        body = json.loads(entries["screen_mapping.json"])
+        body["m_per_px_x"] = {}
+        entries["screen_mapping.json"] = _dumps(body)
+        result = run_cli("check-calibration", str(_write(_zip(entries), profile)))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("通过", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("screen_mapping.json", result.stderr)
+
     def test_failed_write_keeps_existing_output_and_leaves_no_partial_file(self):
         session = _write(fixture_bytes(), self.tmp / "session.zip")
         package = SessionPackage.open(session)

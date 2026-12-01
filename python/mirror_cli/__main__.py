@@ -162,40 +162,43 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     import json
 
     from mirror_core import calibration as cal
-    from mirror_core.canonical import sha256_hex
 
-    package = SessionPackage.open(args.session)
-    measurement = cal.load_json_document(args.measurement, f"--measurement {args.measurement}")
     if args.geometry_dir and (args.camera_intrinsics or args.screen_extrinsics):
         raise ContractError("--geometry-dir 不能与 --camera-intrinsics / --screen-extrinsics 同时使用")
-    device_hash = package.device["device_config_hash"]
-    geometry: dict[str, bytes] = {}
     sources = {"camera_intrinsics": args.camera_intrinsics, "screen_extrinsics": args.screen_extrinsics}
     if args.geometry_dir:
-        missing = [f"{args.geometry_dir}/{name}" for name in cal.GEOMETRY_FILES.values() if not (Path(args.geometry_dir) / name).is_file()]
-        if missing:
-            raise ContractError(
-                f"--geometry-dir {args.geometry_dir}: 缺少几何工具输出 {missing}；"
-                "请先运行 python -m mirror_core.calibration_geometry，或用 --camera-intrinsics / --screen-extrinsics 显式指定已有文件"
-            )
         sources = {kind: str(Path(args.geometry_dir) / name) for kind, name in cal.GEOMETRY_FILES.items()}
-    for kind, path in sources.items():
-        if path:
-            geometry[kind] = cal.load_geometry_item(path, kind, package=package, measurement=measurement)
+    protected = [Path(p) for p in (args.session, args.measurement, *sources.values()) if p]
+    for output_path in (args.output, args.report):
+        if output_path is None:
+            continue
+        target = Path(output_path)
+        for original in protected:
+            if target.resolve() == original.resolve() or (target.exists() and original.exists() and target.samefile(original)):
+                raise ContractError(f"输出路径冲突：{target} 与 {original} 指向同一文件，已保护输入和另一输出")
+        protected.append(target)
+    if args.geometry_dir:
+        missing = [p for p in sources.values() if not Path(p).is_file()]
+        if missing:
+            raise ContractError(f"--geometry-dir {args.geometry_dir}: 缺少几何工具输出 {missing}")
+    package = SessionPackage.open(args.session)
+    measurement = cal.load_json_document(args.measurement, f"--measurement {args.measurement}")
+    geometry = {kind: cal.read_geometry_file(path) for kind, path in sources.items() if path}
     index, files = cal.build_profile(package, measurement, geometry, roi_override=cal.parse_roi_cli(args.roi) if args.roi else None)
     output = cal.write_profile_zip(args.output, index, files)
     # 回读校验：写出的 ZIP 必须能被同一套索引规则打开，且绑定到源会话的 device_config_hash
-    profile = cal.open_profile(output, device_config_hash=device_hash)
+    profile = cal.open_profile(output, device_config_hash=package.device["device_config_hash"])
+    lines = cal.summarize(profile)
     print(f"标定档已生成并通过回读校验: {output}")
     print(f"  源会话: {args.session}（{package.provenance}）")
-    for line in cal.summarize(profile):
+    for line in lines:
         print(f"  {line}")
     if args.report:
         report = {
             "index": index,
             "geometry": {kind: cal.geometry_summary(data) for kind, data in geometry.items()},
             "source_session": str(args.session),
-            "source_session_sha256": sha256_hex(Path(args.session).read_bytes()),
+            "session_id": package.session_id,
         }
         Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"  报告已写入: {args.report}")
@@ -216,9 +219,9 @@ def _cmd_check_calibration(args: argparse.Namespace) -> int:
     if device_hash is not None:
         device_hash = check_sha256(device_hash, "--device-config-hash", "")
     profile = cal.open_profile(args.profile, device_config_hash=device_hash)
-    index = profile["index"]
+    lines = cal.summarize(profile)
     print(f"标定档校验通过: {args.profile}")
-    for line in cal.summarize(profile):
+    for line in lines:
         print(f"  {line}")
     if any(status == "validated" for status in profile["statuses"].values()):
         print("  注意: 含 validated 条目；资格须由 PR-12 独立验证授予，本命令只核对结构")
