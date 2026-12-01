@@ -446,6 +446,20 @@ class FailurePathTests(TempCase):
         ):
             self.assertIn("完整会话", self.build_expect(_rewrite_full(fixture_bytes(), {}, session_patch=change)))
 
+    def test_calibration_rejects_reused_raw_path_or_non_increasing_sensor_time(self):
+        session = gray_session([0, 128, 255])
+        name = f"{BASE_DIR}/attempt.json"
+        for fault, message in (("path", "重复引用原始文件"), ("equal", "必须严格递增"), ("reverse", "必须严格递增")):
+            with self.subTest(fault=fault):
+                attempt = json.loads(read_entries(session)[name])
+                first, second, _ = attempt["frames"]
+                if fault == "path":
+                    second["file"] = first["file"]
+                else:
+                    second["sensor_timestamp_ns"] = str(int(first["sensor_timestamp_ns"]) - (fault == "reverse"))
+                data = _rewrite_full(session, {name: _dumps(attempt)})
+                self.assertIn(message, self.build_expect(data))
+
     def test_gamma_uses_recorded_device_and_camera_results(self):
         levels = [0, 32, 64, 128, 192, 255]
         package = SessionPackage.open(_write(gray_session(levels), self.tmp / "source.zip"))
@@ -489,7 +503,16 @@ class FailurePathTests(TempCase):
         del frames[0]["surface_buffer_post_elapsed_realtime_ns"]
         timing = cal.analyze_timing(package, measure)
         self.assertIsNone(timing["callback_wait_meets_recipe_min_gap"])
+        self.assertIs(timing["exposure_after_request_submit"], True)
+        del frames[1]["request_submit_elapsed_realtime_ns"]
+        timing = cal.analyze_timing(package, measure)
         self.assertIsNone(timing["exposure_after_request_submit"])
+        frames[0]["request_submit_elapsed_realtime_ns"] = str(int(frames[0]["sensor_timestamp_ns"]) + 1)
+        frames[1]["timestamp_source"] = "UNKNOWN"
+        timing = cal.analyze_timing(package, measure)
+        self.assertIs(timing["exposure_after_request_submit"], False)
+        self.assertIs(timing["attempts"][0]["frames"][0]["exposure_after_request_submit"], False)
+        self.assertIsNone(timing["callback_wait_meets_recipe_min_gap"])
         self.assertEqual(timing["display_stable_during_exposure"], "unknown")
 
     def test_black_white_row_transition_is_traceable(self):

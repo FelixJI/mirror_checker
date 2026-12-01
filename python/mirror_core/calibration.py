@@ -476,7 +476,8 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
     recipe = package.recipe
     wait = recipe.get("wait_strategy") if isinstance(recipe.get("wait_strategy"), dict) else {}
     min_gap_ns = _ns(wait.get("min_gap_ns"))
-    verified = timing_input["clock_domain_relation_verified"] and all(
+    confirmed = timing_input["clock_domain_relation_verified"]
+    verified = confirmed and all(
         frame.get("timestamp_source") == "REALTIME" for attempt in package.attempts for frame in attempt["frames"]
     )
 
@@ -502,7 +503,7 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
                 waits.append(wait_ns)
                 all_waits.append(wait_ns)
             after = None
-            if verified and wait_ns is not None:
+            if confirmed and source == "REALTIME" and submit is not None and ts is not None:
                 after = ts >= submit
                 after_submit.append(after)
             result = frame.get("capture_result")
@@ -543,7 +544,7 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
     limits = [
         "surface_buffer_post / request_submit 属于应用回调时钟域（elapsedRealtimeNanos），sensor_timestamp_ns 属于传感器"
         "时间戳源（REALTIME/UNKNOWN）；"
-        + ("所有传感器时间戳报告 REALTIME，与 elapsedRealtimeNanos 同基准，可比较先后" if verified else "未验证两域映射，本档不比较二者先后")
+        + ("所有传感器时间戳报告 REALTIME，与 elapsedRealtimeNanos 同基准，可比较先后" if verified else "未验证两域映射的帧不比较先后")
         + "。Choreographer/Surface 提交不等于屏幕已稳定发光。",
         "屏幕稳定发光时刻未实测（需黑白切换、编码图案混帧检查与逐行检查）；本档不证明曝光窗口落在稳定显示区间，"
         "display_stable_during_exposure 记为 unknown。",
@@ -569,7 +570,7 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
         "recipe_wait_strategy": wait,
         "repeats": recipe.get("repeats"),
         "clock_domain_relation_verified": verified,
-        "clock_domain_method": timing_input["method"] if verified else None,
+        "clock_domain_method": timing_input["method"] if confirmed else None,
         "exposure_known": exposures_known,
         "exposure_time_ns": {"min": min(exposures), "max": max(exposures)} if exposures else None,
         "timestamp_sources": sorted(all_sources),
@@ -798,6 +799,19 @@ def build_profile(
             or any(a.get("capture_status") != "complete" for a in indexed_attempts)
             or any(a.get("capture_status") != "complete" for a in package.attempts)):
         raise ContractError("标定需要完整会话及全部 attempt 的 capture_status=complete")
+    for attempt in package.attempts:
+        paths = set()
+        previous_timestamp = -1
+        for frame in attempt["frames"]:
+            path = frame["file"]
+            timestamp = int(frame["sensor_timestamp_ns"])
+            where = f"{attempt['_path']}: frames[{frame['frame_index']}]"
+            if path in paths:
+                raise ContractError(f"{where}: 标定帧重复引用原始文件 {path!r}")
+            if timestamp <= previous_timestamp:
+                raise ContractError(f"{where}: 标定帧 sensor_timestamp_ns 必须严格递增，前帧 {previous_timestamp}，本帧 {timestamp}")
+            paths.add(path)
+            previous_timestamp = timestamp
     geometry = dict(geometry or {})
     for kind, data in geometry.items():
         if kind not in GEOMETRY_FILES:

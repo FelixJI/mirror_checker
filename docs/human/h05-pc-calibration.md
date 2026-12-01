@@ -22,7 +22,7 @@
 ## 1. 准备
 
 1. 电脑安装 Python 3.11+（仅标准库即可运行；运行测试套件需 `jsonschema`）。
-2. 取得已通过契约校验的诊断会话 ZIP（H03 §4），会话及每次 attempt 均须为 `complete`。先在仓库根目录执行：
+2. 取得已通过契约校验的诊断会话 ZIP（H03 §4），会话及每次 attempt 均须为 `complete`。同一 attempt 中，每帧须引用独立原始文件，传感器时间戳须按帧序严格递增。先在仓库根目录执行：
 
    ```powershell
    $env:PYTHONPATH='python'
@@ -54,7 +54,7 @@
 帧元数据里的 `surface_buffer_post_elapsed_realtime_ns` / `request_submit_elapsed_realtime_ns`
 属于应用回调时钟域（elapsedRealtimeNanos），`sensor_timestamp_ns` 属于传感器时间戳源
 （REALTIME/UNKNOWN）。**没有实测依据时保持 `clock_domain_relation_verified: false`**；
-仅当每帧时间戳源均声明 Android `REALTIME`，且操作者确认并记录核对方法，工具才利用它与 elapsedRealtimeNanos 的共同基准比较先后。任一帧为 `UNKNOWN` 时，布尔声明或文字说明均不启用跨域比较。缺少部分回调时，工具可报告已观察到的违例，不能据此宣布全序列达标。
+操作者确认并记录核对方法后，可对时间戳源为 Android `REALTIME` 的帧比较请求提交与曝光先后，两者共用 elapsedRealtimeNanos 基准。缺少 Surface post 时仍可比较提交与曝光，回调等待时长则记为未知。`UNKNOWN` 帧无法作跨域比较。只要观察到一次曝光早于提交，全序列判据即为 false；其余帧证据不足时，部分帧满足判据只能得出未知。
 
 黑白序列可在 `gray_response.points[].frames[]` 中按 attempt 和 frame_index 定位原帧。逐帧的 `row_mean_range_y`、`max_adjacent_row_jump_y`、`max_jump_row_px` 记录 ROI 内行均值极差、最大相邻行跳变及跳变后首行的原图行号。照明不均也可造成跳变；统计仅覆盖该 ROI 与已采帧，曝光窗口内是否稳定保持 `unknown`。
 
