@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -81,11 +82,11 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AppRoot(activity: MainActivity) {
-    var screen by remember { mutableStateOf("probe") }
-    if (screen == "pattern") {
-        PatternScreen(activity, onExit = { screen = "probe" })
-    } else {
-        ProbeScreen(activity, onOpenPatterns = { screen = "pattern" })
+    var screen by rememberSaveable { mutableStateOf("probe") }
+    when (screen) {
+        "pattern" -> PatternScreen(activity, onExit = { screen = "probe" })
+        "capture" -> DiagnosticCaptureScreen(activity, onExit = { screen = "probe" })
+        else -> ProbeScreen(activity, onOpenPatterns = { screen = "pattern" }, onOpenCapture = { screen = "capture" })
     }
 }
 
@@ -94,7 +95,7 @@ fun AppRoot(activity: MainActivity) {
 // ---------------------------------------------------------------------------
 
 @Composable
-fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit) {
+fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit, onOpenCapture: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var cameraGranted by remember { mutableStateOf(false) }
@@ -176,7 +177,10 @@ fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit) {
                     },
                     enabled = busy == null,
                 ) { Text(if (cameraGranted) "读取相机能力" else "授予相机权限") }
-                OutlinedButton(onClick = onOpenPatterns) { Text("诊断图案") }
+                OutlinedButton(onClick = onOpenPatterns, enabled = busy == null) { Text("诊断图案") }
+            }
+            Button(onClick = onOpenCapture, enabled = busy == null) {
+                Text("离线诊断采集")
             }
         }
         item {

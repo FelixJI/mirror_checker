@@ -59,13 +59,24 @@
         "rotation_at_capture": { "type": "integer", "enum": [0, 90, 180, 270] },
         "natural_orientation": { "enum": ["landscape", "portrait"] },
         "effective_luminous": {
-          "type": "object",
-          "required": ["width_m", "height_m"],
-          "description": "实测有效发光矩形（米），不能由 dpi 或对角线推导",
-          "properties": {
-            "width_m": { "type": "number", "exclusiveMinimum": 0 },
-            "height_m": { "type": "number", "exclusiveMinimum": 0 }
-          }
+          "description": "实测有效发光矩形（米），不能由 dpi 或对角线推导。诊断采集可用 present=false 声明未测量。",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["width_m", "height_m"],
+              "properties": {
+                "present": { "const": true },
+                "width_m": { "type": "number", "exclusiveMinimum": 0 },
+                "height_m": { "type": "number", "exclusiveMinimum": 0 }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["present"],
+              "properties": { "present": { "const": false } },
+              "additionalProperties": false
+            }
+          ]
         }
       }
     },

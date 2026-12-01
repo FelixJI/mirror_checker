@@ -26,6 +26,7 @@ class SessionPackage private constructor(
     val schemaVersion: String = session.requireString("schema_version", Contracts.SESSION_MANIFEST_NAME)
     val sessionId: String = session.requireString("session_id", Contracts.SESSION_MANIFEST_NAME)
     val provenance: String = session.requireString("provenance", Contracts.SESSION_MANIFEST_NAME)
+    val supportStatus: String? = (session["support_status"] as? JsonPrimitive)?.contentOrNull
     val captureStatus: String = session.requireString("capture_status", Contracts.SESSION_MANIFEST_NAME)
     val manifestFileCount: Int = session.requireArray("files", Contracts.SESSION_MANIFEST_NAME).size
 
@@ -81,7 +82,7 @@ class SessionPackage private constructor(
             val device = validateDevice(session, entries)
             val recipe = validateRecipe(session, entries, device)
             val calibrationId = validateCalibration(session, entries, device)
-            validateLayout(entries)
+            validateLayout(session, entries)
             validateExperiment(entries)
 
             val expectedSequence = expectedPatternSequence(recipe)
@@ -111,6 +112,12 @@ class SessionPackage private constructor(
             Contracts.checkEnum(session["capture_status"]?.jsonPrimitive?.contentOrNull, Contracts.CAPTURE_STATUSES, "capture_status", where)
             Contracts.checkEnum(session["transfer_status"]?.jsonPrimitive?.contentOrNull, Contracts.TRANSFER_STATUSES, "transfer_status", where)
 
+            if (session.containsKey("support_status")) {
+                Contracts.checkEnum(
+                    (session["support_status"] as? JsonPrimitive)?.contentOrNull,
+                    setOf("diagnostic"), "support_status", where,
+                )
+            }
             val units = session.requireObject("units", where)
             if (units["length"]?.jsonPrimitive?.contentOrNull != Contracts.UNIT_LENGTH) {
                 throw ContractException(
@@ -210,9 +217,19 @@ class SessionPackage private constructor(
             val stream = camera.requireObject("stream", "device.json: camera")
             stream.requirePositiveInt("width_px", "device.json: camera.stream")
             stream.requirePositiveInt("height_px", "device.json: camera.stream")
-            device.requireObject("display", Contracts.DEVICE_PATH)
+            val luminous = device.requireObject("display", Contracts.DEVICE_PATH)
                 .requireObject("effective_luminous", "device.json: display")
-                .requireNumber("width_m", "device.json: display.effective_luminous")
+            if (luminous["present"] == JsonPrimitive(false)) {
+                if (session["support_status"] != JsonPrimitive("diagnostic") || luminous.size != 1) {
+                    throw ContractException("device.json: 仅诊断会话可声明 display.effective_luminous.present=false")
+                }
+            } else {
+                if (luminous.containsKey("present") && luminous["present"] != JsonPrimitive(true)) {
+                    throw ContractException("device.json: display.effective_luminous.present 必须是布尔值")
+                }
+                luminous.requireNumber("width_m", "device.json: display.effective_luminous")
+                luminous.requireNumber("height_m", "device.json: display.effective_luminous")
+            }
             return device
         }
 
@@ -289,6 +306,10 @@ class SessionPackage private constructor(
                 "wait_strategy.timeout_ns",
                 Contracts.RECIPE_PATH,
             )
+            val camera = recipe.requireObject("camera", Contracts.RECIPE_PATH)
+            if (session["support_status"] != JsonPrimitive("diagnostic") || camera["exposure_time_ns"] != JsonNull) {
+                Contracts.checkNsTimestamp(camera["exposure_time_ns"], "camera.exposure_time_ns", Contracts.RECIPE_PATH)
+            }
             val applicableDev = recipe.requireString("applicable_device_config_hash", Contracts.RECIPE_PATH)
             if (applicableDev != device.requireString("device_config_hash", Contracts.DEVICE_PATH)) {
                 throw ContractException(
@@ -351,10 +372,24 @@ class SessionPackage private constructor(
             return calibrationId
         }
 
-        private fun validateLayout(entries: Map<String, ByteArray>) {
+        private fun validateLayout(session: JsonObject, entries: Map<String, ByteArray>) {
+            val ref = session.requireObject("layout", Contracts.SESSION_MANIFEST_NAME)
+            if (ref["present"] == JsonPrimitive(false)) {
+                if (session["support_status"] != JsonPrimitive("diagnostic") || ref.size != 1 ||
+                    Contracts.LAYOUT_PATH in entries
+                ) {
+                    throw ContractException("session.json: 仅诊断会话可声明 layout.present=false 并省略 layout.json")
+                }
+                return
+            }
             val layout = parseJson(requireEntry(entries, Contracts.LAYOUT_PATH), Contracts.LAYOUT_PATH)
             Contracts.checkSchemaVersion(layout, Contracts.LAYOUT_PATH)
-            layout.requireString("layout_id", Contracts.LAYOUT_PATH)
+            if ((ref.containsKey("present") && ref["present"] != JsonPrimitive(true)) ||
+                ref["path"] != JsonPrimitive(Contracts.LAYOUT_PATH) ||
+                ref["layout_id"] != JsonPrimitive(layout.requireString("layout_id", Contracts.LAYOUT_PATH))
+            ) {
+                throw ContractException("session.json: layout 引用与 layout.json 不一致")
+            }
             val strips = layout.requireArray("strips", Contracts.LAYOUT_PATH)
             if (strips.isEmpty()) {
                 throw ContractException("${Contracts.LAYOUT_PATH}: strips 必须是非空数组")
@@ -430,6 +465,7 @@ class SessionPackage private constructor(
                     validateAttempt(
                         attempt, ajPath, entries, patchId, attemptId,
                         recipeHash, calibrationId, deviceHash, expectedSequence, streamW, streamH,
+                        diagnostic = session["support_status"] == JsonPrimitive("diagnostic"),
                     )
                     attempts.add(ajPath to attempt)
                 }
@@ -449,6 +485,7 @@ class SessionPackage private constructor(
             expectedSequence: List<String>,
             streamW: Int,
             streamH: Int,
+            diagnostic: Boolean,
         ) {
             Contracts.checkSchemaVersion(attempt, ajPath)
             if (attempt.requireString("patch_id", ajPath) != patchId ||
@@ -531,7 +568,9 @@ class SessionPackage private constructor(
                     throw ContractException("$framePath: raw8 帧数据字节数 ${data.size} 与 ${w}x${h}=${w * h} 不一致")
                 }
                 Contracts.checkNsTimestamp(frame["sensor_timestamp_ns"], "sensor_timestamp_ns", frameWhere)
-                Contracts.checkNsTimestamp(frame["exposure_time_ns"], "exposure_time_ns", frameWhere)
+                if (!diagnostic || frame["exposure_time_ns"] != JsonNull) {
+                    Contracts.checkNsTimestamp(frame["exposure_time_ns"], "exposure_time_ns", frameWhere)
+                }
                 Contracts.checkEnum(
                     frame["timestamp_source"]?.jsonPrimitive?.contentOrNull,
                     Contracts.TIMESTAMP_SOURCES,
