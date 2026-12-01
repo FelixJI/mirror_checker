@@ -1,0 +1,174 @@
+# PR-12 误差预算实验协议
+
+> 适用：实施方案 v2 §10.3 PR-12（误差传播）、§12.2「不确定度」行、§12.3。
+> 基线：`64da5c2`。本文只给**协议与空白表**（T-09、T-10 见
+> [pr12-record-templates.md](pr12-record-templates.md)），不含任何预算数值；
+> §6 列出仓库已有的合成证据和尚需的数据/实现。实物协议见
+> [pr12-protocols-h06-h09.md](pr12-protocols-h06-h09.md)。
+
+## 0. 目的与输出
+
+误差预算要回答三个问题，并分别给出数字（填 T-10）：
+
+1. 每个误差源对 `Mx`、`My` 的**随机**贡献有多大（标准差）；
+2. 每个误差源的**系统偏差**（均值偏移）有多大、方向如何；
+3. 两项合起来与候选目标（重复性 ≤ 0.5 个百分点、独立准确度 ≤ 1 个百分点）对照，
+   是否足以支持声明的范围。
+
+「百分点」= 比例数值绝对差 ×100。重复采样只能缩小随机项，**不能**消除固定系统偏差。
+
+## 1. 误差层级
+
+| 层级 | 含义 | 在一次会话中如何变化 | 平均 N 次后 |
+| --- | --- | --- | --- |
+| L1 逐帧 | 散粒噪声、屏幕 PWM、滚动快门混帧、时序抖动 | 每帧独立 | 按 1/√N 缩小 |
+| L2 逐 attempt | 组内微动、对焦呼吸、温漂 | 每个 attempt 独立 | 按 1/√N 缩小 |
+| L3 逐站 | 标记定位位姿、距离读数、支架复位 | 每个站位独立 | 按 1/√N 缩小 |
+| L4 共享（逐会话） | 内参、屏幕物理映射、相机—屏幕外参、灰度响应、打印尺度、条带布局、参考平面、镜面安装 | 整个会话**一次扰动，所有站共用** | **不缩小** |
+| L5 逐设备/版本 | 厂商更新、相机切换、裁切、几何处理 | 资格失效事件 | 重新标定，不平均 |
+
+规则（§12.2）：L4 参数在一次会话扰动中**共同变化**，不能为每块独立随机化同一套标定；
+模型交点与法线来自同一组对应关系，不能当作两类独立观测重复加权。
+
+## 2. 误差源清单与承载字段
+
+| 编号 | 误差源 | 层级 | 承载字段 / 文件 | 现场测量方法 |
+| --- | --- | --- | --- | --- |
+| E01 | 逐帧相位噪声 | L1 | `frames/*.bin`（raw8）、`recipe.json.repeats` | 同一 attempt 内 `repeats>1` 的帧间差；或 H06-A 的逐像素相位标准差 |
+| E02 | 显示—曝光时序（混帧、抖动） | L1 | `attempt.json.frames[].exposure_time_ns / sensor_timestamp_ns / timestamp_source` | H03/H05 黑白切换与编码边缘检查；作为**门槛**处理，不按高斯传播 |
+| E03 | 组内微动 | L2 | `observations.json.stationarity.max_corner_motion_px`、`imu.segments` | H06 全部 attempt 的分布；像素→米用标签边长与距离换算 |
+| E04 | 标记定位位姿 | L3 | `observations.json.preliminary_pose`（`T_L_C`、`reprojection_error_px`、`assumptions`） | 同一站位重复 attempt 的 `T_L_C` 离散度；平面位姿歧义按 PR-05 预检记录 |
+| E05 | 距离约束 | L3 | `DistanceOpticScreen`（M 原点到屏幕中心，§6.3 端点语义） | 尺具 3 次读数的标准差 + 分辨率 + 视差 |
+| E06 | 相机内参与畸变 | L4 | `calibration/index.json` 的 `camera_intrinsics` | 留出视角重投影残差；≥ 3 次独立标定的参数离散度 |
+| E07 | 屏幕物理映射 | L4 | `device.json.display.effective_luminous.width_m/height_m` | 检查线图案下实测 2 次，工具分辨率 |
+| E08 | 相机—屏幕外参 | L4 | `calibration/index.json`（`T_C_D`） | 参考镜标定重复 ≥ 3 次的离散度与残差 |
+| E09 | 灰度响应 | L4 | `calibration/index.json` 的 `gray_response` | 响应拟合残差、调制度、相位残差图 |
+| E10 | 打印尺度 | L4 | `layout.json.strips[].markers[].side_length_m`（横纵分别） | 卡尺量 ≥ 5 枚标签的边长，均值偏差 + 标准差 |
+| E11 | 条带布局（间距、原点差、相对倾斜、不共面） | L4 | `layout.json.strip_relations`、`strips[].markers[].corners_layout_m` | H04 实测；直尺 + 塞尺跨两条检查共面性 |
+| E12 | 参考平面与玻璃 | L4 | `layout.json.mirror_reference.T_M_L / glass_thickness / uncertainty` | 前表面到条带平面距离、玻璃厚度；有效反射面深度 `δ`（未知折射率按假设记） |
+| E13 | 镜面模型（单反射面 vs 双反射） | L4 | 求解参数（模型选择） | H07 厚度修正残差、背镀镜鬼像幅度 |
+| E14 | 配方（频率、相移、亮度） | L1/L2 | `recipe.json.patterns[]`、`display` | 改变频率组或亮度后 H06-A 重做；不同配方不共用预算 |
+| E15 | 拟合模型形式（阶数、迭代） | L4 | `replay.json.fit.terms`、`solver.iterations`、`poly_order` | 合成案例残差（§6），不随实测平均 |
+| E16 | 独立参考链 | 共享 | T-04、T-05 | 零点核验 σ_ref + 复装偏差 + 厚度修正残差 |
+| E17 | 报告场景定义（眼点、目标、`ReferencePlane`） | 共享 | 报告文件 | H07 几何测量误差；所有比较必须使用同一场景 |
+
+## 3. 现场测量方法（填 T-09）
+
+每个源记录：层级、承载字段、工具与分辨率、样本数、σ（随机）或界限、偏差估计。
+最低要求：
+
+- E01/E03：来自 H06-A 的 10 个 attempt，不得用更少样本估计标准差。
+- E04：每个站位 ≥ 2 个 attempt 的 `T_L_C` 平移与旋转离散度；`reprojection_error_px`
+  只是辅助，平面位姿假设须从 `assumptions` 读出并记入 T-09。
+- E05：尺具分辨率、读数次数、视差估计；端点定义写入备注。
+- E06/E08：PR-06 解算的留出残差；重复标定 ≥ 3 次。只有一次标定时，σ 记「未知」，
+  用留出残差作为下界，并在 T-10 备注中声明。
+- E10：横纵向分别量；模板名义值不能替代实测（§4.4）。
+- E11/E12：按 H04；`coplanar_assumption` 若为假定而非实测，按界限计入。
+- E16：零点核验（协议 §3.3）的 σ_ref 与偏差上限。
+- 量不到的源写「未知」，在 T-10 中按「未约束」列出，不得按 0 处理。
+
+## 4. 传播方法
+
+### 4.1 Level 0：一阶敏感度（合成 harness，可在无实物时执行）
+
+用仓库现有正向模型与回放求解生成「真值 + 扰动观测」，逐源求敏感度
+`S_p = ∂Mx/∂p`、`∂My/∂p`（中心差分，步长取 `2σ_p` 或写明的固定步）。
+现有接口（`python/mirror_core/optics/`）：
+
+```python
+from dataclasses import replace
+from mirror_core.optics import forward, solve
+from mirror_core.optics.forward import Camera, Screen
+from mirror_core.optics.surfaces import CylinderSurface
+
+cam = Camera(center_m=(..., ..., ...), image_width_px=..., image_height_px=..., focal_length_px=...)
+screen = Screen(center_m=(..., ..., ...), width_m=..., height_m=...)
+surface = CylinderSurface(radius_m=..., sign=..., axis="x")  # 真值表面（或 Plane/Sphere）
+truth = forward.trace_scene(surface, cam, screen)
+
+# E06 内参：保持强度不变，按扰动后的相机重新生成每像素射线
+pert_cam = replace(cam, focal_length_px=cam.focal_length_px * (1 + dp))
+obs = [replace(o, ray_direction=pert_cam.pixel_ray(*o.pixel)) for o in truth.observations]
+case = replace(truth, camera=pert_cam, observations=tuple(obs))
+
+# E07/E08 屏幕映射与外参：replace(case, screen=replace(screen, width_m=..., center_m=...))
+# E12 参考平面：solve_from_observations(..., reference_plane=((0, 0, dz), (0, 0, 1)))
+# E01/E09 相位与响应噪声：对 o.y_intensities / o.x_intensities 加噪后再解码
+res = solve.solve_from_observations(case, reference_plane=surface.reference_plane)
+```
+
+`reference_plane` 是真值表面自己的名义基准平面（见 `python/mirror_core/optics/cases.py`
+的 `run_case`），即外部距离/姿态约束。扰动真值与扰动求解端必须一致地处理：内参误差
+只改**求解端**的射线，不改真值；
+屏幕尺寸误差只改求解端的 `screen`；只有参考平面同时影响两侧时才按两侧处理，并写明。
+当前可输出的敏感度量：`res.fit.cxx/cxy/cyy`、逐像素 `normal_m`、`slope_xy`；
+`Mx/My` 敏感度依赖 PR-09（§6）。
+
+### 4.2 Level 1：分层蒙特卡洛
+
+1. 对每个 L4 源，**每次实现只抽一个值**，全部站共用；L3 每站一个值；L1/L2 每帧/每组一个值。
+   禁止在站间独立随机化同一套标定。
+2. 实现数 N ≥ 500（95% 区间的分位数估计需要此量级）；固定随机种子并写入 `parameter_hash`。
+3. 输出：`Mx`、`My` 的标准差、2.5%/97.5% 分位、均值偏移；先逐源单独扰动（一次一源），
+   再全部合成。逐源贡献 `c_p = S_p · σ_p`，与蒙特卡洛结果互相核对。
+4. 相关源（E10 与 E11 都来自同一次打印与粘贴；E12 与 E16 共用布局测量）按联合抽样，
+   不按独立源做方和根。
+
+### 4.3 共享误差的合成规则
+
+- 单站一次结果：`y = f(p_L4, p_L3, p_L2, p_L1)`。
+- 固定重复：`Var_fixed = σ_L1² + σ_L2²`；重摆：`Var_remount = Var_fixed + σ_L3²`；
+  跨会话/跨日再加 `σ_L4²`。H06-A/B 直接给出前两项。
+- N 站平均：`Var(mean_N) = (σ_L1² + σ_L2² + σ_L3²) / N + σ_L4²` —— L4 **不随 N 缩小**。
+- 随机项独立时方和根；系统偏差项**代数和**，并给出区间 `[Σb − kσ, Σb + kσ]`。
+- 与 H07 比较时，E11/E16/E17 为共享源，差值中已部分抵消；报告时说明，不重复计入。
+
+### 4.4 Level 2：区间覆盖率的实证检查
+
+1. 用 H06-A/B 的实测离散度对照预测的随机项；重摆分量对照 L3 预测。
+2. 用 H07 的独立结果对照预测区间：统计落入区间的比例。n < 10 只能发现粗大错误，
+   不得声明任何覆盖率；n ≥ 10 才可报告覆盖率并写明 n。
+3. 固定系统偏差只能由 H07 这类独立参考发现；重复采样不能替代。
+
+### 4.5 解析核对项（用于校验 Level 0 的量级）
+
+- 有效反射面深度与复装偏差：`ΔM ≈ ∓ 2ΔD / D`，`D = d_c + d_t`，`ΔD = δ` 或 `ε`
+  （推导见实物协议 §3.2）。算例（假设输入）：`D = 1.5 m`，`ΔD = 1 mm` → 约 0.13 个百分点。
+- 深度—斜率耦合：基准平面偏离 1 mm 时法线出现 > 10× 的可测系统偏差
+  （[docs/optics.md](../optics.md) §4.1，`test_reference_plane_must_match_external_constraint`）。
+  E05/E12 对比例的敏感度通常远大于逐帧噪声，预算表中不得把二者同等对待。
+- 打印尺度：`M` 对参考尺度误差近似一阶线性；横纵尺度误差分别进入 `Mx`、`My`，
+  并直接进入 `Mx/My`。
+
+## 5. 预算汇总与门槛判定（T-10）
+
+1. 逐源列出 `S_p`、`σ_p`、`c_p`（Mx、My 分列）、`b_p`、相关源与「未知/未约束」。
+2. 随机合计 = 独立源方和根；系统合计 = 偏差代数和及区间；未约束源单列，不并入合计。
+3. 对照：
+   - 随机合计 > 0.5 个百分点 → 不满足重复性目标；
+   - |系统合计| + 随机合计 > 1 个百分点 → 不满足独立准确度目标；
+   - E16 参考链 > 1/3 个百分点 → 先改进参考或缩小声明（§12.3）；
+   - 存在未约束的 L4 源 → 只能授予 `diagnostic`。
+4. 记录最差情况与系统趋势；标定拟合数据不兼任验证数据。
+5. 任何算法改动后重算手机、平板与合成样例（PR-12 验收），比较 T-10 前后差异。
+
+## 6. 仓库已有证据与尚缺项
+
+**已有（合成，`provenance=synthetic`，只证明数学实现，不代表实物）**：
+`docs/optics.md` §5 的案例误差表与 §4.1 的显式近似（基准平面 1 mm → 法线 > 10× 系统偏差；
+波纹向二次项泄漏 −5.75%，预算 15%；3 轮迭代收敛）。这些是 E12/E15 的实现级证据。
+
+**尚需数据**：全部 E01–E17 的现场测量（T-09 空白）；H06 方差分量；H07 零点核验。
+
+**尚需实现**：
+- PR-07：真实会话 → 单站点/法线/斜率（当前 `solve` 返回 2）；
+- PR-09：`Mx/My` 与区间（没有它无法定义 `S_p`）；
+- PR-06：内参与外参的协方差或重复标定离散度；
+- PR-12 后续：Level 0/1 harness 代码、`parameter_hash` 纳入随机种子、回归清单自动重算。
+
+## 7. 执行顺序
+
+1. 现在：按 §2/§3 开始采集能测的 L4 源（E07、E10、E11、E12、E16 的参考链部分）。
+2. PR-07/09 可用：Level 0 敏感度 → H06 方差分量 → Level 1 → T-10 初版。
+3. H07 完成后：Level 2 覆盖率检查，更新 T-10 与资格判定。
