@@ -119,8 +119,8 @@ def _marker_frame(corners):
     ey = [c3[i] - c0[i] for i in range(3)]
     n = [ex[1] * ey[2] - ex[2] * ey[1], ex[2] * ey[0] - ex[0] * ey[2], ex[0] * ey[1] - ex[1] * ey[0]]
     norm = math.sqrt(sum(v * v for v in n)) or 1.0
-    n = [v / norm for v in n]
-    # 翻转法线使其指向相机侧：由调用方根据相机位置决定
+    # 从正面看，TL→TR 向右、TL→BL 向下；右 × 下 指向纸背。
+    n = [-v / norm for v in n]
     center = [sum(c[i] for c in corners) / 4 for i in range(3)]
     return center, n
 
@@ -143,12 +143,13 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
             to_cam = [cam_in_L[i] - center_L[i] for i in range(3)]
             dist = math.sqrt(sum(v * v for v in to_cam))
             cos_inc = sum(normal_L[i] * to_cam[i] for i in range(3)) / (dist or 1.0)
-            incidence = math.degrees(math.acos(max(-1.0, min(1.0, abs(cos_inc)))))
+            incidence = math.degrees(math.acos(max(-1.0, min(1.0, cos_inc))))
             rec = {
                 "tag_id": m["tag_id"],
                 "strip_id": strip["strip_id"],
                 "distance_m": dist,
                 "incidence_deg": incidence,
+                "front_facing": cos_inc > 0,
                 # 投影面积比 = |cos 入射角|：对角线轴倾斜的“塌缩菱形”边长比仍接近 1，但面积比会明显下降
                 "area_ratio": abs(cos_inc),
                 "visible": False,
@@ -170,7 +171,7 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
                 rec["inside_image"] = inside
                 # 可见 = 在画面内、像素够大，且边长比与投影面积比（入射角 < ~78°）都不过低
                 rec["visible"] = (
-                    inside and mn >= opts["min_tag_px"] * 0.5 and rec["foreshortening"] >= 0.2 and rec["area_ratio"] >= 0.2
+                    rec["front_facing"] and inside and mn >= opts["min_tag_px"] * 0.5 and rec["foreshortening"] >= 0.2 and rec["area_ratio"] >= 0.2
                 )
             markers.append(rec)
             if rec["visible"]:
@@ -188,6 +189,8 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
                 "hint": "拉远相机、缩窄测量通道或在已知位置增加内部参考条；不能靠软件假定不可见条带仍提供定位",
             }
         )
+    if not strips_seen and any(m["inside_image"] and not m["front_facing"] for m in markers):
+        issues.append({"code": "back_face", "message": "画面内有背向相机的标记", "hint": "将相机移到印刷面一侧"})
     small = [m for m in markers if m["visible"] and m["min_edge_px"] < opts["min_tag_px"]]
     if small:
         issues.append(
@@ -229,7 +232,7 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
         if len(xs) >= 2 and abs(list(xs.values())[0] - list(xs.values())[1]) < 0.15 * camera.width_px:
             issues.append({"code": "small_lateral_baseline", "message": "两条条带在图中相距过近（<15% 画宽）", "hint": "横向基线不足，位姿对噪声敏感；增大条带间距或缩短距离"})
     vis = [m for m in markers if m["visible"]]
-    required_distance = _framing_distance(camera, all_pts_C, T_C_L.translation_m[2], opts["border_px"])
+    framing = _framing_distance_range(camera, all_pts_C, T_C_L.translation_m[2], opts["border_px"])
 
     status = STATUS_OK
     if any(i["code"] in ("single_side_only", "no_tag_visible") for i in issues) or not vis:
@@ -246,12 +249,13 @@ def evaluate_station(layout: dict, camera: CameraModel, T_L_C: Transform, option
         "markers": markers,
         "min_tag_px": min((m["min_edge_px"] for m in vis), default=None),
         "min_foreshortening": min((m["foreshortening"] for m in vis), default=None),
-        "required_distance_for_all_tags_m": required_distance,
+        "framing_distance_range_m": framing,
+        "required_distance_for_all_tags_m": framing["min"] if framing is not None else None,
         "issues": issues,
     }
 
 
-def _framing_distance(camera: CameraModel, corners_C: list, origin_depth: float, border: float) -> float | None:
+def _framing_distance_range(camera: CameraModel, corners_C: list, origin_depth: float, border: float) -> dict | None:
     """光轴平移后的 L 原点深度；偏心主点可能使可行区间有上界或为空。"""
     if border < 0 or 2 * border >= min(camera.width_px, camera.height_px):
         raise ContractError("border_px 必须保留非空画面")
@@ -271,7 +275,9 @@ def _framing_distance(camera: CameraModel, corners_C: list, origin_depth: float,
                 upper = min(upper, projected_offset / margin - z)
             elif projected_offset > 0:
                 return None
-    return origin_depth + lower if lower <= upper else None
+    if lower > upper:
+        return None
+    return {"min": origin_depth + lower, "max": origin_depth + upper if math.isfinite(upper) else None}
 
 
 def _options(options: dict | None) -> dict:
@@ -341,7 +347,14 @@ def evaluate_path(
     counts = {s: sum(1 for r in results if r["status"] == s) for s in (STATUS_OK, STATUS_DEGRADED, STATUS_INSUFFICIENT)}
     overall = STATUS_INSUFFICIENT if counts[STATUS_INSUFFICIENT] else (STATUS_DEGRADED if counts[STATUS_DEGRADED] else STATUS_OK)
     worst_px = min((r["min_tag_px"] for r in results if r["min_tag_px"] is not None), default=None)
-    distances = [r["required_distance_for_all_tags_m"] for r in results]
+    ranges = [r["framing_distance_range_m"] for r in results]
+    common_range = None
+    max_lower = None
+    if all(bounds is not None for bounds in ranges):
+        max_lower = max(bounds["min"] for bounds in ranges)
+        min_upper = min((bounds["max"] for bounds in ranges if bounds["max"] is not None), default=None)
+        if min_upper is None or max_lower <= min_upper:
+            common_range = {"min": max_lower, "max": min_upper}
     report = {
         "schema_version": layout["schema_version"],
         "layout_id": layout["layout_id"],
@@ -366,7 +379,8 @@ def evaluate_path(
             **counts,
             "status": overall,
             "worst_min_tag_px": worst_px,
-            "max_required_distance_for_all_tags_m": max(distances) if all(d is not None for d in distances) else None,
+            "max_required_distance_for_all_tags_m": max_lower,
+            "common_framing_distance_range_m": common_range,
         },
         "stations": results,
     }
@@ -384,8 +398,13 @@ def summarize_lines(report: dict) -> list[str]:
     ]
     for st in report["stations"]:
         flag = "OK" if st["status"] == STATUS_OK else st["status"].upper()
-        distance = st["required_distance_for_all_tags_m"]
-        framing = f"全见需 ≥ {distance:.2f} m" if distance is not None else "沿当前光轴无全见距离"
+        bounds = st["framing_distance_range_m"]
+        if bounds is None:
+            framing = "沿当前光轴无法让全部角点入画"
+        elif bounds["max"] is None:
+            framing = f"全部角点入画距离 ≥ {bounds['min']:.6g} m"
+        else:
+            framing = f"全部角点入画距离 [{bounds['min']:.6g}, {bounds['max']:.6g}] m"
         px = f"{st['min_tag_px']:.0f}px" if st["min_tag_px"] is not None else "无标记"
         lines.append(
             f"  [{flag}] {st['station_id']}: 条带 {','.join(st['strips_visible']) or '无'}，最小边长 {px}，"

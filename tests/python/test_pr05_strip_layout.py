@@ -620,6 +620,25 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "checked_coplanar"):
             layout_mod.build_layout(self.tpl, m)
 
+    def test_layout_id_separator_is_reserved_and_old_records_load(self) -> None:
+        old = layout_mod.build_layout(self.tpl, self.meas)
+        for name, installation in (("a--b", "c"), ("a", "b--c")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                m = copy.deepcopy(self.meas)
+                m["layout_name"] = name
+                m["installation"]["installation_id"] = installation
+                with self.assertRaisesRegex(ContractError, "分隔符"):
+                    layout_mod.build_layout(self.tpl, m)
+                old["layout_name"] = name
+                old["installation"]["installation_id"] = installation
+                old["layout_id"] = "a--b--c"
+                path = layout_mod.write_json(Path(tmp) / "a--b--c.json", old)
+                self.assertEqual(layout_mod.load_layout(path), old)
+                with self.assertRaisesRegex(ContractError, "分隔符"):
+                    layout_mod.register_layout(old, tmp)
+                self.assertEqual(layout_mod.load_registry(tmp)["layouts"][0]["path"], path.name)
+        self.assertEqual(layout_mod.layout_id_for("a-b", "c-d"), "a-b--c-d")
+
     def test_parallel_depth_difference_requires_measured_poses(self) -> None:
         m = self.meas
         rotation = rotation_from_axis_angle([0, 1, 0], 0.1)
@@ -746,6 +765,41 @@ class VisibilityTests(unittest.TestCase):
             self.assertAlmostEqual(cam.hfov_deg, hfov)
         cam = vis.CameraModel(1000, 1000, 1000, 1000, 0, 500, "calibrated")
         self.assertIsNone(vis.evaluate_station(layout, cam, station)["required_distance_for_all_tags_m"])
+
+    def test_all_projected_markers_face_away_from_camera(self) -> None:
+        layout = self._layout()
+        # 相机位于印刷面背后，光轴仍朝向标签。
+        pose = Transform.from_pose("C", "L", ((-1, 0, 0), (0, -1, 0), (0, 0, 1)), (0, -0.2, -0.6))
+        camera = vis.CameraModel(1000, 1000, 1000, 1000, 500, 500, "calibrated")
+        st = vis.evaluate_station(layout, camera, pose)
+        self.assertTrue(all(m["inside_image"] for m in st["markers"]))
+        self.assertTrue(all(not m["front_facing"] and m["incidence_deg"] > 90 for m in st["markers"]))
+        self.assertEqual(st["status"], vis.STATUS_INSUFFICIENT)
+        self.assertEqual(st["strips_visible"], [])
+        self.assertIn("back_face", {issue["code"] for issue in st["issues"]})
+        self.assertIsNotNone(st["framing_distance_range_m"])
+
+    def test_framing_upper_bound_in_path_report_and_cli(self) -> None:
+        layout = self._layout()
+        corners = [[0.01, 0.02, 0], [0.04, 0.02, 0], [0.04, -0.02, 0], [0.01, -0.02, 0]]
+        layout["strips"] = [{"strip_id": "left", "markers": [{"tag_id": 0, "corners_layout_m": corners}]}]
+        cam = vis.CameraModel(1000, 1000, 1000, 1000, 5, 500, "calibrated")
+        stations = vis.raster_stations(0, 0, 0.1, 0, 4.0)
+        report = vis.evaluate_path(layout, cam, stations)
+        st = report["stations"][0]
+        bounds = st["framing_distance_range_m"]
+        self.assertAlmostEqual(bounds["min"], 20 / 492)
+        self.assertAlmostEqual(bounds["max"], 10 / 3)
+        self.assertEqual(st["required_distance_for_all_tags_m"], bounds["min"])
+        self.assertEqual(report["summary"]["common_framing_distance_range_m"], bounds)
+        self.assertFalse(st["markers"][0]["inside_image"])
+        self.assertTrue(st["markers"][0]["front_facing"])
+        self.assertIn(f"[{bounds['min']:.6g}, {bounds['max']:.6g}]", "\n".join(vis.summarize_lines(report)))
+        # 右移相机后所有角点落在主点左侧，无任何可行工作距离。
+        report = vis.evaluate_path(layout, cam, stations + vis.raster_stations(0.1, 0.1, 0.1, 0, 4.0))
+        self.assertIsNone(report["stations"][1]["framing_distance_range_m"])
+        self.assertIsNone(report["summary"]["common_framing_distance_range_m"])
+        self.assertIn("无法让全部角点入画", "\n".join(vis.summarize_lines(report)))
 
     def test_grazing_view_catches_diagonal_collapse(self) -> None:
         # 标记绕对角轴 [1,1,0] 倾斜 75°：投影成“塌缩菱形”，边长比接近 1 但入射角很大

@@ -465,16 +465,23 @@ def build_layout(template: dict, measurement: dict) -> dict:
 
 def layout_id_for(layout_name: object, installation_id: object, where: str = "layout") -> str:
     """记录 ID 由两个受限标识组成，同时用作登记文件名。"""
-    check_identifier(layout_name, "layout_name", where)
-    check_identifier(installation_id, "installation_id", where)
+    for value, field in ((layout_name, "layout_name"), (installation_id, "installation_id")):
+        identifier = check_identifier(value, field, where)
+        if LAYOUT_ID_SEPARATOR in identifier:
+            raise ContractError(f"{where}: {field} 不能包含安装记录分隔符 {LAYOUT_ID_SEPARATOR!r}")
     return f"{layout_name}{LAYOUT_ID_SEPARATOR}{installation_id}"
 
 
-def check_layout_id(layout: dict, where: str = "layout.json") -> None:
-    """layout_id 必须等于 ``<layout_name>--<installation.installation_id>``（不依赖内容哈希）。"""
+def check_layout_id(layout: dict, where: str = "layout.json", *, allow_legacy: bool = False) -> None:
+    """新登记的分段不得含分隔符；旧文件利用其中保存的两个字段核对原 ID。"""
     inst = layout.get("installation")
     inst_id = inst.get("installation_id") if isinstance(inst, dict) else None
-    if layout.get("layout_id") != layout_id_for(layout.get("layout_name"), inst_id, where):
+    name = layout.get("layout_name")
+    if allow_legacy:
+        expected = f"{check_identifier(name, 'layout_name', where)}{LAYOUT_ID_SEPARATOR}{check_identifier(inst_id, 'installation_id', where)}"
+    else:
+        expected = layout_id_for(name, inst_id, where)
+    if layout.get("layout_id") != expected:
         raise ContractError(
             f"{where}: layout_id={layout.get('layout_id')!r} 必须是 <layout_name>--<installation_id>"
             f"（实际 {layout.get('layout_name')!r} / {inst_id!r}）；条带移动、重贴或重印后必须用新的安装记录标识重新登记"
@@ -711,7 +718,7 @@ def load_layout(path: str | Path) -> dict:
     doc = load_json_document(path, "layout.json")
     validate_layout_document(doc, "layout.json")
     if "layout_name" in doc:
-        check_layout_id(doc, "layout.json")
+        check_layout_id(doc, "layout.json", allow_legacy=True)
     return doc
 
 

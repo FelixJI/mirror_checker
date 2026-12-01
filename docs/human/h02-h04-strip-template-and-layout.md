@@ -135,7 +135,7 @@ $measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' |
 
 `register` 输出 `out/layouts/<layout_id>.json` 与 `index.json`，其中
 **`layout_id = <layout_name>--<installation_id>`**，两段都是受限标识（§3 第 6 步），
-同时就是文件名；没有几何哈希，身份不依赖测量值的舍入结果。
+同时就是文件名。新登记的两段均不得含保留分隔符 `--`，单个连字符可用；历史文件可按已存的两段及原 ID 回读。
 
 - **幂等**：同一安装记录、内容一致的重试不会重写文件（CLI 提示“幂等”）。
 - **不覆盖历史**：同一 `installation_id` 但内容不同（条带被移动、重贴、重印后复用了旧标识）
@@ -174,11 +174,10 @@ python -m mirror_cli visibility --layout L.json --camera camera.json --distance 
 - 每站输出：可见条带、每枚标记的最小/最大边像素、前缩比（投影边长比）、入射角、面积比
   `area_ratio`（投影面积 / 正对面积）、`required_distance_for_all_tags_m`，以及两距离对焦提示
   （条带在 d、屏幕虚像约 2d，须同一对焦配置下都清晰）。
-- 标记“可见”需满足：全部角点在画面内（留边框）、最小边 ≥ 阈值的一半（15 px）、前缩比 ≥ 0.2 且
+- 标记“可见”需满足：相机在印刷面一侧（`front_facing`）、全部角点在画面内（留边框）、最小边 ≥ 阈值的一半（15 px）、前缩比 ≥ 0.2 且
   面积比 ≥ 0.2（相当于入射角 < ~78°）；介于该下限与 30 px / 0.5 之间的仍算可见但记为 `degraded`。
-- `required_distance_for_all_tags_m`：单站看到全部标记所需的最小工作距离，以 L 原点沿光轴的深度
-  表示——对每个角点取横、纵两轴的最远需求（四条边的可用像素距离分别为 `cx−边框`、`W−边框−cx`、`cy−边框`、`H−边框−cy`），与相机
-  当前距离无关，只取决于朝向与横向偏移；长条由纵向决定。计算范围为标记角点；给定朝向下沿光轴无法使所有角点入画时返回 `null`。
+- 每站的 `framing_distance_range_m` 给出沿当前光轴平移时全部角点入画的 L 原点深度区间（米）。`min` 为下界，`max` 为上界；`max: null` 表示无上界，整个字段为 `null` 表示无解。对偏心主点，左右上下分别按到各自图像边界的可用像素数求解。正反面、像素大小和前缩条件在实际站位另行判定。
+- `required_distance_for_all_tags_m` 保留区间下界以兼容旧报告。跨站共用同一深度时读取 `summary.common_framing_distance_range_m`，它是所有站位入画区间的交集。
 - 状态：`ok`；`degraded`（标记 < 30 px、前缩比 < 0.5、两条太近、每条可见标记太少、`grazing_view`：
   可见标记入射角 > `max_incidence_deg`（默认 60°，见 `thresholds`）——绕对角轴倾斜的“塌缩菱形”
   边长比接近 1，只看前缩比会漏检）；
