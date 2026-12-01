@@ -353,6 +353,7 @@ class GeometryImportTests(TempCase):
         self.assertEqual(profile["index"]["applicable_conditions"]["missing_kinds"], [])
         self.assertFalse(profile["index"]["applicable_conditions"]["quantitative_ready"])
         summary = cal.geometry_summary(ext)
+        self.assertIsNone(summary["parameter_uncertainty"])
         self.assertEqual(summary["views"]["holdout_count"], 1)
         self.assertEqual(summary["views"]["fit_count"], 3)
         self.assertEqual(summary["views"]["max_rms_px_holdout"], 0.008)
@@ -364,6 +365,7 @@ class GeometryImportTests(TempCase):
         self.assertEqual((camera["fx"], camera["fy"], camera["cx"], camera["cy"]), (500.0, 500.0, 32.0, 24.0))
         self.assertEqual(camera["distortion_coefficients"]["k3"], 0.0)
         lines = "\n".join(cal.summarize(profile))
+        self.assertIn("参数不确定度未知（旧几何条目未记录）", lines)
         self.assertIn("几何条目 screen_extrinsics: status=synthetic，图像 64×48 px，视图 fit 3 / holdout 1，留出最大 RMS 0.0080 px（上限 0.05）", lines)
         self.assertIn("K fx=500.0 fy=500.0 cx=32.0 cy=24.0 px，brown_conrady", lines)
         self.assertIn("安卓不可导入：provenance=synthetic", lines)
@@ -993,6 +995,8 @@ class CombinedGeometryModuleTests(TempCase):
         package = SessionPackage.open(session)
         self.assertEqual((package.device["camera"]["stream"]["width_px"], package.device["camera"]["stream"]["height_px"]), (1280, 960))
         observations, _, center = geometry_fixture.synthetic_observations()
+        fx_budget = {"status": "reported", "unit": "px", "basis": "standard_uncertainty", "source": "synthetic/budget#fx", "value": 0.25}
+        observations["board"]["parameter_uncertainty"] = {"fx": fx_budget}
         observations["device_config_hash"] = package.device["device_config_hash"]
         for model in ("board", "screen"):
             for row in observations[model]["views"]:
@@ -1018,6 +1022,8 @@ class CombinedGeometryModuleTests(TempCase):
         self.assertIn("缺项: 无", result.stdout)
         self.assertIn("几何条目 camera_intrinsics: status=synthetic，图像 1280×960 px，视图 fit 5 / holdout 1", result.stdout)
         self.assertIn("几何条目 screen_extrinsics: status=synthetic，图像 1280×960 px，视图 fit 3 / holdout 1", result.stdout)
+        self.assertIn("fx=0.25 px (standard_uncertainty)", result.stdout)
+        self.assertIn("未知 rx, ry, rz, tx, ty, tz", result.stdout)
         self.assertIn("安卓不可导入：provenance=synthetic", result.stdout)
         with zipfile.ZipFile(output) as zf:
             for name in ("camera_intrinsics.json", "screen_extrinsics.json"):
@@ -1027,11 +1033,18 @@ class CombinedGeometryModuleTests(TempCase):
             self.assertEqual((geometry[kind]["provenance"], geometry[kind]["status"]), ("synthetic", "synthetic"))
             self.assertLess(geometry[kind]["views"]["max_rms_px_holdout"], 0.05)
         camera = geometry["camera_intrinsics"]
+        self.assertEqual(camera["parameter_uncertainty"]["fx"], fx_budget)
         self.assertEqual(camera["views"]["fit_count"], 5)
         for key, expected in (("fx", 802), ("fy", 791), ("cx", 641.4), ("cy", 472.8)):
             self.assertAlmostEqual(camera["camera"][key], expected, delta=0.01)
         self.assertEqual(camera["camera"]["distortion_coefficients"]["k3"], 0.0)
         screen = geometry["screen_extrinsics"]
+        raw = json.loads((geometry_dir / "screen_extrinsics.json").read_bytes())
+        self.assertEqual(screen["parameter_uncertainty"], raw["parameter_uncertainty"])
+        self.assertEqual(screen["screen"]["rotation_uncertainty_convention"], raw["rotation_uncertainty_convention"])
+        for key, value in (("parameter_uncertainty", {}), ("rotation_uncertainty_convention", "Euler XYZ")):
+            with self.subTest(key=key), self.assertRaisesRegex(ContractError, "parameter_uncertainty"):
+                cal.build_profile(package, doc, {"screen_extrinsics": _dumps({**raw, key: value})})
         self.assertEqual(screen["views"]["holdout_pose_ids"], ["mirror-3"])
         self.assertAlmostEqual(screen["screen"]["translation_norm_m"], math.sqrt(sum(c * c for c in center)), delta=3e-5)
         self.assertLess(abs(screen["screen"]["center_distance_error_m"]), 0.0002)

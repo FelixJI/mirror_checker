@@ -16,6 +16,7 @@ _CAMERA_PARAMETER_UNITS = {
     "k1": "1", "k2": "1", "p1": "1", "p2": "1", "k3": "1",
 }
 _SCREEN_PARAMETER_UNITS = {"rx": "rad", "ry": "rad", "rz": "rad", "tx": "m", "ty": "m", "tz": "m"}
+_ROTATION_UNCERTAINTY_CONVENTION = "R_true = Exp([delta_r_C]x) @ R_C_D"
 
 
 def _text(record, key):
@@ -63,6 +64,28 @@ def _parameter_uncertainty(record, units, section):
             raise ValueError(f"{where} 字段与不确定度状态不符")
         result[name] = dict(entry)
     return result
+
+
+def read_parameter_uncertainty(item: dict) -> dict | None:
+    """读取几何条目的完整逐分量记录。旧条目缺该字段返回 None；无效记录抛 ValueError。"""
+    if "parameter_uncertainty" not in item:
+        return None
+    kind = item.get("kind")
+    if kind == "camera_intrinsics":
+        units = _CAMERA_PARAMETER_UNITS
+    elif kind == "screen_extrinsics":
+        units = _SCREEN_PARAMETER_UNITS
+        if item.get("rotation_uncertainty_convention") != _ROTATION_UNCERTAINTY_CONVENTION:
+            raise ValueError(f"{kind}.rotation_uncertainty_convention 必须为 {_ROTATION_UNCERTAINTY_CONVENTION}")
+    else:
+        raise ValueError(f"不支持的几何条目 kind={kind!r}")
+    supplied = item["parameter_uncertainty"]
+    if not isinstance(supplied, dict) or supplied.keys() != units.keys():
+        raise ValueError(f"{kind}.parameter_uncertainty 必须覆盖全部参数 {', '.join(units)}，缺测参数应记录 unknown")
+    try:
+        return _parameter_uncertainty(item, units, kind)
+    except (KeyError, OverflowError) as exc:
+        raise ValueError(f"{kind}.parameter_uncertainty 含缺失字段或数值越界（{exc}）") from exc
 
 
 def _array(value, shape, name):
@@ -313,7 +336,7 @@ def solve_geometry(data: dict) -> dict:
             "independent_center_distance": screen["independent_center_distance"],
             "center_distance_error_m": distance_error,
             "parameter_uncertainty": screen_uncertainty,
-            "rotation_uncertainty_convention": "R_true = Exp([delta_r_C]x) @ R_C_D",
+            "rotation_uncertainty_convention": _ROTATION_UNCERTAINTY_CONVENTION,
         },
     }
 

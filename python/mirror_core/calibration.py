@@ -1033,6 +1033,16 @@ def _validate_screen_extrinsics(doc: dict, where: str, limit: float, measurement
         raise ContractError(f"{where}: T_C_D 平移模与独立 distance_m 的偏差 {actual} m，申报 {error} m，容差 {tolerance} m")
 
 
+def _geometry_uncertainty(doc: dict, where: str) -> dict | None:
+    """旧几何条目可缺少整项；新版逐参数记录复用解算器的单位与证据契约。"""
+    from .calibration_geometry import read_parameter_uncertainty
+
+    try:
+        return read_parameter_uncertainty(doc)
+    except ValueError as exc:
+        raise ContractError(f"{where}: parameter_uncertainty 无效（{exc}）") from exc
+
+
 def validate_geometry_doc(doc: Any, kind: str, where: str, package: SessionPackage, measurement: dict) -> dict:
     """按几何工具的真实输出结构核对一条几何条目：kind/来源/状态/配置绑定、图像分辨率、屏幕尺寸、fit+holdout。"""
     if kind not in GEOMETRY_FILES:
@@ -1077,6 +1087,7 @@ def validate_geometry_doc(doc: Any, kind: str, where: str, package: SessionPacka
         _validate_camera_intrinsics(doc, where, size, limit)
     else:
         _validate_screen_extrinsics(doc, where, limit, measurement)
+    _geometry_uncertainty(doc, where)
     return doc
 
 
@@ -1117,6 +1128,7 @@ def geometry_summary(data: bytes) -> dict:
         "device_config_hash": doc.get("device_config_hash"),
         "image_size_px": doc.get("image_size_px"),
         "max_pose_rms_px": doc.get("max_pose_rms_px"),
+        "parameter_uncertainty": _geometry_uncertainty(doc, doc.get("kind") or "几何条目"),
         "views": {
             "fit_count": len(fit),
             "holdout_count": len(holdout),
@@ -1146,6 +1158,7 @@ def geometry_summary(data: bytes) -> dict:
         translation = t_cd.get("translation_m")
         summary["screen"] = {
             "T_C_D": doc.get("T_C_D"),
+            "rotation_uncertainty_convention": doc.get("rotation_uncertainty_convention"),
             "translation_norm_m": math.sqrt(sum(float(x) ** 2 for x in translation)) if isinstance(translation, list) and len(translation) == 3 and all(isinstance(x, (int, float)) for x in translation) else None,
             "screen_axes": doc.get("screen_axes"),
             "width_m": numeric(doc.get("width_m")),
@@ -1405,7 +1418,7 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
         g = geometry_summary(data)
         views = g["views"]
         if g["image_size_px"] is None or views["fit_count"] + views["holdout_count"] == 0:
-            return [f"几何条目 {kind}: status={g['status']}，无 image_size_px/views 字段（非几何工具输出，旧版条目）"]
+            return [f"几何条目 {kind}: status={g['status']}，无 image_size_px/views 字段（非几何工具输出，旧版条目），参数不确定度未知"]
         w, h = g["image_size_px"]
         line = (
             f"几何条目 {kind}: status={g['status']}，图像 {w}×{h} px，视图 fit {views['fit_count']} / holdout {views['holdout_count']}，"
@@ -1423,7 +1436,12 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
                 f"，T_C_D D→C 平移模 {_fmt(s['translation_norm_m'], '.4f')} m，屏幕 {_fmt(s['width_m'])}×{_fmt(s['height_m'])} m"
                 f"（{s['display_measurement_source']}），独立距离偏差 {_fmt(s['center_distance_error_m'], '.2g')} m"
             )
-        return [line]
+        uncertainty = g["parameter_uncertainty"]
+        if uncertainty is None:
+            return [line, "          参数不确定度未知（旧几何条目未记录）"]
+        reported = [f"{name}={e['value']:g} {e['unit']} ({e['basis']})" for name, e in uncertainty.items() if e["status"] == "reported"]
+        unknown = [name for name, e in uncertainty.items() if e["status"] == "unknown"]
+        return [line, f"          参数不确定度：已报告 {', '.join(reported) or '无'}；未知 {', '.join(unknown) or '无'}"]
     return [f"{kind}: 非 PC 分析条目（status={doc.get('status')}），无 PR-06 分析字段"]
 
 

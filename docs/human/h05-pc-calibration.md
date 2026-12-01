@@ -129,6 +129,8 @@
   必须与本次实测输入在 `error_estimate_m` 内一致（几何解算所用屏幕尺寸与本档实测记录不同则拒绝）；
   每个镜面视图含单位法向的 `reference_plane`。工具重算平移向量的模与独立 `distance_m` 的绝对差，核对 `center_distance_error_m` 和 `tolerance_m`。
 
+生成和核对命令会列出已报告的参数不确定度、单位与口径，以及仍未知的参数。JSON 报告的 `geometry.<kind>.parameter_uncertainty` 保留每个分量的测量记录来源、数值与口径，或缺测原因。外参的 `screen.rotation_uncertainty_convention` 给出 C 系局部旋转扰动约定。标准不确定度和绝对误差界分别标记为 `standard_uncertainty` 和 `absolute_bound`。旧几何条目缺少整项时，在报告中记为 `null`。逐姿态重投影 RMS 和独立距离偏差单列。单位与方向定义见[几何标定指南](h05-geometry.md#参数不确定度)。
+
 ## 4. 生成标定档
 
 ```powershell
@@ -141,7 +143,7 @@ python -m mirror_cli calibrate path\to\session.zip --measurement measurement.jso
 - `--roi X0,Y0,X1,Y1`：临时覆盖 ROI（优先于 measurement.json 的 `roi_px`）。
 - `--geometry-dir DIR`：读取目录内的 `camera_intrinsics.json` 与 `screen_extrinsics.json`（两份都必须存在）。
 - `--camera-intrinsics FILE` / `--screen-extrinsics FILE`：显式指定单份文件（不能与 `--geometry-dir` 同用）。
-- `--report report.json`：另写 JSON 报告，记录索引、几何条目 fit/holdout 与 K、T_C_D 摘要、源会话路径和 session_id。回溯帧使用原包既有清单。
+- `--report report.json`：另写 JSON 报告，记录索引、几何条目 fit/holdout 与 K、T_C_D 摘要、逐参数不确定度、源会话路径和 session_id。回溯帧使用原包既有清单。
 - `--require-geometry`：缺几何条目时退出码 1（ZIP 仍写出）。
 
 预期输出示例（合成范例包，1 级灰，无几何条目）：

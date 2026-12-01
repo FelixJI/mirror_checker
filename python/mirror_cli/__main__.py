@@ -321,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_calibrate.add_argument("--geometry-dir", help="几何工具输出目录（读取 camera_intrinsics.json 与 screen_extrinsics.json）")
     p_calibrate.add_argument("--camera-intrinsics", help="显式指定 camera_intrinsics.json（kind=camera_intrinsics）")
     p_calibrate.add_argument("--screen-extrinsics", help="显式指定 screen_extrinsics.json（kind=screen_extrinsics，几何工具输出）")
-    p_calibrate.add_argument("--report", help="另写 JSON 报告（索引 + 几何条目的逐视图 fit/holdout、K、T_C_D 摘要）")
+    p_calibrate.add_argument("--report", help="另写 JSON 报告（索引、几何 fit/holdout、K、T_C_D 和逐参数不确定度的来源与单位）")
     p_calibrate.add_argument("--require-geometry", action="store_true", help="缺几何条目时退出码 1（仍写出 ZIP）")
     p_calibrate.set_defaults(func=_cmd_calibrate)
 
