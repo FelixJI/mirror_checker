@@ -51,13 +51,25 @@
         "path": { "const": "calibration/index.json" }
       }
     },
+    "support_status": { "const": "diagnostic" },
     "layout": {
-      "type": "object",
-      "required": ["layout_id", "path"],
-      "properties": {
-        "layout_id": { "type": "string", "minLength": 1 },
-        "path": { "const": "layout.json" }
-      }
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["layout_id", "path"],
+          "properties": {
+            "present": { "const": true },
+            "layout_id": { "type": "string", "minLength": 1 },
+            "path": { "const": "layout.json" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["present"],
+          "properties": { "present": { "const": false } },
+          "additionalProperties": false
+        }
+      ]
     },
     "recipe": {
       "type": "object",
@@ -134,6 +146,10 @@
       }
     }
   },
+  "if": {
+    "properties": { "layout": { "required": ["present"], "properties": { "present": { "const": false } } } }
+  },
+  "then": { "required": ["support_status"] },
   "$defs": {
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
   }

@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -45,6 +46,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,6 +56,7 @@ import org.mirrorchecker.probe.CameraReport
 import org.mirrorchecker.probe.CameraSnapshot
 import org.mirrorchecker.probe.ControlClassifier
 import org.mirrorchecker.probe.DiagnosticPattern
+import org.mirrorchecker.probe.DiagnosticSessionStore
 import org.mirrorchecker.probe.DisplaySnapshot
 import org.mirrorchecker.probe.PatternKind
 import org.mirrorchecker.probe.PreviewMirroring
@@ -61,6 +64,7 @@ import org.mirrorchecker.probe.ProbeReport
 import org.mirrorchecker.probe.SensorSummary
 import org.mirrorchecker.probe.StreamPlanner
 import org.mirrorchecker.probe.TrialResult
+import java.io.File
 import java.time.Instant
 
 /**
@@ -69,8 +73,11 @@ import java.time.Instant
  * 本应用只做诊断：不等待几何标定即可采样，也不输出任何定量镜面结论（§5.1）。
  */
 class MainActivity : ComponentActivity() {
+    internal val diagnosticSessions by lazy { DiagnosticSessionStore(File(filesDir, "diagnostic-sessions")) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lifecycleScope.launch(Dispatchers.IO) { diagnosticSessions.recoverInterrupted() }
         setContent {
             MaterialTheme {
                 AppRoot(this)
@@ -81,11 +88,11 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AppRoot(activity: MainActivity) {
-    var screen by remember { mutableStateOf("probe") }
-    if (screen == "pattern") {
-        PatternScreen(activity, onExit = { screen = "probe" })
-    } else {
-        ProbeScreen(activity, onOpenPatterns = { screen = "pattern" })
+    var screen by rememberSaveable { mutableStateOf("probe") }
+    when (screen) {
+        "pattern" -> PatternScreen(activity, onExit = { screen = "probe" })
+        "capture" -> DiagnosticCaptureScreen(activity, onExit = { screen = "probe" })
+        else -> ProbeScreen(activity, onOpenPatterns = { screen = "pattern" }, onOpenCapture = { screen = "capture" })
     }
 }
 
@@ -94,7 +101,7 @@ fun AppRoot(activity: MainActivity) {
 // ---------------------------------------------------------------------------
 
 @Composable
-fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit) {
+fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit, onOpenCapture: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var cameraGranted by remember { mutableStateOf(false) }
@@ -176,7 +183,10 @@ fun ProbeScreen(activity: MainActivity, onOpenPatterns: () -> Unit) {
                     },
                     enabled = busy == null,
                 ) { Text(if (cameraGranted) "读取相机能力" else "授予相机权限") }
-                OutlinedButton(onClick = onOpenPatterns) { Text("诊断图案") }
+                OutlinedButton(onClick = onOpenPatterns, enabled = busy == null) { Text("诊断图案") }
+            }
+            Button(onClick = onOpenCapture, enabled = busy == null) {
+                Text("离线诊断采集")
             }
         }
         item {

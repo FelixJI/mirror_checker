@@ -45,8 +45,16 @@
             "format": { "type": "string", "minLength": 1 },
             "width_px": { "type": "integer", "minimum": 1 },
             "height_px": { "type": "integer", "minimum": 1 },
-            "fps": { "type": "number", "exclusiveMinimum": 0 }
-          }
+            "fps": {
+              "description": "实测帧率（Hz）；单帧触发的诊断流没有实测连续帧率时为 null",
+              "oneOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "type": "null" }]
+            },
+            "target_fps": { "type": "integer", "minimum": 1, "description": "计划的帧率目标" },
+            "fps_range_min": { "type": "integer", "minimum": 1, "description": "请求的 AE 帧率范围下限" },
+            "fps_range_max": { "type": "integer", "minimum": 1, "description": "请求的 AE 帧率范围上限" }
+          },
+          "if": { "properties": { "fps": { "type": "null" } } },
+          "then": { "required": ["target_fps", "fps_range_min", "fps_range_max"] }
         }
       }
     },
@@ -59,13 +67,24 @@
         "rotation_at_capture": { "type": "integer", "enum": [0, 90, 180, 270] },
         "natural_orientation": { "enum": ["landscape", "portrait"] },
         "effective_luminous": {
-          "type": "object",
-          "required": ["width_m", "height_m"],
-          "description": "实测有效发光矩形（米），不能由 dpi 或对角线推导",
-          "properties": {
-            "width_m": { "type": "number", "exclusiveMinimum": 0 },
-            "height_m": { "type": "number", "exclusiveMinimum": 0 }
-          }
+          "description": "实测有效发光矩形（米），不能由 dpi 或对角线推导。诊断采集可用 present=false 声明未测量。",
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["width_m", "height_m"],
+              "properties": {
+                "present": { "const": true },
+                "width_m": { "type": "number", "exclusiveMinimum": 0 },
+                "height_m": { "type": "number", "exclusiveMinimum": 0 }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["present"],
+              "properties": { "present": { "const": false } },
+              "additionalProperties": false
+            }
+          ]
         }
       }
     },

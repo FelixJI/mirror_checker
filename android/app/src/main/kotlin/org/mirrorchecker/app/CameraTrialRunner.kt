@@ -63,25 +63,7 @@ class CameraTrialRunner(private val context: Context) {
             reader = ImageReader.newInstance(candidate.size.widthPx, candidate.size.heightPx, android.graphics.ImageFormat.YUV_420_888, 3)
             reader.setOnImageAvailableListener({ r -> r.acquireLatestImage()?.close() }, handler)
 
-            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(reader.surface)
-                set(
-                    CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
-                    Range(candidate.fpsRange.minFps, candidate.fpsRange.maxFps),
-                )
-                if (trialRequest.mode == "manual") {
-                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                    val exposure = trialRequest.requestedExposureTimeNs
-                    val sensitivity = trialRequest.requestedSensitivityIso
-                    if (exposure != null && sensitivity != null) {
-                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
-                        set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity)
-                    }
-                } else {
-                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                    if (trialRequest.mode == "ae_lock") set(CaptureRequest.CONTROL_AE_LOCK, true)
-                }
-            }
+            val request = device.createYuvRequest(reader.surface, candidate, trialRequest)
 
             val latch = CountDownLatch(captureCount)
             val callback = object : CameraCaptureSession.CaptureCallback() {
@@ -159,48 +141,85 @@ class CameraTrialRunner(private val context: Context) {
         CameraMetadata.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> "PASSIVE_UNFOCUSED"
         else -> "STATE_$value"
     }
+}
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun CameraManager.openCameraCompat(id: String, handler: Handler): CameraDevice =
-        suspendCancellableCoroutine { cont ->
-            openCamera(
-                id,
-                object : CameraDevice.StateCallback() {
-                    override fun onOpened(camera: CameraDevice) {
-                        cont.resume(camera) { camera.close() }
-                    }
+@OptIn(ExperimentalCoroutinesApi::class)
+internal suspend fun CameraManager.openCameraCompat(
+    id: String,
+    handler: Handler,
+    onCameraLost: (String) -> Unit = {},
+): CameraDevice =
+    suspendCancellableCoroutine { cont ->
+        openCamera(
+            id,
+            object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    cont.resume(camera) { camera.close() }
+                }
 
-                    override fun onDisconnected(camera: CameraDevice) {
-                        camera.close()
-                        if (cont.isActive) cont.resumeWithException(IllegalStateException("相机被系统断开"))
-                    }
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                    onCameraLost("相机被系统断开")
+                    if (cont.isActive) cont.resumeWithException(IllegalStateException("相机被系统断开"))
+                }
 
-                    override fun onError(camera: CameraDevice, error: Int) {
-                        camera.close()
-                        if (cont.isActive) cont.resumeWithException(IllegalStateException("打开相机错误码 $error"))
-                    }
-                },
-                handler,
-            )
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                    onCameraLost("打开相机错误码 $error")
+                    if (cont.isActive) cont.resumeWithException(IllegalStateException("打开相机错误码 $error"))
+                }
+            },
+            handler,
+        )
+    }
+
+/** minSdk 26 无 SessionConfiguration（API 28+）；统一走旧接口，两档系统行为一致。 */
+@OptIn(ExperimentalCoroutinesApi::class)
+@Suppress("DEPRECATION")
+internal suspend fun CameraDevice.createSessionCompat(
+    surface: Surface,
+    handler: Handler,
+    onSessionClosed: () -> Unit = {},
+): CameraCaptureSession =
+    suspendCancellableCoroutine { cont ->
+        createCaptureSession(
+            listOf(surface),
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    cont.resume(session) { session.close() }
+                }
+
+                override fun onClosed(session: CameraCaptureSession) = onSessionClosed()
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    session.close()
+                    if (cont.isActive) cont.resumeWithException(IllegalStateException("相机会话配置失败"))
+                }
+            },
+            handler,
+        )
+    }
+
+internal fun CameraDevice.createYuvRequest(
+    surface: Surface,
+    candidate: StreamCandidate,
+    trialRequest: TrialRequest,
+): CaptureRequest.Builder = createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+    addTarget(surface)
+    set(
+        CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+        Range(candidate.fpsRange.minFps, candidate.fpsRange.maxFps),
+    )
+    if (trialRequest.mode == "manual") {
+        set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+        val exposure = trialRequest.requestedExposureTimeNs
+        val sensitivity = trialRequest.requestedSensitivityIso
+        if (exposure != null && sensitivity != null) {
+            set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure)
+            set(CaptureRequest.SENSOR_SENSITIVITY, sensitivity)
         }
-
-    /** minSdk 26 无 SessionConfiguration（API 28+）；统一走旧接口，两档系统行为一致。 */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun CameraDevice.createSessionCompat(surface: Surface, handler: Handler): CameraCaptureSession =
-        suspendCancellableCoroutine { cont ->
-            createCaptureSession(
-                listOf(surface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        cont.resume(session) { session.close() }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        session.close()
-                        if (cont.isActive) cont.resumeWithException(IllegalStateException("相机会话配置失败"))
-                    }
-                },
-                handler,
-            )
-        }
+    } else {
+        set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        if (trialRequest.mode == "ae_lock") set(CaptureRequest.CONTROL_AE_LOCK, true)
+    }
 }

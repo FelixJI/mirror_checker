@@ -123,6 +123,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     print(f"  schema_version: {summary['schema_version']}")
     print(f"  会话 ID: {summary['session_id']}")
     print(f"  来源: {summary['provenance']}")
+    if summary.get("support_status") == "diagnostic":
+        print("  支持状态: diagnostic（诊断原始数据）")
     print(f"  采集状态: {summary['capture_status']} / 传输状态: {summary['transfer_status']}")
     print(
         f"  补丁/尝试: {summary['patches']}/{summary['attempts']}"

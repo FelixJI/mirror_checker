@@ -21,6 +21,7 @@ enum class PatternKind(val wireName: String) {
     BLACK("black"),
     WHITE("white"),
     GRAY_STEPS("gray_steps"),
+    GRAY("gray"),
     FRINGE("fringe"),
 }
 
@@ -63,11 +64,14 @@ data class DiagnosticPattern(
                 put("phase_shift_rad", phaseShiftRad)
             }
             PatternKind.GRAY_STEPS -> put("steps", steps)
+            PatternKind.GRAY -> put("level", SOLID_GRAY_LEVEL)
             else -> Unit
         }
     }
 
     companion object {
+        const val SOLID_GRAY_LEVEL = 128
+
         /** PR-03 内置诊断配方：黑白、灰阶与两个方向的低频条纹（§5.1）。 */
         fun builtIn(): List<DiagnosticPattern> = listOf(
             DiagnosticPattern("diag_black", PatternKind.BLACK),
@@ -91,6 +95,7 @@ object PatternRenderer {
         return when (pattern.kind) {
             PatternKind.BLACK -> 0
             PatternKind.WHITE -> 255
+            PatternKind.GRAY -> DiagnosticPattern.SOLID_GRAY_LEVEL
             PatternKind.GRAY_STEPS -> {
                 val band = (y.toLong() * pattern.steps / height).toInt().coerceAtMost(pattern.steps - 1)
                 (255.0 * band / (pattern.steps - 1)).roundToInt()

@@ -107,7 +107,7 @@ class SessionPackage:
 
     def summary(self) -> dict[str, Any]:
         """供 CLI/工作台展示的摘要。"""
-        return {
+        summary = {
             "schema_version": self.session["schema_version"],
             "session_id": self.session_id,
             "provenance": self.provenance,
@@ -118,6 +118,9 @@ class SessionPackage:
             "frames": self.total_frames,
             "manifest_files": self.manifest_file_count,
         }
+        if "support_status" in self.session:
+            summary["support_status"] = self.session["support_status"]
+        return summary
 
     # ------------------------------------------------------------------
     # 打开与校验入口
@@ -179,7 +182,7 @@ def _validate(package: SessionPackage, session: dict[str, Any], entries: dict[st
     device = _validate_device(session, entries)
     recipe = _validate_recipe(session, entries, device)
     calibration_id = _validate_calibration(session, entries, device)
-    layout = _validate_layout(entries)
+    layout = _validate_layout(session, entries)
     experiment = _validate_experiment(entries)
     attempts = _validate_patches(session, entries, recipe, calibration_id, device)
     _validate_session_completion(session, attempts)
@@ -211,6 +214,9 @@ def _validate_session_header(session: dict[str, Any]) -> None:
     check_enum(session.get("provenance"), PROVENANCES, "provenance", where)
     check_enum(session.get("capture_status"), CAPTURE_STATUSES, "capture_status", where)
     check_enum(session.get("transfer_status"), TRANSFER_STATUSES, "transfer_status", where)
+
+    if "support_status" in session:
+        check_enum(session["support_status"], {"diagnostic"}, "support_status", where)
 
     _validate_units(session)
     _validate_coordinate_conventions(session)
@@ -328,6 +334,16 @@ def _validate_device(session: dict[str, Any], entries: dict[str, bytes]) -> dict
         raise ContractError(f"{where}: camera.stream 必须是对象")
     check_positive_int(stream.get("width_px"), "camera.stream.width_px", where)
     check_positive_int(stream.get("height_px"), "camera.stream.height_px", where)
+    if "fps" in stream and stream["fps"] is None:
+        if session.get("support_status") != "diagnostic":
+            raise ContractError(f"{where}: 仅诊断会话可声明 camera.stream.fps=null")
+        target = check_positive_int(stream.get("target_fps"), "camera.stream.target_fps", where)
+        min_fps = check_positive_int(stream.get("fps_range_min"), "camera.stream.fps_range_min", where)
+        max_fps = check_positive_int(stream.get("fps_range_max"), "camera.stream.fps_range_max", where)
+        if not min_fps <= target <= max_fps:
+            raise ContractError(f"{where}: camera.stream.target_fps 不在请求范围内")
+    elif check_number(stream.get("fps"), "camera.stream.fps", where) <= 0:
+        raise ContractError(f"{where}: camera.stream.fps 必须为正数")
 
     display = device.get("display")
     if not isinstance(display, dict):
@@ -335,8 +351,14 @@ def _validate_device(session: dict[str, Any], entries: dict[str, bytes]) -> dict
     luminous = display.get("effective_luminous")
     if not isinstance(luminous, dict):
         raise ContractError(f"{where}: display.effective_luminous 必须是对象")
-    check_number(luminous.get("width_m"), "display.effective_luminous.width_m", where, minimum=0)
-    check_number(luminous.get("height_m"), "display.effective_luminous.height_m", where, minimum=0)
+    if luminous.get("present") is False:
+        if session.get("support_status") != "diagnostic" or luminous != {"present": False}:
+            raise ContractError(f"{where}: 仅诊断会话可声明 display.effective_luminous.present=false")
+    else:
+        if "present" in luminous and luminous["present"] is not True:
+            raise ContractError(f"{where}: display.effective_luminous.present 必须是布尔值")
+        check_number(luminous.get("width_m"), "display.effective_luminous.width_m", where, minimum=0)
+        check_number(luminous.get("height_m"), "display.effective_luminous.height_m", where, minimum=0)
     return device
 
 
@@ -413,6 +435,16 @@ def _validate_recipe(
     applicable_cal = recipe.get("applicable_calibration_id")
     if applicable_cal is not None and not isinstance(applicable_cal, str):
         raise ContractError(f"{where}: applicable_calibration_id 必须是字符串或 null")
+    camera = recipe.get("camera")
+    if not isinstance(camera, dict):
+        raise ContractError(f"{where}: camera 必须是对象")
+    if not (
+        session.get("support_status") == "diagnostic"
+        and "exposure_time_ns" in camera
+        and camera["exposure_time_ns"] is None
+    ):
+        check_ns_timestamp(camera.get("exposure_time_ns"), "camera.exposure_time_ns", where)
+
     applicable_dev = recipe.get("applicable_device_config_hash")
     check_sha256(applicable_dev, "applicable_device_config_hash", where)
     if applicable_dev != device["device_config_hash"]:
@@ -479,7 +511,12 @@ def _validate_calibration(
     return calibration_id
 
 
-def _validate_layout(entries: dict[str, bytes]) -> dict[str, Any]:
+def _validate_layout(session: dict[str, Any], entries: dict[str, bytes]) -> dict[str, Any]:
+    ref = session.get("layout")
+    if isinstance(ref, dict) and ref.get("present") is False:
+        if session.get("support_status") != "diagnostic" or ref != {"present": False} or LAYOUT_PATH in entries:
+            raise ContractError(f"{SESSION_MANIFEST_NAME}: 仅诊断会话可声明 layout.present=false 并省略 {LAYOUT_PATH}")
+        return {}
     layout = _load_json(_require_entry(entries, LAYOUT_PATH), LAYOUT_PATH)
     return validate_layout_document(layout, LAYOUT_PATH)
 
@@ -491,6 +528,14 @@ def validate_layout_document(layout: Any, where: str = LAYOUT_PATH) -> dict[str,
     check_schema_version(layout.get("schema_version"), where)
     if not isinstance(layout.get("layout_id"), str) or not layout["layout_id"]:
         raise ContractError(f"{where}: layout_id 必须是非空字符串")
+
+    if (
+        not isinstance(ref, dict)
+        or ("present" in ref and ref["present"] is not True)
+        or ref.get("path") != LAYOUT_PATH
+        or ref.get("layout_id") != layout["layout_id"]
+    ):
+        raise ContractError(f"{SESSION_MANIFEST_NAME}: layout 引用与 {LAYOUT_PATH} 不一致")
 
     strips = layout.get("strips")
     if not isinstance(strips, list) or not strips:
@@ -600,6 +645,7 @@ def _validate_patches(
                 expected_sequence,
                 stream_w,
                 stream_h,
+                diagnostic=session.get("support_status") == "diagnostic",
             )
             all_attempts.append(attempt)
 
@@ -618,6 +664,7 @@ def _validate_attempt(
     expected_sequence: list[str],
     stream_w: int,
     stream_h: int,
+    diagnostic: bool,
 ) -> None:
     aj_path = attempt_json_path(patch_id, attempt_id)
     where = aj_path
@@ -705,7 +752,8 @@ def _validate_attempt(
                 f"{frame_path}: raw8 帧数据字节数 {len(data)} 与 {w}x{h}={w * h} 不一致"
             )
         check_ns_timestamp(frame.get("sensor_timestamp_ns"), "sensor_timestamp_ns", frame_where)
-        check_ns_timestamp(frame.get("exposure_time_ns"), "exposure_time_ns", frame_where)
+        if not (diagnostic and "exposure_time_ns" in frame and frame["exposure_time_ns"] is None):
+            check_ns_timestamp(frame.get("exposure_time_ns"), "exposure_time_ns", frame_where)
         check_timestamp_source(frame.get("timestamp_source"), "timestamp_source", frame_where)
 
     obs_ref = attempt.get("observations")
