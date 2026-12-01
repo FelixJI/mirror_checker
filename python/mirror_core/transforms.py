@@ -21,6 +21,7 @@ rotation 为 3x3 行主序矩阵，translation_m 单位为米。维度错误、�
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .contracts import TRANSFORM_CONVENTION, ContractError, is_frame_id
@@ -66,6 +67,40 @@ class Transform:
             translation_m=translation,
         )
 
+    @classmethod
+    def from_pose(cls, from_frame: str, to_frame: str, rotation, translation_m) -> "Transform":
+        """直接由旋转矩阵与平移构造（接受内部 tuple 或 JSON list，统一校验）。"""
+        rotation = [list(row) for row in rotation]
+        translation_m = list(translation_m)
+        return cls(from_frame, to_frame, _parse_matrix(rotation, "rotation"), _parse_vector(translation_m, "translation_m"))
+
+    def to_mapping(self) -> dict:
+        """写出契约 JSON 形式（行主序旋转、米）。"""
+        return {
+            "from_frame": self.from_frame,
+            "to_frame": self.to_frame,
+            "convention": TRANSFORM_CONVENTION,
+            "rotation": [list(row) for row in self.rotation],
+            "translation_m": list(self.translation_m),
+        }
+
+    def inverse(self) -> "Transform":
+        """逆变换 ``T_B_A``：``R' = R^T``，``t' = -R^T t``。"""
+        r, t = self.rotation, self.translation_m
+        rt = tuple(tuple(r[j][i] for j in range(_DIM)) for i in range(_DIM))
+        tin = tuple(-sum(rt[i][j] * t[j] for j in range(_DIM)) for i in range(_DIM))
+        return Transform(self.to_frame, self.from_frame, rt, tin)  # type: ignore[arg-type]
+
+    def compose(self, other: "Transform") -> "Transform":
+        """复合：先应用 other 再应用 self，即 T_A_B . T_B_C = T_A_C。"""
+        if self.from_frame != other.to_frame:
+            raise ContractError(
+                f"无法复合变换：{self.from_frame}->{self.to_frame} 与 {other.from_frame}->{other.to_frame} 系不衔接"
+            )
+        a, b = self.rotation, other.rotation
+        rot = tuple(tuple(sum(a[i][k] * b[k][j] for k in range(_DIM)) for j in range(_DIM)) for i in range(_DIM))
+        return Transform(other.from_frame, self.to_frame, rot, self.apply_point(other.translation_m))  # type: ignore[arg-type]
+
     def apply_point(self, point: tuple[float, float, float]) -> tuple[float, float, float]:
         """把 from_frame 中的点变换到 to_frame。"""
         r = self.rotation
@@ -73,6 +108,27 @@ class Transform:
         return tuple(  # type: ignore[return-value]
             sum(r[i][j] * point[j] for j in range(_DIM)) + t[i] for i in range(_DIM)
         )
+
+    def apply_vector(self, vector: tuple[float, float, float]) -> tuple[float, float, float]:
+        """只应用旋转（方向量/法线，无平移项）。"""
+        return Transform(self.from_frame, self.to_frame, self.rotation, (0.0, 0.0, 0.0)).apply_point(vector)
+
+
+def rotation_from_axis_angle(axis, angle_rad: float, where: str = "axis_angle") -> tuple[tuple[float, float, float], ...]:
+    """Rodrigues 公式：单位轴 + 角度（弧度）→ 3x3 旋转矩阵。"""
+    if not isinstance(axis, (list, tuple)) or len(axis) != 3:
+        raise ContractError(f"{where}: axis 必须是 3 个数值分量")
+    norm = math.sqrt(sum(float(v) ** 2 for v in axis))
+    if norm == 0:
+        raise ContractError(f"{where}: axis 不能为零向量")
+    x, y, z = (float(v) / norm for v in axis)
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    C = 1.0 - c
+    return (
+        (c + x * x * C, x * y * C - z * s, x * z * C + y * s),
+        (y * x * C + z * s, c + y * y * C, y * z * C - x * s),
+        (z * x * C - y * s, z * y * C + x * s, c + z * z * C),
+    )
 
 
 def _parse_matrix(value: object, where: str) -> tuple[tuple[float, float, float], ...]:

@@ -481,7 +481,11 @@ def _validate_calibration(
 
 def _validate_layout(entries: dict[str, bytes]) -> dict[str, Any]:
     layout = _load_json(_require_entry(entries, LAYOUT_PATH), LAYOUT_PATH)
-    where = LAYOUT_PATH
+    return validate_layout_document(layout, LAYOUT_PATH)
+
+
+def validate_layout_document(layout: Any, where: str = LAYOUT_PATH) -> dict[str, Any]:
+    """校验一份 layout.json 文档（会话包内或独立登记文件共用）。"""
     if not isinstance(layout, dict):
         raise ContractError(f"{where}: 根节点必须是对象")
     check_schema_version(layout.get("schema_version"), where)

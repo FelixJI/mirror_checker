@@ -1,0 +1,539 @@
+"""实测布局登记：由模板 + 人工测量生成版本化的 layout.json。
+
+实施方案 §4.4 第 5–8 步、§11.2 与 PR-05：实测标记尺寸、打印缩放、拼缝、
+双条相对三维位置及镜面参考关系写入 ``layout.json``；未知值写
+``"unknown"``，不得用模板默认值填成实测值。
+
+身份与版本（不依赖内容哈希）：``layout_id = <layout_name>--<installation_id>``，
+两段都是受限标识（可直接作文件名）；条带被移动、重贴或重印即新的安装记录
+（新的 ``installation_id``），登记为新 ``layout_id``，历史记录不会被覆盖。
+与模板的绑定靠 ``template_id`` + ``template_version`` 及可核对的标称字段。
+
+测量文件（``measurement.json``）结构见 docs/human/h02-h04-strip-template-and-layout.md。
+本模块只依赖标准库。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from .contracts import SCHEMA_VERSION, PROVENANCES, ContractError, check_enum, check_identifier, check_number
+from .session import validate_layout_document
+from .transforms import Transform, rotation_from_axis_angle
+
+MEASUREMENT_WHERE = "measurement.json"
+UNKNOWN = "unknown"
+#: layout_id = <layout_name>--<installation_id>，两段都是受限标识，同时用作登记文件名
+LAYOUT_ID_SEPARATOR = "--"
+INDEX_NAME = "index.json"
+LOCK_NAME = "index.lock"
+LOCK_STALE_S = 60.0
+LOCK_WAIT_S = 10.0
+
+
+# ---------------------------------------------------------------------------
+# 测量值对象
+# ---------------------------------------------------------------------------
+
+
+def parse_measurement_value(value: object, where: str, *, allow_unknown: bool = True) -> dict | str:
+    """校验 ``{"measured": {"value", "tool", "resolution_m", "error_estimate_m"}}`` 或 ``"unknown"``。"""
+    if value == UNKNOWN:
+        if not allow_unknown:
+            raise ContractError(f"{where}: 必须是实测值，不能是 \"unknown\"")
+        return UNKNOWN
+    if not isinstance(value, dict) or not isinstance(value.get("measured"), dict):
+        raise ContractError(f'{where}: 必须是 {{"measured": {{"value": ...}}}} 或 "unknown"')
+    m = value["measured"]
+    check_number(m.get("value"), "measured.value", where)
+    for key in ("tool",):
+        if key in m and not isinstance(m[key], str):
+            raise ContractError(f"{where}: measured.{key} 必须是字符串")
+    for key in ("resolution_m", "error_estimate_m"):
+        if key in m:
+            check_number(m[key], f"measured.{key}", where, minimum=0)
+    return {"measured": m}
+
+
+def _measured_number(value: object, where: str) -> float:
+    parsed = parse_measurement_value(value, where, allow_unknown=False)
+    return float(parsed["measured"]["value"])  # type: ignore[index]
+
+
+def _unknown_or_number(value: object, where: str) -> float | None:
+    if value is None or value == UNKNOWN:
+        return None
+    return _measured_number(value, where)
+
+
+def load_json_document(path: str | Path, where: str = "") -> Any:
+    path = Path(path)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ContractError(f"{where or path}: 无法读取 JSON（{exc}）") from exc
+
+
+# ---------------------------------------------------------------------------
+# 由模板 + 测量构建布局
+# ---------------------------------------------------------------------------
+
+
+def build_layout(template: dict, measurement: dict) -> dict:
+    """根据 template.json 与实测记录生成 layout.json（含派生的 layout_id）。"""
+    where = MEASUREMENT_WHERE
+    if not isinstance(measurement, dict):
+        raise ContractError(f"{where}: 根节点必须是对象")
+    for key in ("schema_version", "provenance", "layout_name", "template", "mirror_reference", "installation"):
+        if key not in measurement:
+            raise ContractError(f"{where}: 缺少必需字段 {key!r}")
+    if measurement["schema_version"] != SCHEMA_VERSION:
+        raise ContractError(f"{where}: schema_version 必须是 {SCHEMA_VERSION}")
+    check_enum(measurement["provenance"], PROVENANCES, "provenance", where)
+    name = check_identifier(measurement["layout_name"], "layout_name", where)
+    tpl_ref = measurement["template"]
+    if not isinstance(tpl_ref, dict):
+        raise ContractError(f"{where}: template 必须是对象（template_id、template_version）")
+    for key in ("template_id", "template_version"):
+        if tpl_ref.get(key) != template.get(key):
+            raise ContractError(
+                f"{where}: template.{key} 与模板不匹配（测量 {tpl_ref.get(key)!r}，模板 {template.get(key)!r}）；"
+                "重印或改动模板后必须按新模板重新测量"
+            )
+
+    template_strips = {s["strip_id"]: s for s in template["strips"]}
+    measured_strips = measurement.get("strips")
+    if not isinstance(measured_strips, list) or not measured_strips:
+        raise ContractError(f"{where}: strips 必须是非空数组")
+    seen: set[str] = set()
+    for i, s in enumerate(measured_strips):
+        sw = f"{where}: strips[{i}]"
+        if not isinstance(s, dict) or not isinstance(s.get("strip_id"), str):
+            raise ContractError(f"{sw}: 必须是含 strip_id 的对象")
+        if s["strip_id"] not in template_strips:
+            raise ContractError(f"{sw}: strip_id={s['strip_id']!r} 不在模板中（可用：{sorted(template_strips)}）")
+        if s["strip_id"] in seen:
+            raise ContractError(f"{sw}: strip_id={s['strip_id']!r} 重复")
+        seen.add(s["strip_id"])
+    missing = sorted(set(template_strips) - seen)
+    if missing:
+        raise ContractError(f"{where}: 模板中的条带 {missing} 没有测量记录")
+
+    # 打印缩放：相对 100 mm 检查线的实测长度 / 0.1
+    scale = measurement.get("print_scale", {})
+    if not isinstance(scale, dict):
+        raise ContractError(f"{where}: print_scale 必须是对象")
+    scale_x = _unknown_or_number(scale.get("x"), f"{where}: print_scale.x")
+    scale_y = _unknown_or_number(scale.get("y"), f"{where}: print_scale.y")
+    assumptions: list[str] = []
+    if scale_x is None:
+        assumptions.append("print_scale.x 未知：横向按标称 1.0 处理（非实测）")
+        scale_x = 1.0
+    if scale_y is None:
+        assumptions.append("print_scale.y 未知：纵向按标称 1.0 处理（非实测）")
+        scale_y = 1.0
+    for label, v in (("x", scale_x), ("y", scale_y)):
+        if not (0.9 <= v <= 1.1):
+            raise ContractError(f"{where}: print_scale.{label}={v} 偏离 1.0 超过 10%，请检查打印设置或测量单位")
+
+    relations_in = measurement.get("strip_relations", {})
+    if not isinstance(relations_in, dict):
+        raise ContractError(f"{where}: strip_relations 必须是对象")
+    sep_meas = _unknown_or_number(relations_in.get("center_separation_m"), f"{where}: strip_relations.center_separation_m")
+    offset_meas = _unknown_or_number(relations_in.get("longitudinal_origin_offset_m"), f"{where}: strip_relations.longitudinal_origin_offset_m")
+    tilt_in = relations_in.get("relative_tilt", UNKNOWN)
+    tilt_angle = None
+    tilt_axis = (1.0, 0.0, 0.0)
+    if tilt_in != UNKNOWN and tilt_in is not None:
+        if not isinstance(tilt_in, dict) or "angle_rad" not in tilt_in:
+            raise ContractError(f'{where}: relative_tilt 必须是 {{"axis": [..], "angle_rad": ..}} 或 "unknown"')
+        tilt_angle = check_number(tilt_in["angle_rad"], "relative_tilt.angle_rad", where)
+        tilt_axis = tilt_in.get("axis", [1.0, 0.0, 0.0])
+        if not isinstance(tilt_axis, list) or len(tilt_axis) != 3:
+            raise ContractError(f"{where}: relative_tilt.axis 必须是 3 个数值分量")
+    coplanarity = relations_in.get("coplanarity", UNKNOWN)
+    if coplanarity not in (UNKNOWN, "checked_coplanar", "not_coplanar"):
+        raise ContractError(f'{where}: coplanarity 必须是 "checked_coplanar"、"not_coplanar" 或 "unknown"')
+
+    nominal_sep_mm = float(template["nominal_center_separation_mm"])
+    sep_m = sep_meas if sep_meas is not None else nominal_sep_mm / 1000.0
+    if sep_meas is None:
+        assumptions.append("center_separation 未知：按模板标称间距处理（非实测）")
+
+    strips_out = []
+    for s in measured_strips:
+        sid = s["strip_id"]
+        sw = f"{where}: strips[{sid}]"
+        tstrip = template_strips[sid]
+        x_nominal_mm = tstrip["x_center_layout_mm"]
+        # 标称位姿：中线位置；两条时左负右正；间距用实测值
+        if len(template_strips) >= 2 and x_nominal_mm != 0:
+            x_pose = (-sep_m / 2) if x_nominal_mm < 0 else (sep_m / 2)
+        else:
+            x_pose = 0.0
+        dy_pose = offset_meas if offset_meas is not None else 0.0
+        if offset_meas is None and len(template_strips) >= 2 and x_nominal_mm > 0:
+            assumptions.append("longitudinal_origin_offset 未知：右条顶端按与左条等高处理（非实测）")
+        pose_in = s.get("pose")
+        if pose_in:
+            T_L_S = Transform.from_mapping(pose_in.get("T_L_S"), f"{sw}: pose.T_L_S")
+            if T_L_S.from_frame != f"S_{sid}".upper() or T_L_S.to_frame != "L":
+                raise ContractError(f"{sw}: pose.T_L_S 的 from/to 必须是 S_{sid.upper()} -> L")
+            pose_source = "measured_pose"
+        else:
+            R = rotation_from_axis_angle(tilt_axis, tilt_angle, f"{where}: relative_tilt.axis") if (tilt_angle and x_nominal_mm > 0) else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+            T_L_S = Transform.from_pose(f"S_{sid}".upper(), "L", R, (x_pose, dy_pose, 0.0))
+            pose_source = "nominal_with_measured_relations"
+            if tilt_angle and x_nominal_mm > 0:
+                assumptions.append("relative_tilt 仅作用于右条（相对左条）")
+        if sep_meas is None and len(template_strips) >= 2 and x_nominal_mm != 0:
+            assumptions.append(f"{sid}: 中线位置按标称间距处理（非实测）")
+
+        # 标记边长
+        side_nominal_mm = float(template["strip"]["tag_side_mm"])
+        side_h_in = s.get("tag_side", {}).get("horizontal_m") if isinstance(s.get("tag_side"), dict) else None
+        side_v_in = s.get("tag_side", {}).get("vertical_m") if isinstance(s.get("tag_side"), dict) else None
+        side_h = _unknown_or_number(side_h_in, f"{sw}: tag_side.horizontal_m")
+        side_v = _unknown_or_number(side_v_in, f"{sw}: tag_side.vertical_m")
+        side_h_m = side_h if side_h is not None else side_nominal_mm / 1000.0 * scale_x
+        side_v_m = side_v if side_v is not None else side_nominal_mm / 1000.0 * scale_y
+        if side_h is None or side_v is None:
+            assumptions.append(f"{sid}.tag_side 未实测：按标称边长 × 打印缩放处理（非实测）")
+
+        # 拼缝：实测边距 → 累计纵向偏移
+        seam_shift_m = {m["tag_id"]: 0.0 for m in tstrip["markers"]}
+        seams_in = s.get("seams", [])
+        if not isinstance(seams_in, list):
+            raise ContractError(f"{sw}: seams 必须是数组")
+        measured_seam_ids = set()
+        for j, seam in enumerate(seams_in):
+            seamw = f"{sw}: seams[{j}]"
+            if not isinstance(seam, dict) or isinstance(seam.get("seam_index"), bool) or not isinstance(seam.get("seam_index"), int):
+                raise ContractError(f"{seamw}: 必须是含整数 seam_index 的对象")
+            match = [t for t in tstrip["seams"] if t["seam_index"] == seam["seam_index"]]
+            if not match:
+                raise ContractError(f"{seamw}: seam_index={seam['seam_index']} 不在模板中（可用：{[t['seam_index'] for t in tstrip['seams']]}）")
+            tseam = match[0]
+            measured_seam_ids.add(seam["seam_index"])
+            gap = _measured_number(seam.get("edge_gap_m"), f"{seamw}: edge_gap_m")
+            delta = gap - tseam["nominal_edge_gap_mm"] / 1000.0
+            for tag_id in seam_shift_m:
+                if tag_id >= tseam["tag_below"]:
+                    seam_shift_m[tag_id] += delta
+            tseam = dict(tseam)
+            tseam["measured_edge_gap_m"] = gap
+        for tseam in tstrip["seams"]:
+            if tseam["seam_index"] not in measured_seam_ids:
+                assumptions.append(f"{sid} 接缝 {tseam['seam_index']} 未实测：按标称边距处理（非实测）")
+
+        per_tag_in = s.get("tags", {})
+        if not isinstance(per_tag_in, dict):
+            raise ContractError(f"{sw}: tags 必须是对象（tag_id -> 测量）")
+        strip_side_measured = side_h is not None or side_v is not None
+        markers_out = []
+        for m in tstrip["markers"]:
+            tag_id = m["tag_id"]
+            # 条带局部坐标（米）：顶端中线为原点，向下为 +s；打印缩放关于该原点；
+            # 拼缝实测边距大于标称 → 接缝以下标记整体下移
+            s_center_m = m["center_s_mm"] / 1000.0 * scale_y + seam_shift_m[tag_id]
+            h, v = side_h_m, side_v_m
+            side_value: Any = {"measured": {"value": (h + v) / 2, "horizontal_m": h, "vertical_m": v}} if strip_side_measured else UNKNOWN
+            tag_in = per_tag_in.get(str(tag_id))
+            if tag_in is not None:
+                if not isinstance(tag_in, dict):
+                    raise ContractError(f"{sw}: tags['{tag_id}'] 必须是对象")
+                th = _unknown_or_number(tag_in.get("horizontal_m"), f"{sw}: tags['{tag_id}'].horizontal_m")
+                tv = _unknown_or_number(tag_in.get("vertical_m"), f"{sw}: tags['{tag_id}'].vertical_m")
+                if th is not None:
+                    h = th
+                if tv is not None:
+                    v = tv
+                if th is not None or tv is not None:
+                    side_value = {"measured": {"value": (h + v) / 2, "horizontal_m": h, "vertical_m": v}}
+            corners_strip = [(-h / 2, s_center_m - v / 2), (h / 2, s_center_m - v / 2), (h / 2, s_center_m + v / 2), (-h / 2, s_center_m + v / 2)]
+            corners = [list(T_L_S.apply_point((u, -sv, 0.0))) for u, sv in corners_strip]
+            markers_out.append({"tag_id": tag_id, "corners_layout_m": [[round(c, 6) for c in corner] for corner in corners], "side_length_m": side_value})
+        strips_out.append(
+            {
+                "strip_id": sid,
+                "T_L_S": T_L_S.to_mapping(),
+                "pose_source": pose_source,
+                "markers": markers_out,
+            }
+        )
+
+    # 派生 strip_relations（按位姿计算，保留实测来源；标称值不冒充实测）
+    relations_out: dict[str, Any] = {"coplanar_assumption": UNKNOWN}
+    # 只有两条位姿都为实测时，相对量才算实测派生；否则保持 "unknown"
+    poses_measured = all(s["pose_source"] == "measured_pose" for s in strips_out)
+    if len(strips_out) >= 2:
+        left, right = strips_out[0], strips_out[1]
+        T_L_SL = Transform.from_mapping(left["T_L_S"], "T_L_SL")
+        T_L_SR = Transform.from_mapping(right["T_L_S"], "T_L_SR")
+        o_l, o_r = T_L_SL.translation_m, T_L_SR.translation_m
+        if sep_meas is not None:
+            relations_out["center_separation_m"] = {"measured": {"value": sep_meas, "source": "measured center_separation_m"}}
+        elif poses_measured:
+            relations_out["center_separation_m"] = {"measured": {"value": abs(o_r[0] - o_l[0]), "derived_from": "measured strip poses"}}
+        else:
+            relations_out["center_separation_m"] = UNKNOWN  # 标称间距只写在 assumptions
+        if offset_meas is not None:
+            relations_out["longitudinal_origin_offset_m"] = offset_meas
+        elif poses_measured:
+            relations_out["longitudinal_origin_offset_m"] = o_r[1] - o_l[1]
+        else:
+            relations_out["longitudinal_origin_offset_m"] = UNKNOWN
+        R_rel = tuple(tuple(sum(T_L_SR.rotation[i][k] * T_L_SL.rotation[j][k] for k in range(3)) for j in range(3)) for i in range(3))
+        trace = sum(R_rel[i][i] for i in range(3))
+        angle = math.acos(max(-1.0, min(1.0, (trace - 1) / 2)))
+        relations_out["relative_tilt"] = {"angle_rad": round(angle, 9), "source": "derived from strip poses"}
+        relations_out["coplanar_assumption"] = {"checked_coplanar": True, "not_coplanar": False}.get(coplanarity, UNKNOWN)
+    else:
+        relations_out["coplanar_assumption"] = UNKNOWN
+
+    mirror_in = measurement["mirror_reference"]
+    if not isinstance(mirror_in, dict):
+        raise ContractError(f"{where}: mirror_reference 必须是对象")
+    T_M_L = Transform.from_mapping(mirror_in.get("T_M_L"), f"{where}: mirror_reference.T_M_L")
+    if T_M_L.from_frame != "L" or T_M_L.to_frame != "M":
+        raise ContractError(f"{where}: mirror_reference.T_M_L 的 from/to 必须是 L -> M")
+    method = mirror_in.get("method")
+    if not isinstance(method, str) or not method:
+        raise ContractError(f"{where}: mirror_reference.method 必须是非空字符串（说明参考关系如何得到）")
+    glass = mirror_in.get("glass_thickness", UNKNOWN)
+    if glass != UNKNOWN:
+        parse_measurement_value(glass, f"{where}: glass_thickness")
+    unc = mirror_in.get("uncertainty", UNKNOWN)
+    if unc != UNKNOWN and not isinstance(unc, dict):
+        raise ContractError(f"{where}: mirror_reference.uncertainty 必须是对象或 \"unknown\"")
+
+    inst = measurement["installation"]
+    if not isinstance(inst, dict) or not isinstance(inst.get("installed_utc"), str) or not isinstance(inst.get("operator"), str):
+        raise ContractError(f"{where}: installation 必须含 installed_utc 与 operator 字符串")
+    install_id = check_identifier(inst.get("installation_id"), "installation.installation_id", where)
+    photos = inst.get("photos", [])
+    if not isinstance(photos, list) or not all(isinstance(p, str) for p in photos):
+        raise ContractError(f"{where}: installation.photos 必须是字符串数组")
+
+    layout = {
+        "schema_version": SCHEMA_VERSION,
+        "provenance": measurement["provenance"],
+        "layout_id": layout_id_for(name, install_id),
+        "layout_name": name,
+        "template": {
+            "template_id": template["template_id"],
+            "template_version": template["template_version"],
+            # 可核对的语义字段：与每页页眉 "TEMPLATE <id> v<n>" 和页面上的标称尺寸对照
+            "nominal": {
+                "page_size": template["page"]["size"],
+                "segment_mm": template["page"]["segment_mm"],
+                "strip_width_mm": template["strip"]["width_mm"],
+                "tag_side_mm": template["strip"]["tag_side_mm"],
+                "pitch_mm": template["strip"]["pitch_mm"],
+                "nominal_center_separation_mm": template["nominal_center_separation_mm"],
+            },
+        },
+        "marker_family": {
+            "detector": template["marker_family"]["detector"],
+            "family": template["marker_family"]["family"],
+            "boundary": template["marker_family"]["boundary"],
+            "bit_layout": template["marker_family"]["bit_layout"],
+            "grid_size": template["marker_family"]["grid_size"],
+            "border_cells": template["marker_family"]["border_cells"],
+        },
+        "layout_frame": template["layout_frame"],
+        "strips": strips_out,
+        "strip_relations": relations_out,
+        "mirror_reference": {"T_M_L": T_M_L.to_mapping(), "method": method, "glass_thickness": glass, "uncertainty": unc},
+        "measurement": {
+            "print_scale": {"x": scale.get("x", UNKNOWN), "y": scale.get("y", UNKNOWN)},
+            "assumptions": assumptions,
+            "notes": measurement.get("notes", []),
+        },
+        "installation": {
+            "installation_id": install_id,
+            "installed_utc": inst["installed_utc"],
+            "operator": inst["operator"],
+            "photos": photos,
+        },
+    }
+    validate_layout_document(layout, "layout.json")
+    return layout
+
+
+def layout_id_for(layout_name: object, installation_id: object, where: str = "layout") -> str:
+    """记录 ID 由两个受限标识组成，同时用作登记文件名。"""
+    check_identifier(layout_name, "layout_name", where)
+    check_identifier(installation_id, "installation_id", where)
+    return f"{layout_name}{LAYOUT_ID_SEPARATOR}{installation_id}"
+
+
+def check_layout_id(layout: dict, where: str = "layout.json") -> None:
+    """layout_id 必须等于 ``<layout_name>--<installation.installation_id>``（不依赖内容哈希）。"""
+    inst = layout.get("installation")
+    inst_id = inst.get("installation_id") if isinstance(inst, dict) else None
+    if layout.get("layout_id") != layout_id_for(layout.get("layout_name"), inst_id, where):
+        raise ContractError(
+            f"{where}: layout_id={layout.get('layout_id')!r} 必须是 <layout_name>--<installation_id>"
+            f"（实际 {layout.get('layout_name')!r} / {inst_id!r}）；条带移动、重贴或重印后必须用新的安装记录标识重新登记"
+        )
+
+
+def write_json(path: str | Path, doc: Any) -> Path:
+    path = Path(path)
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _json_bytes(doc: Any) -> bytes:
+    return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """先写临时文件再 ``os.replace``：中断只会留下 ``.tmp``，不会损坏既有记录。"""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def _registry_lock(registry_dir: Path):
+    """以 ``O_EXCL`` 创建锁文件串行化登记；持锁进程消失后超过 ``LOCK_STALE_S`` 视为陈旧锁。"""
+    lock = registry_dir / LOCK_NAME
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except OSError as exc:
+            if not lock.exists() and not isinstance(exc, FileExistsError):
+                raise
+        try:
+            if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
+                lock.unlink()
+                continue
+        except FileNotFoundError:
+            continue
+        if time.monotonic() > deadline:
+            raise ContractError(f"{lock}: 登记表正被其他进程写入或锁未释放（{LOCK_STALE_S:g} s 后视为陈旧锁可自动清除）")
+        time.sleep(0.05)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            lock.unlink()
+
+
+def _index_entry(doc: dict, file_name: str) -> dict:
+    inst = doc.get("installation") if isinstance(doc.get("installation"), dict) else {}
+    tpl = doc.get("template") if isinstance(doc.get("template"), dict) else {}
+    return {
+        "layout_id": doc.get("layout_id"),
+        "path": file_name,
+        "layout_name": doc.get("layout_name"),
+        "installation_id": inst.get("installation_id"),
+        "template_id": tpl.get("template_id"),
+        "template_version": tpl.get("template_version"),
+        "installed_utc": inst.get("installed_utc"),
+        "operator": inst.get("operator"),
+    }
+
+
+def rebuild_index(registry_dir: str | Path) -> dict:
+    """由目录内的布局文件重建索引（索引只是派生缓存，记录文件才是事实来源）。"""
+    registry_dir = Path(registry_dir)
+    entries: list[dict] = []
+    unreadable: list[str] = []
+    for path in sorted(registry_dir.glob("*.json")):
+        if path.name == INDEX_NAME or path.name.endswith(".tmp"):
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if not isinstance(doc, dict) or not isinstance(doc.get("layout_id"), str):
+            unreadable.append(path.name)
+            continue
+        entries.append(_index_entry(doc, path.name))
+    entries.sort(key=lambda e: (str(e["installed_utc"]), str(e["layout_id"])))
+    index: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "layouts": entries}
+    if unreadable:
+        index["unreadable"] = sorted(unreadable)
+    return index
+
+
+def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool, dict]:
+    """把布局写入 ``<registry_dir>/<layout_id>.json`` 并重建 ``index.json``。
+
+    - 同一次重试（内容一致）幂等：不重写文件，``created=False``。
+    - 同一 ``installation_id`` 但内容不同：拒绝，历史记录不会被覆盖。
+    - 不同安装记录 → 不同文件；写入原子、索引在锁内重建，并发或中断不损坏既有记录。
+    """
+    check_layout_id(layout)
+    registry_dir = Path(registry_dir)
+    registry_dir.mkdir(parents=True, exist_ok=True)
+    path = registry_dir / f"{layout['layout_id']}.json"
+    with _registry_lock(registry_dir):
+        created = False
+        if path.exists():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ContractError(f"{path}: 已存在但无法解析（{exc}）；为保护历史记录不覆盖，请人工核查") from exc
+            if existing != layout:
+                raise ContractError(
+                    f"{path}: 该安装记录已存在且内容不同；登记不覆盖历史，"
+                    "条带移动/重贴/重印后请使用新的 installation_id"
+                )
+        else:
+            _atomic_write(path, _json_bytes(layout))
+            created = True
+        index = rebuild_index(registry_dir)
+        _atomic_write(registry_dir / INDEX_NAME, _json_bytes(index))
+    return path, created, index
+
+
+def load_registry(registry_dir: str | Path, *, refresh: bool = False) -> dict:
+    """读取登记表索引；``refresh=True`` 时由目录内文件重建（中断遗留的旧索引可据此修复）。"""
+    registry_dir = Path(registry_dir)
+    index_path = registry_dir / INDEX_NAME
+    if refresh or not index_path.exists():
+        return rebuild_index(registry_dir)
+    index = load_json_document(index_path, INDEX_NAME)
+    if not isinstance(index, dict) or not isinstance(index.get("layouts"), list):
+        raise ContractError(f"{index_path}: index.json 必须是含 layouts 数组的对象")
+    return index
+
+
+def load_layout(path: str | Path) -> dict:
+    """读取并校验独立登记的 layout.json（含 layout_id 一致性）。"""
+    doc = load_json_document(path, "layout.json")
+    validate_layout_document(doc, "layout.json")
+    if "layout_name" in doc:
+        check_layout_id(doc, "layout.json")
+    return doc
+
+
+__all__ = [
+    "UNKNOWN",
+    "build_layout",
+    "check_layout_id",
+    "layout_id_for",
+    "load_json_document",
+    "load_layout",
+    "load_registry",
+    "parse_measurement_value",
+    "register_layout",
+    "rebuild_index",
+    "write_json",
+]

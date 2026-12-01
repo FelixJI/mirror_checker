@@ -8,7 +8,8 @@
   保证采集端（未来安卓侧的会话导出校验）与回放端无环境负担。
 - **开发依赖**：`jsonschema`（可选，用于 `tests/python/test_schemas.py`
   的 Schema 一致性检查；未安装时该组测试跳过）、pytest（可选，
-  测试同时兼容 `python -m unittest`）。
+  测试同时兼容 `python -m unittest`）、`pymupdf`（可选，仅用于 PR-05 模板 PDF
+  的页数/尺寸/像素核对；未安装时跳过。PDF 生成本身为手写标准库后端，不依赖它）。
 - **锁文件**：`python/requirements-lock.txt`。当前运行时依赖为空；
   PR-02 起引入 NumPy/SciPy/OpenCV 等上游约束依赖时，逐版本锁定并附哈希，
   升级必须以“固定上游提交 + 回放数据一致”为依据，不得直接升到最新版本。

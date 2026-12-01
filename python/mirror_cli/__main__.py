@@ -12,6 +12,110 @@ from mirror_core.sample import write_sample_session
 from mirror_core.session import SessionPackage
 
 
+def _cmd_template(args: argparse.Namespace) -> int:
+    import json
+
+    from mirror_core import targets
+
+    family = None
+    if args.codes_file:
+        from mirror_core.markers import load_codes_file
+
+        family = load_codes_file(args.codes_file)
+    overrides = {}
+    if args.page_size:
+        overrides["page_size"] = args.page_size
+    if args.tags_per_strip:
+        overrides["tags_per_strip"] = args.tags_per_strip
+    if args.family:
+        overrides["family"] = args.family
+    template = targets.build_template(args.preset, family=family, **overrides)
+    paths = targets.write_template(template, args.output, svg=not args.no_svg)
+    # 回读校验：写出的 template.json 必须通过哈希核对，PDF 必须可解析
+    targets.load_template(paths[0])
+    print(f"条带模板已生成: {args.preset}（{template['title']}）")
+    print(f"  页面: {template['page']['size']} 纵向，每段 {template['page']['segment_mm']:g} mm，标记边长 {template['strip']['tag_side_mm']:g} mm，间距 {template['strip']['pitch_mm']:g} mm")
+    for strip in template["strips"]:
+        ids = [m["tag_id"] for m in strip["markers"]]
+        print(f"  条带 {strip['strip_id']}: {strip['page_count']} 页，长 {strip['length_mm']:g} mm，ID {ids[0]}–{ids[-1]}")
+    print(f"  标记族: {template['marker_family']['family']}（{len(template['marker_family']['codes'])} 码）")
+    print(f"  template_id: {template['template_id']} v{template['template_version']}（语义校验通过，无哈希）")
+    for path in paths:
+        print(f"  {path}")
+    print("按 100% 打印（不要适应页面），实测检查线与标记边长后再登记布局。")
+    return 0
+
+
+def _cmd_layout_register(args: argparse.Namespace) -> int:
+    from mirror_core import layout as layout_mod
+
+    template = layout_mod.load_json_document(args.template, "--template")
+    if "strips" in template and "nominal_center_separation_mm" in template:
+        from mirror_core.targets import load_template
+
+        template = load_template(args.template)
+    measurement = layout_mod.load_json_document(args.measurement, "--measurement")
+    layout = layout_mod.build_layout(template, measurement)
+    path, created, index = layout_mod.register_layout(layout, args.output)
+    print(f"{'布局已登记' if created else '已存在且内容一致（幂等，未重写）'}: {layout['layout_id']}")
+    print(f"  文件: {path}（登记表 {len(index['layouts'])} 条）")
+    print(f"  模板: {layout['template']['template_id']} v{layout['template']['template_version']}；安装记录: {layout['installation']['installation_id']}")
+    for strip in layout["strips"]:
+        print(f"  条带 {strip['strip_id']}: {len(strip['markers'])} 枚标记，位姿来源 {strip['pose_source']}")
+    rel = layout["strip_relations"]
+    print(f"  双条关系: 间距 {rel.get('center_separation_m')}，共面假设 {rel.get('coplanar_assumption')}")
+    if layout["measurement"]["assumptions"]:
+        print("  非实测假设（进入误差分析）:")
+        for a in layout["measurement"]["assumptions"]:
+            print(f"    - {a}")
+    return 0
+
+
+def _cmd_layout_check(args: argparse.Namespace) -> int:
+    from mirror_core import layout as layout_mod
+
+    layout = layout_mod.load_layout(args.layout)
+    print(f"布局校验通过: {args.layout}")
+    print(f"  layout_id: {layout['layout_id']}（安装记录 {layout.get('installation', {}).get('installation_id')}）")
+    for strip in layout["strips"]:
+        print(f"  条带 {strip['strip_id']}: {len(strip['markers'])} 枚标记")
+    return 0
+
+
+def _cmd_visibility(args: argparse.Namespace) -> int:
+    import json
+
+    from mirror_core import layout as layout_mod
+    from mirror_core import visibility as vis
+
+    layout = vis.load_layout_for_visibility(args.layout)
+    camera, camera_doc = vis.load_camera(args.camera)
+    if args.path:
+        path_doc = layout_mod.load_json_document(args.path, "--path")
+        if not isinstance(path_doc, dict) or not isinstance(path_doc.get("stations"), list):
+            raise ContractError(f"{args.path}: 必须是含 stations 数组的对象")
+        stations = path_doc["stations"]
+        for st in stations:
+            st.setdefault("frame", path_doc.get("frame", "L"))
+    else:
+        stations = vis.raster_stations(args.x_min, args.x_max, args.x_step, args.y, args.distance, frame=args.frame)
+    options = {"min_tag_px": args.min_tag_px, "min_foreshortening": args.min_foreshortening}
+    report = vis.evaluate_path(
+        layout,
+        camera,
+        stations,
+        options=options,
+        extra={"camera_file": str(args.camera), "layout_file": str(args.layout), "path": "raster" if not args.path else str(args.path)},
+    )
+    for line in vis.summarize_lines(report):
+        print(line)
+    if args.output:
+        layout_mod.write_json(args.output, report)
+        print(f"报告已写入: {args.output}")
+    return 0 if report["summary"]["status"] == vis.STATUS_OK else 1
+
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     package = SessionPackage.open(args.session)
     summary = package.summary()
@@ -74,7 +178,7 @@ def _cmd_workbench(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mirror_cli",
-        description="镜面检测：会话校验、求解与工作台命令行（接口约定见实施方案 §14）",
+        description="镜面检测：会话校验、求解与工作台命令行（接口约定见实施方案 §14）；PR-05 提供 template / register / check / visibility",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -99,6 +203,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--output", required=True, help="输出目录(写入 case/forward/replay/verify 四个 JSON)"
     )
     p_simulate.set_defaults(func=_cmd_simulate)
+
+    p_template = sub.add_parser("template", help="生成可打印的条带模板（A4/A3 分页 PDF + SVG + template.json，PR-05）")
+    p_template.add_argument("--preset", default="bench_A", choices=sorted(targets_presets()), help="bench_A 台架双短条（默认）或 channel_B 固定双长条")
+    p_template.add_argument("--output", required=True, help="输出目录")
+    p_template.add_argument("--page-size", choices=["A4", "A3"], help="覆盖预设纸张")
+    p_template.add_argument("--tags-per-strip", type=int, help="覆盖每条标记数")
+    p_template.add_argument("--family", help="内置标记族 sofast16h5 / sofast16h4")
+    p_template.add_argument("--codes-file", help="外部码表 JSON（OpenCV bytesList 等行主序位图）")
+    p_template.add_argument("--no-svg", action="store_true", help="只写 PDF 与 template.json")
+    p_template.set_defaults(func=_cmd_template)
+
+    p_register = sub.add_parser("register", help="由模板 + 实测记录生成并登记版本化 layout.json（PR-05）")
+    p_register.add_argument("--template", required=True, help="template.json 路径")
+    p_register.add_argument("--measurement", required=True, help="实测记录 JSON 路径")
+    p_register.add_argument("--output", required=True, help="布局登记目录（写 <layout_name>--<installation_id>.json 与 index.json；不覆盖历史）")
+    p_register.set_defaults(func=_cmd_layout_register)
+
+    p_layout_check = sub.add_parser("check", help="校验登记的 layout.json（含 layout_id 一致性）")
+    p_layout_check.add_argument("layout", help="layout.json 路径")
+    p_layout_check.set_defaults(func=_cmd_layout_check)
+
+    p_vis = sub.add_parser("visibility", help="检查整个扫描路径的视野与标记像素（PR-05；估计相机模型仅作诊断）")
+    p_vis.add_argument("--layout", required=True, help="layout.json 或 template.json（标称几何）")
+    p_vis.add_argument("--camera", required=True, help="相机模型 JSON（px、fx/fy 或 hfov、source）")
+    p_vis.add_argument("--path", help="扫描路径 JSON（stations 含 T；frame 为 L 或 M）")
+    p_vis.add_argument("--x-min", type=float, default=-0.2)
+    p_vis.add_argument("--x-max", type=float, default=0.2)
+    p_vis.add_argument("--x-step", type=float, default=0.1)
+    p_vis.add_argument("--y", type=float, default=0.0, help="横向扫描的高度（站位坐标系，米）")
+    p_vis.add_argument("--distance", type=float, default=0.6, help="相机到条带平面的距离（米）")
+    p_vis.add_argument("--frame", choices=["L", "M"], default="L", help="--path 缺省时站位所用坐标系")
+    p_vis.add_argument("--min-tag-px", type=float, default=None)
+    p_vis.add_argument("--min-foreshortening", type=float, default=None)
+    p_vis.add_argument("--output", help="写入 JSON 报告")
+    p_vis.set_defaults(func=_cmd_visibility)
 
     p_solve = sub.add_parser("solve", help="求解会话（PR-07 交付）")
     p_solve.add_argument("session", help="会话包路径（ZIP）")
@@ -132,6 +271,12 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"无法读取输入: {exc}", file=sys.stderr)
         return 1
+
+
+def targets_presets() -> tuple[str, ...]:
+    from mirror_core.targets import PRESETS
+
+    return tuple(sorted(PRESETS))
 
 
 if __name__ == "__main__":
