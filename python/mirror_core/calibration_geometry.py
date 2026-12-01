@@ -11,6 +11,13 @@ import tempfile
 from .transforms import Transform
 
 
+_CAMERA_PARAMETER_UNITS = {
+    "fx": "px", "fy": "px", "cx": "px", "cy": "px", "skew": "px",
+    "k1": "1", "k2": "1", "p1": "1", "p2": "1", "k3": "1",
+}
+_SCREEN_PARAMETER_UNITS = {"rx": "rad", "ry": "rad", "rz": "rad", "tx": "m", "ty": "m", "tz": "m"}
+
+
 def _text(record, key):
     value = record[key]
     if not isinstance(value, str) or not value.strip():
@@ -23,6 +30,39 @@ def _positive(record, key):
     if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{key} 必须是正的有限数")
     return value
+
+
+def _parameter_uncertainty(record, units, section):
+    """保留现场误差预算的口径。省略的参数保留未知状态及依据。"""
+    supplied = record.get("parameter_uncertainty", {})
+    if not isinstance(supplied, dict) or supplied.keys() - units.keys():
+        raise ValueError(f"{section}.parameter_uncertainty 必须按已声明的参数名登记")
+    result = {}
+    for name, unit in units.items():
+        where = f"{section}.parameter_uncertainty.{name}"
+        if name not in supplied:
+            result[name] = {"status": "unknown", "unit": unit, "source": f"input:{where}",
+                            "reason": "原始几何观测未提供此参数的不确定度记录"}
+            continue
+        entry = supplied[name]
+        if not isinstance(entry, dict) or entry.get("unit") != unit:
+            raise ValueError(f"{where} 不确定度单位必须为 {unit}")
+        _text(entry, "source")
+        fields = {"status", "unit", "source"}
+        if entry.get("status") == "reported":
+            _positive(entry, "value")
+            if entry.get("basis") not in ("standard_uncertainty", "absolute_bound"):
+                raise ValueError(f"{where} 须声明标准不确定度或绝对误差界")
+            fields.update(("basis", "value"))
+        elif entry.get("status") == "unknown":
+            _text(entry, "reason")
+            fields.add("reason")
+        else:
+            raise ValueError(f"{where} 不确定度状态必须为 reported 或 unknown")
+        if entry.keys() != fields:
+            raise ValueError(f"{where} 字段与不确定度状态不符")
+        result[name] = dict(entry)
+    return result
 
 
 def _array(value, shape, name):
@@ -240,6 +280,8 @@ def solve_geometry(data: dict) -> dict:
         limit = _positive(data, "max_pose_rms_px")
         board, screen = data["board"], data["screen"]
         board_source, display_source = _text(board, "source"), _text(screen, "source")
+        camera_uncertainty = _parameter_uncertainty(board, _CAMERA_PARAMETER_UNITS, "board")
+        screen_uncertainty = _parameter_uncertainty(screen, _SCREEN_PARAMETER_UNITS, "screen")
         board_points = _points(board["points_m"], "board.points_m")
         screen_uv = _points(screen["points_uv"], "screen.points_uv")
         if np.any(screen_uv < 0) or np.any(screen_uv > 1):
@@ -261,6 +303,7 @@ def solve_geometry(data: dict) -> dict:
             "distortion_order": ["k1", "k2", "p1", "p2", "k3"],
             "distortion_coefficients": distortion.ravel().tolist(), "fixed_zero": ["k3", "skew"],
             "board_source": board_source, "views": reproj, "observability_ratio": ratio,
+            "parameter_uncertainty": camera_uncertainty,
         },
         "screen_extrinsics": {
             **base, "kind": "screen_extrinsics", "T_C_D": transform,
@@ -269,6 +312,8 @@ def solve_geometry(data: dict) -> dict:
             "display_measurement_source": display_source, "views": checks,
             "independent_center_distance": screen["independent_center_distance"],
             "center_distance_error_m": distance_error,
+            "parameter_uncertainty": screen_uncertainty,
+            "rotation_uncertainty_convention": "R_true = Exp([delta_r_C]x) @ R_C_D",
         },
     }
 

@@ -118,6 +118,42 @@ class CalibrationGeometryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "背面"):
             solve_geometry(self.data)
 
+    def test_parameter_uncertainty_keeps_field_evidence_or_marks_unknown(self):
+        reported = {"status": "reported", "basis": "standard_uncertainty", "value": .23,
+                    "unit": "px", "source": "synthetic/focal-error-budget"}
+        rotation = {"status": "reported", "basis": "absolute_bound", "value": .002,
+                    "unit": "rad", "source": "synthetic/fixture-angular-bound"}
+        unknown = {"status": "unknown", "unit": "m", "source": "synthetic/fixture",
+                   "reason": "缺少光心深度定位误差记录"}
+        self.data["board"]["parameter_uncertainty"] = {"fx": reported}
+        self.data["screen"]["parameter_uncertainty"] = {"rz": rotation, "tz": unknown}
+        items = solve_geometry(self.data)
+        camera = items["camera_intrinsics"]["parameter_uncertainty"]
+        screen = items["screen_extrinsics"]["parameter_uncertainty"]
+        self.assertEqual(set(camera), {"fx", "fy", "cx", "cy", "skew", "k1", "k2", "p1", "p2", "k3"})
+        self.assertEqual(set(screen), {"rx", "ry", "rz", "tx", "ty", "tz"})
+        self.assertEqual(camera["fx"], reported)
+        self.assertEqual(camera["k3"]["status"], "unknown")
+        self.assertEqual(camera["k3"]["unit"], "1")
+        self.assertTrue(camera["k3"]["reason"] and camera["k3"]["source"])
+        self.assertNotIn("value", camera["k3"])
+        self.assertEqual(screen["rz"], rotation)
+        self.assertEqual(screen["tz"], unknown)
+        self.assertIn("delta_r_C", items["screen_extrinsics"]["rotation_uncertainty_convention"])
+        self.assertEqual(items["camera_intrinsics"]["status"], "synthetic")
+
+    def test_rejects_invalid_parameter_uncertainty(self):
+        valid = {"status": "reported", "basis": "absolute_bound", "value": .002,
+                 "unit": "rad", "source": "fixture/axis-bound"}
+        for changes in ({"unit": "deg"}, {"value": -1}, {"value": True}, {"value": math.inf},
+                        {"source": ""}, {"basis": "rms_px"}, {"status": "unknown", "reason": "missing"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.data["screen"]["parameter_uncertainty"] = {"rx": {**valid, **changes}}
+                solve_geometry(self.data)
+        with self.assertRaisesRegex(ValueError, "参数名"):
+            self.data["screen"]["parameter_uncertainty"] = {"roll": valid}
+            solve_geometry(self.data)
+
     def test_strong_distortion_inverts_to_correct_rays(self):
         data, rotation, center = synthetic_observations((602, 591, -.55, .275), mirror_tilt_scale=3)
         item = solve_geometry(data)["screen_extrinsics"]

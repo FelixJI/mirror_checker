@@ -24,6 +24,30 @@
 
 C 系与原始未镜像图像一致，x 向右、y 向下、z 沿光轴向前。D 系以发光矩形中心为原点，x 向屏幕右、y 向屏幕上、z 指向屏幕观看者。输入屏幕 `(u,v)` 按会话契约向右、向下，D 系对应 `((u−0.5)W,(0.5−v)H,0)`。接入采用 v 向上的 PR-02 仿真屏幕坐标时需取 `1−v`。[会话坐标约定](../contracts/README.md) · [仿真坐标约定](../optics.md)
 
+### 参数不确定度
+
+现场有重复标定、量具误差传播或独立误差预算时，在 `board.parameter_uncertainty` 或 `screen.parameter_uncertainty` 下逐分量登记。每项的 `source` 指向可复核的具体测量记录或预算表行。旧输入可省略该对象，部分记录也可只给已知分量。输出的同名字段包含全部分量；缺项写 `status="unknown"`、单位、输入字段位置和缺测原因。
+
+| 输入对象 | 分量 | 单位与定义 |
+| --- | --- | --- |
+| `board` | `fx,fy,cx,cy,skew` | `px`，其中 skew 对应 K 第一行第二列 |
+| `board` | `k1,k2,p1,p2,k3` | `1`，Brown–Conrady 模型的无量纲系数 |
+| `screen` | `rx,ry,rz` | `rad`，C 系三个轴上局部旋转误差向量 δr 的分量；约定 `R_true=Exp([δr_C]×)·R_C_D`，叉乘矩阵的指数表示左乘轴角扰动 |
+| `screen` | `tx,ty,tz` | `m`，C 系三个轴上屏幕中心平移误差 `t_true−t_C_D` 的分量 |
+
+下面的数字只演示 JSON 格式。将该对象放在 `screen` 内。
+
+```json
+{
+  "parameter_uncertainty": {
+    "rx": {"status": "reported", "unit": "rad", "basis": "standard_uncertainty", "value": 0.002, "source": "synthetic/example-budget#rx"},
+    "tz": {"status": "unknown", "unit": "m", "source": "synthetic/example-fixture", "reason": "缺少光心到基准面的定位误差记录"}
+  }
+}
+```
+
+`basis` 支持单个标准不确定度 `standard_uncertainty` 和绝对误差上界 `absolute_bound`。`value` 为正有限数。误差类型、各分量间相关性及适用范围须保留在来源记录中。重投影 RMS 衡量像点残差，不能代替参数误差估计。固定 `skew` 和 `k3` 为零是模型假设，缺少误差依据时对应不确定度仍为未知。登记完整的误差预算只补充 H05 证据，设备定量资格仍按资格规程评定。
+
 ## 求解与归档
 
 使用已安装标定依赖的 Python，在仓库根目录运行下面的 PowerShell 命令。输出目录须为新目录。
