@@ -13,9 +13,10 @@ license = { file = "LICENSE" }
 dependencies = []
 
 [project.optional-dependencies]
+calibration = ["numpy==1.26.4", "opencv-contrib-python==4.9.0.80"]
 schema = ["jsonschema>=4,<5"]
 dev = ["jsonschema>=4,<5", "pytest"]
 
 [tool.setuptools]
 package-dir = { "" = "python" }
-packages = ["mirror_core", "mirror_cli"]
+packages = ["mirror_core", "mirror_core.optics", "mirror_cli"]
