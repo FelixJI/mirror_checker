@@ -158,6 +158,76 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    import json
+
+    from mirror_core import calibration as cal
+
+    if args.geometry_dir and (args.camera_intrinsics or args.screen_extrinsics):
+        raise ContractError("--geometry-dir 不能与 --camera-intrinsics / --screen-extrinsics 同时使用")
+    sources = {"camera_intrinsics": args.camera_intrinsics, "screen_extrinsics": args.screen_extrinsics}
+    if args.geometry_dir:
+        sources = {kind: str(Path(args.geometry_dir) / name) for kind, name in cal.GEOMETRY_FILES.items()}
+    protected = [Path(p) for p in (args.session, args.measurement, *sources.values()) if p]
+    for output_path in (args.output, args.report):
+        if output_path is None:
+            continue
+        target = Path(output_path)
+        for original in protected:
+            if target.resolve() == original.resolve() or (target.exists() and original.exists() and target.samefile(original)):
+                raise ContractError(f"输出路径冲突：{target} 与 {original} 指向同一文件，已保护输入和另一输出")
+        protected.append(target)
+    if args.geometry_dir:
+        missing = [p for p in sources.values() if not Path(p).is_file()]
+        if missing:
+            raise ContractError(f"--geometry-dir {args.geometry_dir}: 缺少几何工具输出 {missing}")
+    package = SessionPackage.open(args.session)
+    measurement = cal.load_json_document(args.measurement, f"--measurement {args.measurement}")
+    geometry = {kind: cal.read_geometry_file(path) for kind, path in sources.items() if path}
+    index, files = cal.build_profile(package, measurement, geometry, roi_override=cal.parse_roi_cli(args.roi) if args.roi else None)
+    output = cal.write_profile_zip(args.output, index, files)
+    # 回读校验：写出的 ZIP 必须能被同一套索引规则打开，且绑定到源会话的 device_config_hash
+    profile = cal.open_profile(output, device_config_hash=package.device["device_config_hash"])
+    lines = cal.summarize(profile)
+    print(f"标定档已生成并通过回读校验: {output}")
+    print(f"  源会话: {args.session}（{package.provenance}）")
+    for line in lines:
+        print(f"  {line}")
+    if args.report:
+        report = {
+            "index": index,
+            "geometry": {kind: cal.geometry_summary(data) for kind, data in geometry.items()},
+            "source_session": str(args.session),
+            "session_id": package.session_id,
+        }
+        Path(args.report).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"  报告已写入: {args.report}")
+    if args.require_geometry and index["applicable_conditions"]["missing_kinds"]:
+        print(
+            f"--require-geometry: 缺几何条目 {index['applicable_conditions']['missing_kinds']}，标定档不完整（退出码 1）",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _cmd_check_calibration(args: argparse.Namespace) -> int:
+    from mirror_core import calibration as cal
+    from mirror_core.contracts import check_sha256
+
+    device_hash = args.device_config_hash
+    if device_hash is not None:
+        device_hash = check_sha256(device_hash, "--device-config-hash", "")
+    profile = cal.open_profile(args.profile, device_config_hash=device_hash)
+    lines = cal.summarize(profile)
+    print(f"标定档校验通过: {args.profile}")
+    for line in lines:
+        print(f"  {line}")
+    if any(status == "validated" for status in profile["statuses"].values()):
+        print("  注意: 含 validated 条目；资格须由 PR-12 独立验证授予，本命令只核对结构")
+    return 0
+
+
 def _cmd_solve(args: argparse.Namespace) -> int:
     print(
         "solve 计划于 PR-07 交付（真实单站 SOFAST 适配）；PR-01 只提供 validate。",
@@ -177,7 +247,7 @@ def _cmd_workbench(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mirror_cli",
-        description="镜面检测：会话校验、求解与工作台命令行（接口约定见实施方案 §14）；PR-05 提供 template / register / check / visibility",
+        description="镜面检测：会话校验、求解与工作台命令行（接口约定见实施方案 §14）；PR-05 提供 template / register / check / visibility，PR-06 提供 calibrate / check-calibration",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -237,6 +307,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--min-foreshortening", type=float, default=None)
     p_vis.add_argument("--output", help="写入 JSON 报告")
     p_vis.set_defaults(func=_cmd_visibility)
+
+    p_check_cal = sub.add_parser("check-calibration", help="核对平铺标定 ZIP（index.json + 条目；可校验 device_config_hash 绑定）")
+    p_check_cal.add_argument("profile", help="标定 ZIP 路径（calibrate 产物或安卓导入包）")
+    p_check_cal.add_argument("--device-config-hash", help="要求标定档绑定的 device_config_hash（64 位十六进制）")
+    p_check_cal.set_defaults(func=_cmd_check_calibration)
+
+    p_calibrate = sub.add_parser("calibrate", help="由会话 ZIP + 实测记录生成可导入安卓的标定 ZIP（PR-06 / H05）")
+    p_calibrate.add_argument("session", help="已校验的诊断或合成会话 ZIP")
+    p_calibrate.add_argument("--measurement", required=True, help="H05 实测记录 JSON（provenance/calibration_id/operator/screen 实测尺寸）")
+    p_calibrate.add_argument("--output", required=True, help="输出标定 ZIP 路径（平铺 index.json + 条目）")
+    p_calibrate.add_argument("--roi", help="有界像素 ROI X0,Y0,X1,Y1（覆盖实测记录 roi_px；缺省帧中央 1/2）")
+    p_calibrate.add_argument("--geometry-dir", help="几何工具输出目录（读取 camera_intrinsics.json 与 screen_extrinsics.json）")
+    p_calibrate.add_argument("--camera-intrinsics", help="显式指定 camera_intrinsics.json（kind=camera_intrinsics）")
+    p_calibrate.add_argument("--screen-extrinsics", help="显式指定 screen_extrinsics.json（kind=screen_extrinsics，几何工具输出）")
+    p_calibrate.add_argument("--report", help="另写 JSON 报告（索引、几何 fit/holdout、K、T_C_D 和逐参数不确定度的来源与单位）")
+    p_calibrate.add_argument("--require-geometry", action="store_true", help="缺几何条目时退出码 1（仍写出 ZIP）")
+    p_calibrate.set_defaults(func=_cmd_calibrate)
 
     p_solve = sub.add_parser("solve", help="求解会话（PR-07 交付）")
     p_solve.add_argument("session", help="会话包路径（ZIP）")

@@ -32,6 +32,8 @@ object Contracts {
     private val SHA256 = Regex("^[0-9a-f]{64}$")
     private val NS_TIMESTAMP = Regex("^(0|[1-9][0-9]*)$")
     private val PATTERN_ID = Regex("^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    /** 受限标识，与 python contracts.IDENTIFIER_PATTERN 一致（可安全用作文件/目录名，无点号与分隔符）。 */
+    private val IDENTIFIER = Regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,40}\\z")
 
     fun checkSchemaVersion(obj: JsonObject, where: String): String {
         val value = obj.requireString("schema_version", where)
@@ -63,6 +65,7 @@ object Contracts {
     }
 
     fun isPatternId(value: String?): Boolean = value != null && PATTERN_ID.matches(value)
+    fun isIdentifier(value: String?): Boolean = value != null && IDENTIFIER.matches(value)
     fun isSha256(value: String?): Boolean = value != null && SHA256.matches(value)
     fun isFrameId(value: String?): Boolean = value != null && FRAME_ID.matches(value)
 }

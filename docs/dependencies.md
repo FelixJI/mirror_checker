@@ -4,7 +4,7 @@
 
 - **验证环境**：CPython 3.11（CI 以 3.11 为准；本地 3.13 亦可通过测试，
   但发布口径以 3.11 回放结果为准，见实施方案 §2.3）。
-- **运行时依赖**：无。`mirror_core` / `mirror_cli` 只使用标准库，
+- **基础运行时依赖**：无。`mirror_core` / `mirror_cli` 只使用标准库，
   保证采集端（未来安卓侧的会话导出校验）与回放端无环境负担。
 - **开发依赖**：`jsonschema`（可选，用于 `tests/python/test_schemas.py`
   的 Schema 一致性检查；未安装时该组测试跳过）、pytest（可选，
@@ -14,7 +14,13 @@
   PR-02 起引入 NumPy/SciPy/OpenCV 等上游约束依赖时，逐版本锁定并附哈希，
   升级必须以“固定上游提交 + 回放数据一致”为依据，不得直接升到最新版本。
 
-运行方式（无需安装）：
+几何标定在 CPython 3.11 上使用 NumPy 1.26.4 和 opencv-contrib-python 4.9.0.80，符合固定 OpenCSP 提交的版本范围。只有几何标定入口需要这些依赖。在 Windows 或 Linux 的独立虚拟环境中运行以下命令。依赖锁记录软件包索引发布的文件摘要，pip 在安装前拒绝与锁不符的分发文件。
+
+```bash
+python -m pip install --require-hashes --only-binary=:all: -r python/requirements-calibration-lock.txt
+```
+
+基础 CLI 运行方式：
 
 ```bash
 PYTHONPATH=python python -m mirror_cli validate tests/fixtures/synthetic_session_v1.zip
