@@ -6,6 +6,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import org.mirrorchecker.contracts.Contracts
 import org.mirrorchecker.contracts.JsonUtil
@@ -13,6 +15,7 @@ import org.mirrorchecker.contracts.requireArray
 import org.mirrorchecker.contracts.requireInt
 import org.mirrorchecker.contracts.requireString
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.nio.file.Files
@@ -23,14 +26,68 @@ import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
+/** 人工操作记录（experiment.json）：标定引导用它记录姿态用途、留出集与实测尺寸等。 */
+data class CaptureNotes(
+    val operator: String = "unknown",
+    val entries: List<JsonObject> = emptyList(),
+)
+
+/** 档案绑定决策（写入 experiment.json，导出包内可见，不静默）。 */
+data class BindingDecision(
+    val profile: CalibrationProfile,
+    val bound: Boolean,
+    val checked: Boolean,
+    val note: String,
+    val problems: List<String> = emptyList(),
+    /** 源设备证据：matched=与本机标识一致且操作者已确认；absent=旧档无记录，仅凭操作者确认；unusable=记录缺 device_id。 */
+    val deviceEvidence: String = "none",
+    val sourceDeviceId: String? = null,
+    val sameDeviceConfirmed: Boolean = false,
+)
+
+/** 开始采集前的源设备核对结果（[evidence] 取 matched/absent/unusable）。 */
+internal data class DeviceEvidence(val evidence: String, val sourceDeviceId: String?, val note: String)
+
 class DiagnosticSessionStore(root: File) {
     private val root = root.absoluteFile.normalize()
 
     // Android 的 Activity 重建与目录回收可能和采集并行，活跃暂存在进程内共享。
-    private companion object {
-        val pendingLock = Any()
-        val activePending = mutableSetOf<File>()
-        val pendingName = Regex("collecting-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+    companion object {
+        private val pendingLock = Any()
+        private val activePending = mutableSetOf<File>()
+        private val pendingName = Regex("collecting-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
+        /**
+         * 唯一的设备配置计算：诊断采集、标定采集与绑定档案的采集都用同一函数，
+         * device_config_hash 因此可在采集前预览，并与 PC 生成档案时的取值比较。
+         */
+        fun deviceConfig(
+            camera: CameraSnapshot,
+            request: TrialRequest,
+            stream: StreamCandidate,
+            display: DisplaySnapshot,
+        ): Pair<JsonObject, String> {
+            val displayJson = JsonObject(display.toJson() + mapOf(
+                "rotation_at_capture" to JsonPrimitive(display.rotationDeg),
+                "effective_luminous" to absent(),
+            ))
+            val streamJson = JsonObject(stream.toJson() + mapOf(
+                "format" to JsonPrimitive("YUV_420_888"),
+                "fps" to JsonNull,
+            ))
+            val config = buildJsonObject {
+                put("camera_id", camera.cameraId)
+                put("camera_request", request.toJson())
+                put("stream", streamJson)
+                put("display", displayJson)
+                put("raw_mirrored", false)
+                put("raw_rotation_deg", 0)
+                put("format", "raw8")
+            }
+            return config to JsonUtil.canonicalSha256(config)
+        }
+
+        fun absent() = buildJsonObject { put("present", false) }
     }
 
     fun recoverInterrupted() {
@@ -45,7 +102,13 @@ class DiagnosticSessionStore(root: File) {
         }
     }
 
-    data class Completed(val id: String, val createdUtc: String) {
+    data class Completed(
+        val id: String,
+        val createdUtc: String,
+        val calibrationId: String? = null,
+        /** 档案绑定说明（experiment.json 的 calibration_binding 条目）；无档案时为 null。 */
+        val bindingNote: String? = null,
+    ) {
         val fileName: String get() = "mirror-diagnostic-$id.zip"
     }
 
@@ -53,9 +116,30 @@ class DiagnosticSessionStore(root: File) {
         .filter { it.isDirectory && it.name.startsWith("session-") }
         .map { directory ->
             val manifest = readManifest(directory)
-            Completed(directory.name.removePrefix("session-"), manifest.requireString("created_utc", "session.json"))
+            val calibration = manifest["calibration"] as? JsonObject
+            val bound = calibration?.get("calibration_id")?.let { (it as? JsonPrimitive)?.contentOrNull }
+            Completed(directory.name.removePrefix("session-"), manifest.requireString("created_utc", "session.json"), bound, bindingNoteOf(directory))
         }
         .sortedByDescending { it.createdUtc }
+
+    /** 从 experiment.json（受限读取）取最后一条 calibration_binding 条目的 note；不可读或没有时为 null。 */
+    private fun bindingNoteOf(directory: File): String? = runCatching {
+        val bytes = CalibrationProfileArchive.readBounded(
+            FileInputStream(File(directory, Contracts.EXPERIMENT_PATH)), CalibrationProfileArchive.MAX_ENTRY_BYTES, Contracts.EXPERIMENT_PATH,
+        )
+        val entries = (Json.parseToJsonElement(bytes.decodeToString()) as JsonObject)["entries"] as? kotlinx.serialization.json.JsonArray
+        entries?.lastOrNull { (it as? JsonObject)?.get("kind")?.let { k -> (k as? JsonPrimitive)?.contentOrNull } == "calibration_binding" }
+            ?.let { (it as JsonObject).requireString("note", Contracts.EXPERIMENT_PATH) }
+    }.getOrNull()
+
+    /** 已完成会话的 device_config_hash（受限读取 device.json），供档案匹配回显；不可读时为 null。 */
+    fun configHashOf(completed: Completed): String? = runCatching {
+        val directory = File(root, "session-${UUID.fromString(completed.id)}")
+        val bytes = CalibrationProfileArchive.readBounded(
+            FileInputStream(File(directory, Contracts.DEVICE_PATH)), CalibrationProfileArchive.MAX_ENTRY_BYTES, Contracts.DEVICE_PATH,
+        )
+        (Json.parseToJsonElement(bytes.decodeToString()) as JsonObject).requireString("device_config_hash", Contracts.DEVICE_PATH)
+    }.getOrNull()
 
     fun begin(
         deviceId: String,
@@ -65,13 +149,18 @@ class DiagnosticSessionStore(root: File) {
         request: TrialRequest,
         display: DisplaySnapshot,
         platform: JsonObject,
+        calibration: CalibrationProfile? = null,
+        notes: CaptureNotes = CaptureNotes(),
+        recipe: SessionRecipe = DiagnosticCaptureRecipe,
+        sameDeviceConfirmed: Boolean = false,
+        buildFingerprint: String? = null,
     ): Attempt {
         val created = Instant.now().toString()
         val id = UUID.randomUUID().toString()
         val attemptId = UUID.randomUUID().toString()
         val pending = synchronized(pendingLock) {
             check(root.isDirectory || root.mkdirs()) { "无法创建本地会话目录" }
-            val estimatedBytes = stream.size.area * DiagnosticCaptureRecipe.patterns.size + 1024 * 1024
+            val estimatedBytes = stream.size.area * recipe.patterns.size + 1024 * 1024
             check(root.usableSpace >= estimatedBytes) { "本地空间不足，本组至少需要 $estimatedBytes 字节" }
             File(root, "collecting-$id").also {
                 check(it.mkdir()) { "无法创建尝试目录" }
@@ -79,7 +168,20 @@ class DiagnosticSessionStore(root: File) {
             }
         }
         try {
-            return Attempt(root, pending, id, attemptId, created, deviceId, model, camera, stream, request, display, platform)
+            val (config, configHash) = deviceConfig(camera, request, stream, display)
+            // 档案绑定前先核对配置：对不上就明确报告并中止，不静默套用，也不写入任何帧。
+            var evidence: DeviceEvidence? = null
+            if (calibration != null) {
+                check(calibration.deviceConfigHash == configHash) {
+                    "标定档案 ${calibration.calibrationId} 的设备配置 ${calibration.deviceConfigHash} 与本次采集配置 $configHash 不一致" +
+                        "（标定/配置不匹配）；请使用生成该档案时的相机、流与显示配置，或导入匹配的档案"
+                }
+                evidence = verifySourceDevice(calibration, deviceId, model, buildFingerprint, platform, sameDeviceConfirmed)
+            }
+            return Attempt(
+                root, pending, id, attemptId, created, deviceId, model, camera, stream, request, display, platform,
+                config, configHash, calibration, notes, recipe, evidence,
+            )
         } catch (error: Exception) {
             synchronized(pendingLock) {
                 pending.deleteRecursively()
@@ -87,6 +189,48 @@ class DiagnosticSessionStore(root: File) {
             }
             throw error
         }
+    }
+
+    /**
+     * 源设备核对（实施方案 §5.2 厂商更新后重新验证）：
+     * - 档案记录了 source_device.device_id：与本机（固件指纹派生）不一致即拒绝——系统更新或更换设备都不能静默绑定；
+     *   一致时仍须 [sameDeviceConfirmed]（同型号同固件的多台设备标识相同，由操作者实际确认「同一实物设备」）。
+     * - 旧档无记录或缺 device_id：只能凭操作者确认绑定，并明确标注未经核验、仅诊断。
+     * 直接比较取值，不生成任何新哈希。
+     */
+    private fun verifySourceDevice(
+        profile: CalibrationProfile,
+        deviceId: String,
+        model: String,
+        buildFingerprint: String?,
+        platform: JsonObject,
+        sameDeviceConfirmed: Boolean,
+    ): DeviceEvidence {
+        val source = profile.sourceDevice
+        if (source == null || !source.usable) {
+            check(sameDeviceConfirmed) {
+                "标定档案 ${profile.calibrationId} ${if (source == null) "未记录源设备标识（旧 preliminary）" else "的源设备记录缺少 device_id"}，" +
+                    "无法核对是否同一实物设备；请在标定页确认「同一实物设备」后再采集（仅诊断）"
+            }
+            return if (source == null) {
+                DeviceEvidence("absent", null, "档案未记录源设备标识（旧 preliminary），操作者确认同一实物设备，未经核验，仅诊断")
+            } else {
+                DeviceEvidence("unusable", null, "档案源设备记录缺少 device_id，操作者确认同一实物设备，未经核验，仅诊断")
+            }
+        }
+        val check = source.verify(
+            deviceId, model, buildFingerprint,
+            platform["version_release"]?.let { (it as? JsonPrimitive)?.contentOrNull },
+            platform["sdk_int"]?.let { (it as? JsonPrimitive)?.intOrNull },
+        )
+        check(check.ok) {
+            "标定档案 ${profile.calibrationId} 不能套用：${check.detail}；请在当前设备上重新采集并重新生成档案"
+        }
+        check(sameDeviceConfirmed) {
+            "标定档案 ${profile.calibrationId} 的源设备标识与本机一致，但同型号同固件的多台设备标识相同；" +
+                "请在标定页确认「同一实物设备」后再采集"
+        }
+        return DeviceEvidence("matched", source.deviceId, "${check.detail}；操作者已确认同一实物设备")
     }
 
     fun writeZip(completed: Completed, output: OutputStream) {
@@ -128,51 +272,42 @@ class DiagnosticSessionStore(root: File) {
         model: String,
         private val camera: CameraSnapshot,
         private val stream: StreamCandidate,
-        request: TrialRequest,
-        display: DisplaySnapshot,
+        private val request: TrialRequest,
+        private val display: DisplaySnapshot,
         platform: JsonObject,
+        private val config: JsonObject,
+        private val configHash: String,
+        private val calibration: CalibrationProfile?,
+        private val notes: CaptureNotes,
+        private val recipe: SessionRecipe,
+        private val deviceEvidence: DeviceEvidence?,
     ) {
         private val base = "patches/P0001/attempts/$attemptId"
         private val files = mutableListOf<JsonObject>()
         private val frames = mutableListOf<JsonObject>()
         private var lastTimestampNs = 0L
         private var prepared = false
+        private var decision: BindingDecision? = null
 
-        private val displayJson = JsonObject(display.toJson() + mapOf(
-            "rotation_at_capture" to JsonPrimitive(display.rotationDeg),
-            "effective_luminous" to absent(),
-        ))
-        private val streamJson = JsonObject(stream.toJson() + mapOf(
-            "format" to JsonPrimitive("YUV_420_888"),
-            "fps" to JsonNull,
-        ))
-        private val config = buildJsonObject {
-            put("camera_id", camera.cameraId)
-            put("camera_request", request.toJson())
-            put("stream", streamJson)
-            put("display", displayJson)
-            put("raw_mirrored", false)
-            put("raw_rotation_deg", 0)
-            put("format", "raw8")
-        }
-        private val configHash = JsonUtil.canonicalSha256(config)
-        private val recipe = DiagnosticCaptureRecipe.toJson(configHash, request)
-        private val recipeHash = recipe.requireString("recipe_hash", Contracts.RECIPE_PATH)
         private val device = buildJsonObject {
             put("schema_version", Contracts.SCHEMA_VERSION)
             put("provenance", "device")
             put("device_id", deviceId)
             put("model", model)
             put("android", platform)
-            put("camera", JsonObject(camera.toJson() + ("stream" to streamJson)))
-            put("display", displayJson)
+            put("camera", JsonObject(camera.toJson() + ("stream" to config.getValue("stream"))))
+            put("display", config.getValue("display"))
             put("device_config", config)
             put("device_config_hash", configHash)
         }
 
+        /** 本组实际套用的档案：绑定决策在 prepare() 时根据逐帧观测条件确定。 */
+        val boundProfile: CalibrationProfile? get() = decision?.takeIf { it.bound }?.profile
+        val bindingDecision: BindingDecision? get() = decision
+
         fun append(pattern: DiagnosticPattern, postedNs: Long, submittedNs: Long, frame: DiagnosticFrame) {
             val index = frames.size
-            check(!prepared && DiagnosticCaptureRecipe.patterns.getOrNull(index) == pattern) { "图案序列不匹配" }
+            check(!prepared && recipe.patterns.getOrNull(index) == pattern) { "图案序列不匹配" }
             val metadata = frame.metadata
             val pixels = frame.pixels
             check(pixels.timestampNs == metadata.timestampNs && metadata.timestampNs > lastTimestampNs) {
@@ -224,14 +359,61 @@ class DiagnosticSessionStore(root: File) {
             lastTimestampNs = metadata.timestampNs
         }
 
+        /** 档案绑定决策：逐帧核对 capture_result 的对焦/畸变校正/裁切与档案 observed_camera 的固定条件。 */
+        private fun decideBinding(): BindingDecision? {
+            val profile = calibration ?: return null
+            val check = profile.verifyObservedCamera(frames.map { it["capture_result"] as? JsonObject })
+            val reviewSuffix = check.reviewNote?.let { "；$it（未核验，仅诊断）" } ?: ""
+            val evidence = deviceEvidence ?: DeviceEvidence("none", null, "")
+            fun devicePrefix(): String = if (evidence.note.isEmpty()) "" else "${evidence.note}；"
+            return when {
+                !check.checked && profile.observedCamera == null -> BindingDecision(
+                    profile, bound = true, checked = false,
+                    note = "已绑定档案 ${profile.calibrationId}：${devicePrefix()}档案未记录观测条件（旧 preliminary），" +
+                        "对焦/裁切/几何处理未核验，仅诊断",
+                    deviceEvidence = evidence.evidence, sourceDeviceId = evidence.sourceDeviceId, sameDeviceConfirmed = true,
+                )
+                !check.checked -> BindingDecision(
+                    profile, bound = true, checked = false,
+                    note = "已绑定档案 ${profile.calibrationId}：${devicePrefix()}${profile.observedCamera!!.summary()}；" +
+                        "未建立固定条件，对焦/裁切/几何处理未核验，仅诊断",
+                    deviceEvidence = evidence.evidence, sourceDeviceId = evidence.sourceDeviceId, sameDeviceConfirmed = true,
+                )
+                check.ok -> BindingDecision(
+                    profile, bound = true, checked = true,
+                    note = "已绑定档案 ${profile.calibrationId}：${devicePrefix()}${frames.size} 帧的焦点/畸变校正/裁切与档案固定条件一致" +
+                        "（${profile.observedCamera!!.summary()}）$reviewSuffix",
+                    deviceEvidence = evidence.evidence, sourceDeviceId = evidence.sourceDeviceId, sameDeviceConfirmed = true,
+                )
+                else -> BindingDecision(
+                    profile, bound = false, checked = true,
+                    note = "档案 ${profile.calibrationId} 未套用：本次采集的观测条件与档案固定条件不一致或无法核对" +
+                        "（${check.problems.size} 处，如 ${check.problems.first()}）；本次按无档诊断采集保存，请在相同条件下重新采集$reviewSuffix",
+                    problems = check.problems,
+                    deviceEvidence = evidence.evidence, sourceDeviceId = evidence.sourceDeviceId, sameDeviceConfirmed = true,
+                )
+            }
+        }
+
         fun prepare() {
-            check(!prepared && frames.size == DiagnosticCaptureRecipe.patterns.size) { "还有未写入的图案帧" }
+            check(!prepared && frames.size == recipe.patterns.size) { "还有未写入的图案帧" }
+            val binding = decideBinding()
+            decision = binding
+            val bound = binding?.takeIf { it.bound }?.profile
+            // recipe_hash 含 applicable_calibration_id：绑定决策确定后再生成。
+            val recipeJson = recipe.toJson(configHash, request, bound?.calibrationId)
+            val recipeHash = recipeJson.requireString("recipe_hash", Contracts.RECIPE_PATH)
+            // 绑定档案：index.json 与条目按原字节写入，供电脑端与旧 1.0 读取端按同一契约校验。
+            bound?.sessionFiles()?.forEach { (path, bytes) -> write(path, bytes) }
             writeJson(Contracts.DEVICE_PATH, device)
-            writeJson(Contracts.RECIPE_PATH, recipe)
+            writeJson(Contracts.RECIPE_PATH, recipeJson)
             writeJson(Contracts.EXPERIMENT_PATH, buildJsonObject {
                 put("schema_version", Contracts.SCHEMA_VERSION)
-                put("operator", "unknown")
-                put("entries", buildJsonArray {})
+                put("operator", notes.operator)
+                put("entries", buildJsonArray {
+                    notes.entries.forEach { add(it) }
+                    binding?.let { add(bindingEntry(it)) }
+                })
             })
             writeJson("$base/observations.json", buildJsonObject {
                 put("schema_version", Contracts.SCHEMA_VERSION)
@@ -244,14 +426,15 @@ class DiagnosticSessionStore(root: File) {
                 put("attempt_id", attemptId)
                 put("capture_status", "complete")
                 put("recipe_hash", recipeHash)
-                put("calibration_id", JsonNull)
+                put("calibration_id", bound?.calibrationId?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("device_config_hash", configHash)
                 put("started_utc", created)
                 put("expected_frames", buildJsonArray {
-                    DiagnosticCaptureRecipe.patterns.forEach { add(JsonPrimitive(it.patternId)) }
+                    recipe.patterns.forEach { add(JsonPrimitive(it.patternId)) }
                 })
                 put("frames", buildJsonArray { frames.forEach { add(it) } })
                 put("observations", buildJsonObject { put("path", "observations.json") })
+                recipe.attemptExtras(display)?.let { extras -> put("displayed_screen_points", extras) }
             })
             val manifest = buildJsonObject {
                 put("schema_version", Contracts.SCHEMA_VERSION)
@@ -265,13 +448,20 @@ class DiagnosticSessionStore(root: File) {
                     put("path", Contracts.DEVICE_PATH)
                 })
                 put("support_status", "diagnostic")
-                put("calibration", buildJsonObject {
+                put("calibration", bound?.let { profile ->
+                    // 仅 preliminary 档案可绑定：会话仍为 diagnostic，不自动获得定量资格。
+                    buildJsonObject {
+                        put("present", true)
+                        put("calibration_id", profile.calibrationId)
+                        put("path", Contracts.CALIBRATION_INDEX_PATH)
+                    }
+                } ?: buildJsonObject {
                     put("present", false)
                     put("calibration_id", JsonNull)
                 })
                 put("layout", absent())
                 put("recipe", buildJsonObject {
-                    put("recipe_id", recipe.requireString("recipe_id", Contracts.RECIPE_PATH))
+                    put("recipe_id", recipeJson.requireString("recipe_id", Contracts.RECIPE_PATH))
                     put("recipe_hash", recipeHash)
                     put("path", Contracts.RECIPE_PATH)
                 })
@@ -306,6 +496,21 @@ class DiagnosticSessionStore(root: File) {
             prepared = true
         }
 
+        private fun bindingEntry(binding: BindingDecision): JsonObject = buildJsonObject {
+            put("time_utc", Instant.now().toString())
+            put("kind", "calibration_binding")
+            put("calibration_id", binding.profile.calibrationId)
+            put("bound", binding.bound)
+            put("observed_camera_checked", binding.checked)
+            put("note", binding.note)
+            if (binding.deviceEvidence != "none") {
+                put("same_device_confirmed", binding.sameDeviceConfirmed)
+                put("device_evidence", binding.deviceEvidence)
+                binding.sourceDeviceId?.let { put("source_device_id", it) }
+            }
+            if (binding.problems.isNotEmpty()) put("problems", buildJsonArray { binding.problems.forEach { add(JsonPrimitive(it)) } })
+        }
+
         /** 仅在最后一次检查显示与相机状态后发布；临时目录始终不能导出。 */
         fun publish(): Completed {
             check(prepared) { "只有完整预写入的组才能提交" }
@@ -313,7 +518,8 @@ class DiagnosticSessionStore(root: File) {
                 Files.move(directory.toPath(), File(root, "session-$sessionId").toPath(), ATOMIC_MOVE)
                 activePending.remove(directory)
             }
-            return Completed(sessionId, created)
+            val binding = decision
+            return Completed(sessionId, created, binding?.takeIf { it.bound }?.profile?.calibrationId, binding?.note)
         }
 
         fun discard() {
@@ -339,7 +545,5 @@ class DiagnosticSessionStore(root: File) {
                 put("sha256", JsonUtil.sha256Hex(bytes))
             })
         }
-
-        private fun absent() = buildJsonObject { put("present", false) }
     }
 }

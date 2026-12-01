@@ -52,16 +52,40 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.mirrorchecker.probe.CameraSnapshot
+import org.mirrorchecker.probe.CalibrationProfile
+import org.mirrorchecker.probe.CaptureNotes
 import org.mirrorchecker.probe.ControlClassifier
 import org.mirrorchecker.probe.DiagnosticCaptureRecipe
 import org.mirrorchecker.probe.DiagnosticSessionStore
 import org.mirrorchecker.probe.ProbeReport
+import org.mirrorchecker.probe.SessionRecipe
 import org.mirrorchecker.probe.StreamCandidate
 import org.mirrorchecker.probe.StreamPlanner
 import org.mirrorchecker.probe.TrialRequest
 import org.mirrorchecker.probe.finishAbortedCapture
 
-private data class CaptureSelection(val camera: CameraSnapshot, val stream: StreamCandidate)
+/** 前置相机与本配方首选流的配对；诊断采集与标定采集共用同一选择口径。 */
+internal data class CaptureSelection(val camera: CameraSnapshot, val stream: StreamCandidate) {
+    companion object {
+        /** 枚举前置 YUV 相机并按既有策略选择流；无相机权限或读取失败时抛出异常。 */
+        fun load(activity: android.app.Activity): List<CaptureSelection> {
+            val manager = checkNotNull(activity.getSystemService(CameraManager::class.java))
+            return AndroidCameraMapper.enumerate(manager).mapNotNull { camera ->
+                if (camera.facing != "front" || camera.fpsRanges.isEmpty()) return@mapNotNull null
+                val options = StreamPlanner.candidates(camera.yuvSizes, camera.fpsRanges)
+                val stream = options.firstOrNull { it.size.area <= 1920L * 1080 } ?: options.lastOrNull()
+                stream?.let { CaptureSelection(camera, it) }
+            }
+        }
+    }
+}
+
+internal fun deviceIdentity(): Pair<String, String> = ProbeReport.deriveDeviceId(Build.FINGERPRINT) to Build.MODEL
+
+internal fun platformJson() = buildJsonObject {
+    put("version_release", Build.VERSION.RELEASE)
+    put("sdk_int", Build.VERSION.SDK_INT)
+}
 
 @Composable
 fun DiagnosticCaptureScreen(activity: MainActivity, onExit: () -> Unit) {
@@ -116,15 +140,7 @@ fun DiagnosticCaptureScreen(activity: MainActivity, onExit: () -> Unit) {
     LaunchedEffect(granted) {
         if (granted) {
             try {
-                cameras = withContext(Dispatchers.IO) {
-                    val manager = checkNotNull(activity.getSystemService(CameraManager::class.java))
-                    AndroidCameraMapper.enumerate(manager).mapNotNull { camera ->
-                        if (camera.facing != "front" || camera.fpsRanges.isEmpty()) return@mapNotNull null
-                        val options = StreamPlanner.candidates(camera.yuvSizes, camera.fpsRanges)
-                        val stream = options.firstOrNull { it.size.area <= 1920L * 1080 } ?: options.lastOrNull()
-                        stream?.let { CaptureSelection(camera, it) }
-                    }
-                }
+                cameras = withContext(Dispatchers.IO) { CaptureSelection.load(activity) }
                 if (cameras.isEmpty()) message = "未找到可用于本配方的前置 YUV 相机。"
             } catch (error: CancellationException) {
                 throw error
@@ -182,7 +198,7 @@ fun DiagnosticCaptureScreen(activity: MainActivity, onExit: () -> Unit) {
     }
 }
 
-private fun exportSession(
+internal fun exportSession(
     activity: MainActivity,
     store: DiagnosticSessionStore,
     session: DiagnosticSessionStore.Completed,
@@ -199,10 +215,14 @@ private fun exportSession(
 }
 
 @Composable
-private fun FullscreenCapture(
+internal fun FullscreenCapture(
     activity: MainActivity,
     store: DiagnosticSessionStore,
     selection: CaptureSelection,
+    calibration: CalibrationProfile? = null,
+    notes: CaptureNotes = CaptureNotes(),
+    recipe: SessionRecipe = DiagnosticCaptureRecipe,
+    sameDeviceConfirmed: Boolean = false,
     onFinish: (DiagnosticSessionStore.Completed?, String) -> Unit,
 ) {
     var view by remember { mutableStateOf<PatternView?>(null) }
@@ -319,23 +339,26 @@ private fun FullscreenCapture(
             val configured = ControlClassifier.trialRequest(camera)
             // 本地诊断只发单帧请求，不能将未观察收敛的自动曝光标记为已锁定。
             val request = if (configured.mode == "manual") configured else TrialRequest("auto", null, null)
+            val (deviceId, model) = deviceIdentity()
             withContext(Dispatchers.IO) {
                 attempt = store.begin(
-                    ProbeReport.deriveDeviceId(Build.FINGERPRINT),
-                    Build.MODEL,
+                    deviceId,
+                    model,
                     camera,
                     selection.stream,
                     request,
                     ready.surface.copy(brightnessMode = "window_override", brightnessValue = DiagnosticCaptureRecipe.BRIGHTNESS.toDouble()),
-                    buildJsonObject {
-                        put("version_release", Build.VERSION.RELEASE)
-                        put("sdk_int", Build.VERSION.SDK_INT)
-                    },
+                    platformJson(),
+                    calibration,
+                    notes,
+                    recipe,
+                    sameDeviceConfirmed,
+                    Build.FINGERPRINT,
                 )
             }
             val pending = checkNotNull(attempt)
             CameraDiagnosticCapture.capture(activity, camera.cameraId, selection.stream, request) { nextFrame ->
-                for (pattern in DiagnosticCaptureRecipe.patterns) {
+                for (pattern in recipe.patterns) {
                     verifySurface()
                     surface.pattern = pattern
                     val postedNs = surface.lastPostedElapsedRealtimeNs
@@ -354,8 +377,10 @@ private fun FullscreenCapture(
                 withContext(Dispatchers.IO) { pending.prepare() }
             }
             verifySurface()
-            result = pending.publish()
-            status = "采集完成，已保存 ${DiagnosticCaptureRecipe.patterns.size} 帧诊断数据。"
+            val published = pending.publish()
+            result = published
+            val label = if (recipe === DiagnosticCaptureRecipe) "诊断数据" else "标定数据"
+            status = "采集完成，已保存 ${recipe.patterns.size} 帧$label。" + (published.bindingNote?.let { " $it" } ?: "")
         } catch (cancelled: CancellationException) {
             status = cancelled.message ?: "已取消，本次采集未提交。"
         } catch (error: Exception) {

@@ -1,0 +1,851 @@
+package org.mirrorchecker.probe
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.mirrorchecker.contracts.ContractException
+import org.mirrorchecker.contracts.JsonUtil
+import org.mirrorchecker.contracts.SessionPackage
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+private const val ID = "cal-test-0001"
+
+/**
+ * PR-06：档案离线导入、配置匹配、持久化与会话绑定；observed_camera 用 PC `observed_camera_conditions()` 的真实输出形状，
+ * source_device 用源会话 device.json 实际导出的字段（device_id/model/android.version_release/sdk_int）。
+ * 样例全部在测试内构造；标注 device/preliminary 只为覆盖契约分支，不代表任何真实设备标定。
+ */
+class CalibrationProfileTest {
+    @get:Rule val directory = TemporaryFolder()
+
+    private val camera = CameraSnapshot(
+        cameraId = "1", facing = "front", hardwareLevel = "limited", capabilities = listOf("backward_compatible"),
+        sensorOrientationDeg = 270, timestampSource = "REALTIME", physicalIds = emptyList(),
+        activeArrayWidthPx = null, activeArrayHeightPx = null, preCorrectionArrayWidthPx = null,
+        preCorrectionArrayHeightPx = null, pixelArrayWidthPx = null, pixelArrayHeightPx = null,
+        physicalWidthMm = null, physicalHeightMm = null, exposureTimeRangeNs = null, sensitivityRangeIso = null,
+        maxFrameDurationNs = null, aeModes = listOf("on"), afModes = listOf("off"), minFocusDistanceDiopters = 0.0,
+        yuvSizes = listOf(YuvSize(2, 2)), fpsRanges = listOf(FpsRange(30, 30)), distortionCorrectionAvailable = false,
+        videoStabilizationAvailable = false, requestKeys = emptyList(), resultKeys = emptyList(), maxDigitalZoom = null,
+    )
+    private val stream = StreamCandidate(YuvSize(2, 2), 30, FpsRange(30, 30))
+    private val request = TrialRequest("auto", null, null)
+    private val display = DisplaySnapshot(100, 200, 0, "portrait", 60.0)
+    private val platform = buildJsonObject { put("version_release", "13"); put("sdk_int", 33) }
+    private val raw = byteArrayOf(1, 2, 3, -1)
+
+    /** 与采集完全相同的设备配置计算（重用原有口径，不另造 hash）。 */
+    private val configHash: String = DiagnosticSessionStore.deviceConfig(camera, request, stream, display).second
+
+    private val deviceId = "android:0123456789abcdef"
+    private val model = "test-model"
+
+    // ------------------------------------------------------------------ 构造样例（PC 产物形状）
+
+    private fun canonical(obj: JsonObject) = JsonUtil.canonicalJson(obj).encodeToByteArray()
+
+    /** 条目体：与 PC `calibrate` 产物相同的头部字段（schema_version/kind/status/provenance/device_config_hash/calibration_id/...）。 */
+    private fun entryBody(
+        kind: String,
+        status: String = "preliminary",
+        provenance: String = "device",
+        id: String = ID,
+        hash: String = configHash,
+        schema: String = "1.0.0",
+        withHeader: Boolean = true,
+    ): ByteArray = canonical(buildJsonObject {
+        put("schema_version", schema)
+        if (withHeader) {
+            put("kind", kind)
+            put("status", status)
+            put("provenance", provenance)
+            put("device_config_hash", hash)
+            put("calibration_id", id)
+        }
+        put("note", "测试构造：$kind")
+    })
+
+    private fun index(
+        entries: List<Pair<String, ByteArray>>,
+        id: String = ID,
+        hash: String = configHash,
+        provenance: String = "device",
+        schemaVersion: String = "1.0.0",
+        observed: JsonElement? = null,
+        sourceDevice: JsonElement? = null,
+        itemOverrides: List<JsonObject>? = null,
+    ): ByteArray = canonical(buildJsonObject {
+        put("schema_version", schemaVersion)
+        put("provenance", provenance)
+        put("calibration_id", id)
+        put("created_utc", "2026-11-01T00:00:00Z")
+        put("items", buildJsonArray {
+            entries.forEachIndexed { i, (name, bytes) ->
+                val kind = name.removeSuffix(".json")
+                if (itemOverrides != null && i < itemOverrides.size) add(itemOverrides[i]) else add(buildJsonObject {
+                    put("kind", kind)
+                    put("status", "preliminary")
+                    put("file", name)
+                })
+            }
+        })
+        put("applicable_conditions", buildJsonObject {
+            put("device_config_hash", hash)
+            put("missing_kinds", buildJsonArray { })
+            put("quantitative_ready", false)
+            observed?.let { put("observed_camera", it) }
+            sourceDevice?.let { put("source_device", it) }
+            put("notes", "测试构造")
+        })
+    })
+
+    private fun zip(index: ByteArray, vararg entries: Pair<String, ByteArray>, extra: List<Pair<String, ByteArray>> = emptyList(), directory: Boolean = false): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            zip.putNextEntry(ZipEntry("index.json"))
+            zip.write(index)
+            zip.closeEntry()
+            entries.forEach { (name, bytes) ->
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(bytes)
+                zip.closeEntry()
+            }
+            if (directory) {
+                zip.putNextEntry(ZipEntry("calibration/"))
+                zip.closeEntry()
+            }
+            extra.forEach { (name, bytes) ->
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(bytes)
+                zip.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /** PC `observed_camera_conditions()` 的真实形状：fixed 字段带 value；diagnostic_review 字段 value=null 并附 reason/统计。 */
+    private fun observed(
+        focus: JsonElement? = null,
+        distortion: JsonElement? = null,
+        crop: JsonElement? = null,
+        frames: Int = 17,
+        missing: Map<String, Int> = emptyMap(),
+    ): JsonObject {
+        fun review(name: String): JsonObject = buildJsonObject {
+            put("status", "diagnostic_review")
+            put("value", JsonNull)
+            put("reason", "全部 $frames 帧的 capture_result 都没有 $name（相机未上报或采集端未写入）")
+            put("missing_frames", frames)
+            put("distinct_values", 0)
+            put("observed_distinct_values", buildJsonArray { })
+        }
+        val values = linkedMapOf(
+            "focus_distance_diopters" to focus,
+            "distortion_correction_mode" to distortion,
+            "crop_region_px" to crop,
+        )
+        val fields = buildJsonObject {
+            values.forEach { (name, value) ->
+                put(name, if (value == null) review(name) else buildJsonObject { put("status", "fixed"); put("value", value) })
+            }
+        }
+        val fixed = values.filterValues { it != null }.keys.toList()
+        val reviewList = values.filterValues { it == null }.keys.toList()
+        return buildJsonObject {
+            put("source", "attempt.frames[*].capture_result（逐帧 CaptureResult 实际值，device_config_hash 不覆盖）")
+            put("frames_checked", frames)
+            put("fields", fields)
+            put("fixed", buildJsonArray { fixed.sorted().forEach { add(JsonPrimitive(it)) } })
+            put("diagnostic_review", buildJsonArray { reviewList.sorted().forEach { add(JsonPrimitive(it)) } })
+            put("status", if (reviewList.isEmpty()) "fixed" else "diagnostic_review")
+            put(
+                "note",
+                if (reviewList.isEmpty()) "焦点/裁切/畸变校正已记为固定条件，条件改变后须重新验证"
+                else "焦点/裁切/畸变校正未全部建立固定条件：diagnostic_review 字段待复核，不得视为已匹配；几何条目与灰度响应只在三者固定的采集条件下有效",
+            )
+        }
+    }
+
+    private val fixedFocus = JsonPrimitive(2.0)
+    private val fixedMode = JsonPrimitive(2)
+    private val fixedCrop = buildJsonObject { put("left", 0); put("top", 0); put("width", 4000); put("height", 3000) }
+
+    /** 帧的 capture_result（与采集端写入的同名字段）。 */
+    private fun result(
+        focus: Double? = 2.0,
+        mode: Int? = 2,
+        crop: JsonObject? = fixedCrop,
+    ): JsonObject = buildJsonObject {
+        focus?.let { put("focus_distance_diopters", it) }
+        mode?.let { put("distortion_correction_mode", it) }
+        crop?.let { put("crop_region_px", it) }
+    }
+
+    /** 源会话 device.json 实际导出的设备标识（PC 原样复制到 applicable_conditions.source_device）。 */
+    private fun sourceDevice(
+        id: String? = deviceId,
+        model: String? = this@CalibrationProfileTest.model,
+        release: String? = "13",
+        sdkInt: Int? = 33,
+        fingerprint: String? = null,
+        operator: String? = "pc-owner",
+        extra: JsonObject = buildJsonObject {},
+    ): JsonObject = buildJsonObject {
+        id?.let { put("device_id", it) }
+        model?.let { put("model", it) }
+        put("android", buildJsonObject {
+            release?.let { put("version_release", it) }
+            sdkInt?.let { put("sdk_int", it) }
+        })
+        fingerprint?.let { put("build_fingerprint", it) }
+        operator?.let { put("operator", it) }
+        extra.forEach { (k, v) -> put(k, v) }
+    }
+
+    /** 两条件目档案（screen_mapping + gray_response），可带 observed_camera / source_device。 */
+    private fun profileZip(
+        observed: JsonElement? = null,
+        sourceDevice: JsonElement? = null,
+        id: String = ID,
+        hash: String = configHash,
+        entryOverride: Pair<String, ByteArray>? = null,
+    ): ByteArray {
+        val a = "screen_mapping.json" to entryBody("screen_mapping", id = id, hash = hash)
+        val b = "gray_response.json" to entryBody("gray_response", id = id, hash = hash)
+        val entries = if (entryOverride == null) listOf(a, b) else listOf(a, entryOverride)
+        // index 经规范 JSON 排序对象键，fields 顺序随之变化；PC 与 Android 均按 fields 顺序逐项比较 fixed/diagnostic_review 列表，
+        // 故列表同样按排序后的名字给出（真实 PC 产物 fields 与列表同序，两端读取原文件一致）。
+        return zip(index(entries, id = id, hash = hash, observed = observed, sourceDevice = sourceDevice), a, entries[1])
+    }
+
+    private fun read(bytes: ByteArray) = CalibrationProfileArchive.read(ByteArrayInputStream(bytes))
+
+    // ------------------------------------------------------------------ 档案解包与校验
+
+    @Test
+    fun `合法 device preliminary 档案可解包且条目字节原样`() {
+        val a = "camera_intrinsics.json" to entryBody("camera_intrinsics")
+        val b = "screen_mapping.json" to entryBody("screen_mapping")
+        val profile = read(zip(index(listOf(a, b)), a, b))
+        assertEquals(ID, profile.calibrationId)
+        assertEquals(configHash, profile.deviceConfigHash)
+        assertEquals(
+            listOf("calibration/index.json", "calibration/${a.first}", "calibration/${b.first}"),
+            profile.sessionFiles().map { it.first },
+        )
+        assertArrayEquals(b.second, profile.items[1].bytes)
+        assertEquals("camera_intrinsics:preliminary、screen_mapping:preliminary", profile.summary())
+        assertTrue(profile.matches(configHash))
+        assertFalse(profile.matches("0".repeat(64)))
+        assertFalse(profile.matches(null))
+        val mismatch = profile.matchMessage("0".repeat(64))
+        assertTrue(mismatch.contains("配置不匹配"))
+        assertTrue(mismatch.contains("000000000000"))
+        // 旧档案：没有 observed_camera / source_device，卡片明确提示
+        assertNull(profile.observedCamera)
+        assertNull(profile.sourceDevice)
+        assertTrue(profile.observationNote().contains("未记录观测条件"))
+        assertTrue(profile.deviceNote().contains("未记录源设备标识"))
+        assertTrue(profile.deviceNote().contains("仅诊断"))
+    }
+
+    @Test
+    fun `合成与 validated 档案不能套用到真机`() {
+        val a = "camera_intrinsics.json" to entryBody("camera_intrinsics")
+        val b = "screen_mapping.json" to entryBody("screen_mapping")
+        val synthetic = assertThrows(ContractException::class.java) { read(zip(index(listOf(a, b), provenance = "synthetic"), a, b)) }
+        assertTrue(synthetic.message!!.contains("provenance=synthetic"))
+        val validated = assertThrows(ContractException::class.java) {
+            read(zip(index(listOf(a, b), itemOverrides = listOf(
+                buildJsonObject { put("kind", "camera_intrinsics"); put("status", "validated"); put("file", "camera_intrinsics.json") },
+            )), a, b))
+        }
+        assertTrue(validated.message!!.contains("validated"))
+        assertTrue(validated.message!!.contains("PR-12"))
+        val itemSynthetic = assertThrows(ContractException::class.java) {
+            val s = "camera_intrinsics.json" to entryBody("camera_intrinsics", status = "synthetic")
+            read(zip(index(listOf(s, b), itemOverrides = listOf(
+                buildJsonObject { put("kind", "camera_intrinsics"); put("status", "synthetic"); put("file", "camera_intrinsics.json") },
+            )), s, b))
+        }
+        assertTrue(itemSynthetic.message!!.contains("不能套用到真机"))
+        val badId = assertThrows(ContractException::class.java) {
+            read(zip(index(listOf(a, b), id = "cal/../x"), a, b))
+        }
+        assertTrue(badId.message!!.contains("受限标识"))
+    }
+
+    @Test
+    fun `损坏、越界、超限与版本不兼容的档案被明确拒绝`() {
+        val a = "camera_intrinsics.json" to entryBody("camera_intrinsics")
+        val b = "screen_mapping.json" to entryBody("screen_mapping")
+        fun reject(bytes: ByteArray, vararg fragments: String) {
+            val error = assertThrows(ContractException::class.java) { read(bytes) }
+            fragments.forEach { assertTrue("实际：${error.message}", error.message!!.contains(it)) }
+        }
+        reject(zip(index(listOf(a, b)), a, b, extra = listOf("stray.json" to "{}".toByteArray())), "未登记条目")
+        reject(zip(index(listOf(a, b)), a), "screen_mapping.json", "不在包内")
+        reject(zip("not json".toByteArray(), a, b), "JSON 解析失败")
+        reject(zip(index(listOf(a, b), schemaVersion = "2.0.0"), a, b), "不支持的 schema_version")
+        reject(zip(index(listOf(a, b)), a, b, directory = true), "目录条目")
+        reject(zip(index(listOf(a, b)), "../evil.json" to "{}".toByteArray(), a, b), "安全文件名")
+        reject(zip(index(listOf(a, b)), "calibration/x.json" to "{}".toByteArray(), a, b), "安全文件名")
+        reject(storedZip("camera_intrinsics.json" to a.second, "camera_intrinsics.json" to b.second), "重名条目")
+        reject(zip(index(listOf(a, b), hash = "abc"), a, b), "device_config_hash")
+        val oversized = ByteArray(CalibrationProfileArchive.MAX_ENTRY_BYTES.toInt() + 1)
+        val big = "camera_intrinsics.json" to oversized
+        reject(zip(index(listOf(big, b)), big, b), "字节上限")
+        val tooMany = (1..CalibrationProfileArchive.MAX_ENTRIES + 1).map { "f$it.json" to "{}".toByteArray() }
+        reject(zip(index(listOf(a, b)), a, b, extra = tooMany), "条目数超过上限")
+    }
+
+    @Test
+    fun `条目体与索引的绑定字段不一致被拒绝，1_0 旧包没有这些字段仍接受`() {
+        val a = "camera_intrinsics.json" to entryBody("camera_intrinsics")
+        val other = "screen_mapping.json" to entryBody("screen_mapping")
+        fun rejectEntry(entry: Pair<String, ByteArray>, fragment: String) {
+            val error = assertThrows(ContractException::class.java) { read(zip(index(listOf(entry, other)), entry, other)) }
+            assertTrue("实际：${error.message}", error.message!!.contains(fragment))
+        }
+        // kind / status / provenance / calibration_id / device_config_hash / schema_version 与索引不一致
+        fun bodyWith(mutate: JsonObject.() -> JsonObject): ByteArray =
+            canonical(Json.parseToJsonElement(entryBody("camera_intrinsics").decodeToString()).jsonObject.mutate())
+        rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("kind" to JsonPrimitive("screen_mapping"))) }, "kind=screen_mapping")
+        rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("status" to JsonPrimitive("validated"))) }, "status=validated")
+        rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("provenance" to JsonPrimitive("synthetic"))) }, "provenance=synthetic")
+        rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("calibration_id" to JsonPrimitive("cal-other-0009"))) }, "calibration_id=cal-other-0009")
+        rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("device_config_hash" to JsonPrimitive("f".repeat(64)))) }, "device_config_hash=ffff")
+        rejectEntry("camera_intrinsics.json" to bodyWith { JsonObject(this + ("schema_version" to JsonPrimitive("2.0.0"))) }, "不支持的 schema_version")
+        // 1.0 旧包：条目体没有这些字段 → 接受（完整性由既有会话清单负责，标定档不新增条目级/整包摘要）
+        val legacy = "{}".toByteArray()
+        val ok = read(zip(index(listOf("camera_intrinsics.json" to legacy, other)), "camera_intrinsics.json" to legacy, other))
+        assertEquals(2, ok.items.size)
+        // items[] 若带 sha256（PC 中间版本产物）仅忽略，不核对也不生成
+        val withDigest = read(zip(index(listOf(a, other), itemOverrides = listOf(
+            buildJsonObject { put("kind", "camera_intrinsics"); put("status", "preliminary"); put("file", "camera_intrinsics.json"); put("sha256", "0".repeat(64)) },
+            buildJsonObject { put("kind", "screen_mapping"); put("status", "preliminary"); put("file", "screen_mapping.json"); put("sha256", "f".repeat(64)) },
+        )), a, other))
+        assertEquals(2, withDigest.items.size)
+    }
+
+    @Test
+    fun `observed_camera 按 PC 真实形状解析，结构损坏被拒绝`() {
+        val all = read(profileZip(observed = observed(fixedFocus, fixedMode, fixedCrop)))!!.observedCamera!!
+        assertEquals(listOf("focus_distance_diopters", "distortion_correction_mode", "crop_region_px"), all.fixed)
+        assertTrue(all.review.isEmpty())
+        assertTrue(all.hasFixed)
+        assertEquals(17, all.framesChecked)
+        assertTrue(all.summary().contains("2.000 D"))
+        val review = read(profileZip(observed = observed()))!!.observedCamera!!
+        assertTrue(review.fixed.isEmpty())
+        assertEquals(3, review.review.size)
+        assertFalse(review.hasFixed)
+        assertTrue(review.summary().contains("待复核"))
+        assertTrue(review.verify(result()).isEmpty()) // 待复核字段不核对、也不视为匹配
+        assertTrue(read(profileZip(observed = observed(fixedFocus)))!!.observationNote().contains("待复核"))
+
+        fun reject(element: JsonElement, fragment: String) {
+            val error = assertThrows(ContractException::class.java) { read(profileZip(observed = element)) }
+            assertTrue("实际：${error.message}", error.message!!.contains(fragment))
+        }
+        reject(JsonPrimitive("fixed"), "必须是含 fields 的对象")
+        reject(buildJsonObject { put("fields", buildJsonObject { put("focus_distance_diopters", buildJsonObject { put("status", "fixed") }) }) }, "必须带固定值")
+        reject(
+            buildJsonObject { put("fields", buildJsonObject { put("crop_region_px", buildJsonObject { put("status", "diagnostic_review"); put("value", fixedCrop) }) }) },
+            "diagnostic_review 的字段 value 必须为 null",
+        )
+        reject(
+            buildJsonObject {
+                put("fields", buildJsonObject {
+                    put("focus_distance_diopters", buildJsonObject { put("status", "fixed"); put("value", JsonPrimitive("2.0")) })
+                })
+            },
+            "固定值必须是数值",
+        )
+        reject(
+            buildJsonObject {
+                put("fields", buildJsonObject {
+                    put("distortion_correction_mode", buildJsonObject { put("status", "fixed"); put("value", fixedMode) })
+                })
+                put("fixed", buildJsonArray { })
+            },
+            "fixed 列表",
+        )
+    }
+
+    @Test
+    fun `source_device 按源会话 device 字段解析，结构损坏被拒绝`() {
+        val source = read(profileZip(sourceDevice = sourceDevice()))!!.sourceDevice!!
+        assertTrue(source.usable)
+        assertEquals(deviceId, source.deviceId)
+        assertEquals(model, source.model)
+        assertEquals("13", source.release)
+        assertEquals(33, source.sdkInt)
+        assertNull(source.buildFingerprint)
+        assertEquals("pc-owner", source.operator)
+        assertTrue(source.summary().contains("device_id=$deviceId"))
+        assertTrue(source.summary().contains("Android 13"))
+        assertTrue(read(profileZip(sourceDevice = sourceDevice()))!!.deviceNote().contains("须确认同一实物设备"))
+        // 仅 device_id 也可用；缺少 device_id 则不可用但可导入（只能凭确认绑定）
+        assertTrue(read(profileZip(sourceDevice = buildJsonObject { put("device_id", deviceId) }))!!.sourceDevice!!.usable)
+        val unusable = read(profileZip(sourceDevice = sourceDevice(id = null)))!!.sourceDevice!!
+        assertFalse(unusable.usable)
+        assertTrue(read(profileZip(sourceDevice = sourceDevice(id = null)))!!.deviceNote().contains("缺少 device_id"))
+
+        val notObject = assertThrows(ContractException::class.java) { read(profileZip(sourceDevice = JsonPrimitive(deviceId))) }
+        assertTrue(notObject.message!!.contains("source_device 必须是对象"))
+        val badType = assertThrows(ContractException::class.java) { read(profileZip(sourceDevice = buildJsonObject { put("device_id", 42) })) }
+        assertTrue(badType.message!!.contains("device_id 必须是字符串"))
+    }
+
+    @Test
+    fun `PC calibrate 合成产物形状在 Kotlin 中复现，合成来源被拒绝且 observed_camera 可解析`() {
+        // 按 PC `make-sample` + `calibrate` 的实际输出形状复现（实跑记录见 docs/human/h05 §8：synthetic、cal-fixture-0001、
+        // 18 帧、observed_camera 三项 diagnostic_review、无 source_device）；仓库不保存 PC 中间产物 ZIP。
+        val id = "cal-fixture-0001"
+        val camera = "camera_intrinsics.json" to entryBody("camera_intrinsics", status = "synthetic", provenance = "synthetic", id = id)
+        val screen = "screen_mapping.json" to entryBody("screen_mapping", status = "synthetic", provenance = "synthetic", id = id)
+        fun item(name: String, kind: String, bytes: ByteArray) = buildJsonObject {
+            put("kind", kind); put("status", "synthetic"); put("file", name); put("sha256", JsonUtil.sha256Hex(bytes))
+        }
+        val indexBytes = index(
+            listOf(camera, screen), id = id, provenance = "synthetic", observed = observed(frames = 18),
+            itemOverrides = listOf(item(camera.first, "camera_intrinsics", camera.second), item(screen.first, "screen_mapping", screen.second)),
+        )
+        // 合成档案按规则拒绝套用；observed_camera 结构可解析且与 PC 结论一致
+        val rejected = assertThrows(ContractException::class.java) { read(zip(indexBytes, camera, screen)) }
+        assertTrue(rejected.message!!.contains("provenance=synthetic"))
+        val conditions = Json.parseToJsonElement(indexBytes.decodeToString()).jsonObject["applicable_conditions"]!!.jsonObject
+        val parsed = ObservedCamera.parse(conditions["observed_camera"], "pc")!!
+        assertEquals(18, parsed.framesChecked)
+        assertTrue(parsed.fixed.isEmpty())
+        assertEquals(3, parsed.review.size)
+        assertTrue(parsed.fields.getValue("focus_distance_diopters").reason!!.contains("全部 18 帧"))
+        // PC 当前产物未写入 source_device：按旧档处理（需人工确认同一实物设备，仅诊断）
+        assertNull(SourceDevice.parse(conditions["source_device"], "pc"))
+    }
+
+    // ------------------------------------------------------------------ 持久化：冲突或损坏保留旧档
+
+    @Test
+    fun `导入落盘可离线列出，目录名为受限 ID，冲突与损坏保留旧档`() {
+        val root = directory.newFolder()
+        val store = CalibrationProfileStore(root)
+        val good = read(profileZip())!!
+        store.import(good)
+        val dir = File(root, "profile-$ID")
+        assertTrue(dir.isDirectory)
+        assertEquals("profile-$ID", store.directoryName(ID))
+        assertEquals(listOf(ID), store.list().profiles.map { it.calibrationId })
+        assertTrue(store.list().problems.isEmpty())
+        assertArrayEquals(good.items[1].bytes, store.find(ID)!!.items[1].bytes)
+        // 非法 ID 不能作目录名
+        assertThrows(IllegalArgumentException::class.java) { store.directoryName("cal/01") }
+
+        // 同 ID 同内容：幂等；同 ID 不同内容：拒绝且旧档原样保留
+        store.import(good)
+        assertEquals(1, root.listFiles()!!.count { it.isDirectory })
+        val other = read(zip(index(listOf("screen_mapping.json" to entryBody("screen_mapping"), "gray_response.json" to "{}".toByteArray())), "screen_mapping.json" to entryBody("screen_mapping"), "gray_response.json" to "{}".toByteArray()))!!
+        val conflict = assertThrows(IllegalStateException::class.java) { store.import(other) }
+        assertTrue(conflict.message!!.contains("未覆盖"))
+        assertTrue(conflict.message!!.contains("新的 calibration_id"))
+        assertArrayEquals(good.items[1].bytes, store.find(ID)!!.items[1].bytes)
+
+        // 进程中断遗留的暂存目录被回收；无关目录不动。
+        val orphan = File(root, "importing-${UUID.randomUUID()}").apply { check(mkdir()); resolve("index.json").writeText("{}") }
+        val unrelated = File(root, "importing-unrelated").apply { check(mkdir()) }
+        CalibrationProfileStore(root).recoverInterrupted()
+        assertFalse(orphan.exists())
+        assertTrue(unrelated.isDirectory)
+
+        // 已落盘档案损坏：跳过并报告问题，其他档案仍可读；同 ID 再导入被拒绝，损坏目录原样保留（不删除、不覆盖）
+        File(dir, "gray_response.json").writeText("broken")
+        val listing = store.list()
+        assertTrue(listing.profiles.isEmpty())
+        assertTrue(listing.problems.single { it.contains(dir.name) }.contains("无法读取"))
+        assertEquals(2, listing.problems.size)
+        assertTrue(listing.problems.contains("无关条目 importing-unrelated，已忽略"))
+        val refused = assertThrows(IllegalStateException::class.java) { store.import(good) }
+        assertTrue(refused.message!!.contains("无法读取"))
+        assertTrue(refused.message!!.contains("未覆盖"))
+        assertEquals("broken", File(dir, "gray_response.json").readText())
+        // 其他 ID 的档案仍可导入
+        val second = read(profileZip(id = "cal-second-0002"))!!
+        store.import(second)
+        assertEquals(listOf("cal-second-0002"), store.list().profiles.map { it.calibrationId })
+        assertTrue(root.listFiles()!!.count { it.name.startsWith("importing-") && it.name != unrelated.name } == 0)
+        // 目录名与 index 的 calibration_id 不一致：报问题不静默
+        File(root, "profile-cal-mismatch-0003").apply { mkdir() }
+        File(root, "profile-cal-mismatch-0003/index.json").writeBytes(second.indexBytes)
+        File(root, "profile-cal-mismatch-0003/screen_mapping.json").writeBytes(second.items[0].bytes)
+        File(root, "profile-cal-mismatch-0003/gray_response.json").writeBytes(second.items[1].bytes)
+        val mismatched = store.list()
+        assertTrue(mismatched.problems.single { it.contains("cal-mismatch-0003") }.contains("与目录名不一致"))
+        assertEquals(1, mismatched.profiles.size)
+    }
+
+    @Test
+    fun `并发导入同 ID 档案互斥，不丢档不覆盖`() {
+        val root = directory.newFolder()
+        val good = read(profileZip())!!
+        val changedBytes = profileZip(entryOverride = "gray_response.json" to canonical(buildJsonObject { put("note", "changed") }))
+        val changed = read(changedBytes)!!
+        val pool = Executors.newFixedThreadPool(8)
+        try {
+            val tasks = (0 until 24).map { i ->
+                val p = if (i % 2 == 0) good else changed
+                pool.submit(Callable<Boolean> { runCatching { CalibrationProfileStore(root).import(p) }.isSuccess })
+            }
+            assertTrue(tasks.count { it.get() } >= 1)
+        } finally {
+            pool.shutdownNow()
+        }
+        val dirs = root.listFiles()!!.filter { it.isDirectory }
+        assertEquals(listOf("profile-$ID"), dirs.map { it.name })
+        val stored = CalibrationProfileStore(root).list()
+        assertEquals(listOf(ID), stored.profiles.map { it.calibrationId })
+        assertTrue(stored.problems.isEmpty())
+        val keep = stored.profiles.single()
+        assertTrue(keep.indexBytes.contentEquals(good.indexBytes) || keep.indexBytes.contentEquals(changed.indexBytes))
+        // 再次导入同内容幂等、不同内容拒绝，与串行语义一致
+        val winner = if (keep.indexBytes.contentEquals(good.indexBytes)) good else changed
+        val loser = if (winner === good) changed else good
+        CalibrationProfileStore(root).import(winner)
+        assertThrows(IllegalStateException::class.java) { CalibrationProfileStore(root).import(loser) }
+        assertArrayEquals(winner.items[1].bytes, CalibrationProfileStore(root).find(ID)!!.items[1].bytes)
+    }
+
+    // ------------------------------------------------------------------ 会话绑定
+
+    @Test
+    fun `绑定旧档案须经确认同一实物设备，写入原样标定且会话仍为 diagnostic 并通过两端同一校验`() {
+        val sessions = DiagnosticSessionStore(directory.newFolder())
+        val profile = read(profileZip())!! // 旧档案：无 observed_camera、无 source_device
+        val indexBytes = profile.indexBytes
+        val itemBytes = profile.items[1].bytes
+
+        // 未确认：拒绝绑定且不写入任何帧
+        val unconfirmed = DiagnosticSessionStore(directory.newFolder())
+        val error = assertThrows(IllegalStateException::class.java) { capture(unconfirmed, calibration = profile) }
+        assertTrue(error.message!!.contains("未记录源设备标识"))
+        assertTrue(error.message!!.contains("确认「同一实物设备」"))
+        assertTrue(unconfirmed.completed().isEmpty())
+
+        val saved = capture(sessions, calibration = profile, confirmed = true).publish()
+        assertEquals(ID, saved.calibrationId)
+        assertTrue(saved.bindingNote!!.contains("操作者确认同一实物设备"))
+        assertTrue(saved.bindingNote!!.contains("未经核验，仅诊断"))
+        assertTrue(saved.bindingNote!!.contains("未记录观测条件"))
+        val archive = directory.newFile()
+        archive.outputStream().use { sessions.writeZip(saved, it) }
+        val parsed = SessionPackage.open(archive)
+        assertEquals("diagnostic", parsed.supportStatus)
+        assertEquals(configHash, sessions.configHashOf(saved))
+        ZipFile(archive).use { zip ->
+            fun text(name: String) = zip.getInputStream(zip.getEntry(name)).reader().readText()
+            val session = Json.parseToJsonElement(text("session.json")).jsonObject
+            assertEquals(JsonPrimitive(true), session["calibration"]!!.jsonObject["present"])
+            assertEquals(JsonPrimitive(ID), session["calibration"]!!.jsonObject["calibration_id"])
+            assertArrayEquals(indexBytes, zip.getInputStream(zip.getEntry("calibration/index.json")).readBytes())
+            assertArrayEquals(itemBytes, zip.getInputStream(zip.getEntry("calibration/gray_response.json")).readBytes())
+            assertEquals(JsonPrimitive(ID), Json.parseToJsonElement(text("recipe.json")).jsonObject["applicable_calibration_id"])
+            val attemptPath = zip.entries().asSequence().map { it.name }.first { it.endsWith("/attempt.json") }
+            assertEquals(JsonPrimitive(ID), Json.parseToJsonElement(text(attemptPath)).jsonObject["calibration_id"])
+            val binding = Json.parseToJsonElement(text("experiment.json")).jsonObject["entries"]!!.jsonArray.single().jsonObject
+            assertEquals(JsonPrimitive(true), binding["bound"])
+            assertEquals(JsonPrimitive("absent"), binding["device_evidence"])
+            assertEquals(JsonPrimitive(true), binding["same_device_confirmed"])
+            assertEquals(JsonPrimitive(false), binding["observed_camera_checked"])
+        }
+        assertEquals(saved.bindingNote, sessions.completed().single().bindingNote)
+    }
+
+    @Test
+    fun `配置不匹配明确报告两侧取值且不写入任何帧`() {
+        val root = directory.newFolder()
+        val sessions = DiagnosticSessionStore(root)
+        val other = read(profileZip(hash = "a".repeat(64), sourceDevice = sourceDevice()))!!
+        val error = assertThrows(IllegalStateException::class.java) { capture(sessions, calibration = other, confirmed = true) }
+        assertTrue(error.message!!.contains("标定/配置不匹配"))
+        assertTrue(error.message!!.contains("a".repeat(64)))
+        assertTrue(error.message!!.contains(configHash))
+        assertTrue(root.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `源设备标识一致且经确认才绑定，固件或设备不同不能静默绑定`() {
+        val profile = read(profileZip(sourceDevice = sourceDevice()))!!
+        // (a) 标识一致但未经确认：拒绝，不写入
+        val rootA = directory.newFolder()
+        val a = assertThrows(IllegalStateException::class.java) { capture(DiagnosticSessionStore(rootA), calibration = profile) }
+        assertTrue(a.message!!.contains("同型号同固件的多台设备标识相同"))
+        assertTrue(rootA.listFiles().orEmpty().isEmpty())
+        // (b) 标识一致 + 确认：绑定，并在 experiment.json 记录证据
+        val sessionsB = DiagnosticSessionStore(directory.newFolder())
+        val savedB = capture(sessionsB, calibration = profile, confirmed = true).publish()
+        assertTrue(savedB.bindingNote!!.contains("源设备标识一致"))
+        assertTrue(savedB.bindingNote!!.contains("操作者已确认同一实物设备"))
+        val archive = directory.newFile()
+        archive.outputStream().use { sessionsB.writeZip(savedB, it) }
+        ZipFile(archive).use { zip ->
+            val binding = Json.parseToJsonElement(zip.getInputStream(zip.getEntry("experiment.json")).reader().readText())
+                .jsonObject["entries"]!!.jsonArray.single().jsonObject
+            assertEquals(JsonPrimitive("matched"), binding["device_evidence"])
+            assertEquals(JsonPrimitive(deviceId), binding["source_device_id"])
+            assertEquals(JsonPrimitive(true), binding["same_device_confirmed"])
+            assertEquals(JsonPrimitive(true), binding["bound"])
+        }
+        // (c) 固件更新（device_id 由新指纹派生）即使确认也拒绝
+        val c = assertThrows(IllegalStateException::class.java) {
+            capture(DiagnosticSessionStore(directory.newFolder()), calibration = profile, confirmed = true, deviceId = "android:fedcba9876543210")
+        }
+        assertTrue(c.message!!.contains("device_id=android:0123456789abcdef ≠ 本机 android:fedcba9876543210"))
+        assertTrue(c.message!!.contains("系统更新"))
+        // (d) 型号不同 / (e) Android 版本不同 / (f) 固件指纹不同
+        val d = assertThrows(IllegalStateException::class.java) {
+            capture(DiagnosticSessionStore(directory.newFolder()), calibration = profile, confirmed = true, model = "other-model")
+        }
+        assertTrue(d.message!!.contains("型号=other-model") || d.message!!.contains("型号=$model"))
+        val e = assertThrows(IllegalStateException::class.java) {
+            capture(DiagnosticSessionStore(directory.newFolder()), calibration = profile, confirmed = true, platform = buildJsonObject { put("version_release", "14"); put("sdk_int", 34) })
+        }
+        assertTrue(e.message!!.contains("Android 版本"))
+        val withPrint = read(profileZip(sourceDevice = sourceDevice(fingerprint = "vendor/test/device:13/build")))!!
+        val f = assertThrows(IllegalStateException::class.java) {
+            capture(DiagnosticSessionStore(directory.newFolder()), calibration = withPrint, confirmed = true, fingerprint = "vendor/test/device:13/other")
+        }
+        assertTrue(f.message!!.contains("固件指纹"))
+        val samePrint = capture(
+            DiagnosticSessionStore(directory.newFolder()), calibration = withPrint, confirmed = true, fingerprint = "vendor/test/device:13/build",
+        ).publish()
+        assertEquals(ID, samePrint.calibrationId)
+        // (g) 源设备记录缺 device_id：只能凭确认绑定，并明确标注未经核验
+        val unusable = read(profileZip(sourceDevice = sourceDevice(id = null)))!!
+        assertThrows(IllegalStateException::class.java) { capture(DiagnosticSessionStore(directory.newFolder()), calibration = unusable) }
+        val g = capture(DiagnosticSessionStore(directory.newFolder()), calibration = unusable, confirmed = true).publish()
+        assertTrue(g.bindingNote!!.contains("缺少 device_id"))
+        assertTrue(g.bindingNote!!.contains("未经核验，仅诊断"))
+    }
+
+    @Test
+    fun `固定观测条件一致时绑定生效，不一致或无法核对时不套用`() {
+        val profile = read(profileZip(observed = observed(fixedFocus, fixedMode, fixedCrop), sourceDevice = sourceDevice()))!!
+        assertTrue(profile.observedCamera!!.hasFixed)
+        assertTrue(profile.observationNote().contains("固定条件"))
+        assertNull(profile.reviewNote())
+
+        fun run(label: String, results: List<JsonObject?>): Pair<DiagnosticSessionStore.Completed, File> {
+            val sessions = DiagnosticSessionStore(directory.newFolder())
+            val saved = capture(sessions, calibration = profile, confirmed = true, captureResult = { results[it] }).publish()
+            val archive = directory.newFile()
+            archive.outputStream().use { sessions.writeZip(saved, it) }
+            return saved to archive
+        }
+        fun assertUnbound(label: String, saved: DiagnosticSessionStore.Completed, archive: File, vararg fragments: String) {
+            assertNull("$label calibration_id", saved.calibrationId)
+            val note = saved.bindingNote!!
+            fragments.forEach { assertTrue("$label：$note", note.contains(it)) }
+            ZipFile(archive).use { zip ->
+                assertNull("$label calibration files", zip.getEntry("calibration/index.json"))
+                val session = Json.parseToJsonElement(zip.getInputStream(zip.getEntry("session.json")).reader().readText()).jsonObject
+                assertEquals(JsonPrimitive(false), session["calibration"]!!.jsonObject["present"])
+                assertEquals(JsonNull, session["calibration"]!!.jsonObject["calibration_id"])
+                val recipe = Json.parseToJsonElement(zip.getInputStream(zip.getEntry("recipe.json")).reader().readText()).jsonObject
+                assertEquals(JsonNull, recipe["applicable_calibration_id"])
+                val attemptPath = zip.entries().asSequence().map { it.name }.first { it.endsWith("/attempt.json") }
+                assertEquals(JsonNull, Json.parseToJsonElement(zip.getInputStream(zip.getEntry(attemptPath)).reader().readText()).jsonObject["calibration_id"])
+                val binding = Json.parseToJsonElement(zip.getInputStream(zip.getEntry("experiment.json")).reader().readText())
+                    .jsonObject["entries"]!!.jsonArray.single().jsonObject
+                assertEquals(JsonPrimitive(false), binding["bound"])
+                assertTrue(binding["problems"]!!.jsonArray.isNotEmpty())
+                assertEquals(JsonPrimitive(true), binding["observed_camera_checked"])
+            }
+        }
+        // 全部一致（焦点在容差内）→ 绑定生效
+        val (ok, _) = run("ok", listOf(result(focus = 2.01), result(), result(), result(), result()))
+        assertEquals(ID, ok.calibrationId)
+        assertTrue(ok.bindingNote!!.contains("固定条件一致"))
+        assertFalse(ok.bindingNote!!.contains("待复核"))
+        // 第 3 帧焦点切换 → 不套用
+        val (focus, focusZip) = run("focus", listOf(result(), result(), result(focus = 1.0), result(), result()))
+        assertUnbound("focus", focus, focusZip, "未套用", "第 3 帧 focus_distance_diopters", "1.000 D", "2.000 D", "重新采集")
+        // 帧缺少 crop_region_px → 无法核对
+        val (missing, missingZip) = run("missing", listOf(result(), result(crop = null), result(), result(), result()))
+        assertUnbound("missing", missing, missingZip, "第 2 帧 crop_region_px", "无法核对")
+        // 裁切或畸变校正不同 → 不套用
+        val (crop, cropZip) = run("crop", listOf(result(), result(), result(), result(crop = buildJsonObject { put("left", 0); put("top", 0); put("width", 2000); put("height", 1500) }), result()))
+        assertUnbound("crop", crop, cropZip, "第 4 帧 crop_region_px", "width=2000")
+        val (mode, modeZip) = run("mode", listOf(result(), result(mode = 0), result(), result(), result()))
+        assertUnbound("mode", mode, modeZip, "第 2 帧 distortion_correction_mode", "0(OFF)", "2(HIGH_QUALITY)")
+        // 不套用的会话仍通过两端同一校验
+        assertEquals("diagnostic", SessionPackage.open(focusZip).supportStatus)
+    }
+
+    @Test
+    fun `待复核字段不视为已匹配但允许绑定并提示`() {
+        val review = read(profileZip(observed = observed(), sourceDevice = sourceDevice()))!!
+        assertFalse(review.observedCamera!!.hasFixed)
+        val sessions = DiagnosticSessionStore(directory.newFolder())
+        val saved = capture(sessions, calibration = review, confirmed = true).publish()
+        assertEquals(ID, saved.calibrationId)
+        assertTrue(saved.bindingNote!!.contains("待复核"))
+        assertTrue(saved.bindingNote!!.contains("未核验，仅诊断"))
+        assertFalse(saved.bindingNote!!.contains("固定条件一致"))
+        // 部分 fixed、部分 review：fixed 核对生效，review 仍提示待复核
+        val partial = read(profileZip(observed = observed(fixedFocus, fixedMode), sourceDevice = sourceDevice()))!!
+        val partialSaved = capture(
+            DiagnosticSessionStore(directory.newFolder()), calibration = partial, confirmed = true, captureResult = { result() },
+        ).publish()
+        assertEquals(ID, partialSaved.calibrationId)
+        assertTrue(partialSaved.bindingNote!!.contains("固定条件一致"))
+        assertTrue(partialSaved.bindingNote!!.contains("待复核：裁切区域"))
+        val partialBad = capture(
+            DiagnosticSessionStore(directory.newFolder()), calibration = partial, confirmed = true,
+            captureResult = { listOf(result(), result(mode = 1), result(), result(), result())[it] },
+        ).publish()
+        assertNull(partialBad.calibrationId)
+        assertTrue(partialBad.bindingNote!!.contains("第 2 帧 distortion_correction_mode"))
+    }
+
+    @Test
+    fun `诊断采集继续支持无标定并记录人工操作条目`() {
+        val sessions = DiagnosticSessionStore(directory.newFolder())
+        val saved = capture(
+            sessions,
+            notes = CaptureNotes("tester", listOf(buildJsonObject {
+                put("kind", "calibration_capture")
+                put("purpose", "holdout")
+                put("pose_label", "右上倾斜")
+                put("note", "留出姿态")
+            })),
+        ).publish()
+        val archive = directory.newFile()
+        archive.outputStream().use { sessions.writeZip(saved, it) }
+        assertEquals("diagnostic", SessionPackage.open(archive).supportStatus)
+        assertNull(saved.calibrationId)
+        assertNull(saved.bindingNote)
+        ZipFile(archive).use { zip ->
+            fun text(name: String) = zip.getInputStream(zip.getEntry(name)).reader().readText()
+            assertNull(zip.getEntry("calibration/index.json"))
+            val session = Json.parseToJsonElement(text("session.json")).jsonObject
+            assertEquals(JsonPrimitive(false), session["calibration"]!!.jsonObject["present"])
+            assertEquals(JsonNull, Json.parseToJsonElement(text("recipe.json")).jsonObject["applicable_calibration_id"])
+            val experiment = Json.parseToJsonElement(text("experiment.json")).jsonObject
+            assertEquals(JsonPrimitive("tester"), experiment["operator"])
+            val entry = experiment["entries"]!!.jsonArray.single().jsonObject
+            assertEquals(JsonPrimitive("holdout"), entry["purpose"])
+            assertEquals(JsonPrimitive("右上倾斜"), entry["pose_label"])
+        }
+    }
+
+    // ------------------------------------------------------------------ 辅助
+
+    private fun capture(
+        store: DiagnosticSessionStore,
+        calibration: CalibrationProfile? = null,
+        notes: CaptureNotes = CaptureNotes(),
+        deviceId: String = this.deviceId,
+        model: String = this.model,
+        platform: JsonObject = this.platform,
+        fingerprint: String? = null,
+        confirmed: Boolean = false,
+        captureResult: (Int) -> JsonObject? = { JsonObject(emptyMap()) },
+    ): DiagnosticSessionStore.Attempt {
+        val attempt = store.begin(deviceId, model, camera, stream, request, display, platform, calibration, notes, DiagnosticCaptureRecipe, confirmed, fingerprint)
+        for ((index, pattern) in DiagnosticCaptureRecipe.patterns.withIndex()) {
+            val posted = 1L + index * 1_000_000_000L
+            attempt.append(
+                pattern, posted, posted + 300_000_000L,
+                DiagnosticFrame(
+                    CapturePixels(posted + 500_000_000L, 2, 2, raw),
+                    CaptureMetadata(posted + 500_000_000L, null, captureResult(index) ?: JsonObject(emptyMap())),
+                ),
+            )
+        }
+        attempt.prepare()
+        return attempt
+    }
+
+    /** 手工拼装不压缩 ZIP（stored，小端字节序），用于构造 ZipOutputStream 拒绝写入的重名条目。 */
+    private fun storedZip(vararg entries: Pair<String, ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        val central = ByteArrayOutputStream()
+        val crc = java.util.zip.CRC32()
+        fun le16(b: ByteArrayOutputStream, v: Int) {
+            b.write(v and 0xff)
+            b.write((v shr 8) and 0xff)
+        }
+        fun le32(b: ByteArrayOutputStream, v: Int) {
+            le16(b, v)
+            le16(b, v shr 16)
+        }
+        fun header(b: ByteArrayOutputStream, signature: Int, centralOnly: Boolean, nameBytes: ByteArray, size: Int, offset: Int) {
+            le32(b, signature)
+            le16(b, if (centralOnly) 0x031e else 0x0014)
+            if (centralOnly) le16(b, 0x0014)
+            le16(b, 0)
+            le16(b, 0)
+            le16(b, 0)
+            le16(b, 0x21)
+            le32(b, crc.value.toInt())
+            le32(b, size)
+            le32(b, size)
+            le16(b, nameBytes.size)
+            le16(b, 0)
+            if (centralOnly) {
+                le16(b, 0)
+                le16(b, 0)
+                le32(b, 0)
+                le32(b, offset)
+            }
+            b.write(nameBytes)
+        }
+        val indexBytes = index(entries.toList())
+        listOf("index.json" to indexBytes, *entries).forEach { (name, bytes) ->
+            crc.reset()
+            crc.update(bytes)
+            val offset = out.size()
+            val nameBytes = name.encodeToByteArray()
+            header(out, 0x04034b50, centralOnly = false, nameBytes, bytes.size, offset)
+            out.write(bytes)
+            header(central, 0x02014b50, centralOnly = true, nameBytes, bytes.size, offset)
+        }
+        val centralBytes = central.toByteArray()
+        out.write(centralBytes)
+        val centralOffset = out.size() - centralBytes.size
+        le32(out, 0x06054b50)
+        le16(out, 0)
+        le16(out, 0)
+        le16(out, entries.size + 1)
+        le16(out, entries.size + 1)
+        le32(out, centralBytes.size)
+        le32(out, centralOffset)
+        le16(out, 0)
+        return out.toByteArray()
+    }
+}
