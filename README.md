@@ -14,9 +14,9 @@
 | --- | --- |
 | `android/contracts`、`android/probe` | 纯 Kotlin 契约与探测模块（JDK 即可测试） |
 | `android/app` | 诊断 APK（PR-03）：Camera2 能力探测、试开相机流、像素确定的全屏图案、报告导出 |
-| `python/mirror_core/` | 契约、坐标变换、会话校验与合成数据生成 |
+| `python/mirror_core/` | 契约、坐标变换、会话校验与合成数据生成；PR-05：标记族、可打印条带模板、实测布局登记、路径可见性检查 |
 | `python/mirror_core/optics/` | 光学核心（PR-02）：表面族、条纹编解码、正向光线模型、回放求解与合成案例 |
-| `python/mirror_cli/` | `validate` / `make-sample` / `simulate` 命令（`solve`→PR-07、`workbench`→PR-08） |
+| `python/mirror_cli/` | `validate` / `make-sample` / `simulate` 命令；PR-05：`template` / `register` / `check` / `visibility`（`solve`→PR-07、`workbench`→PR-08） |
 | `schemas/` | 会话、设备、标定、布局、配方、观测与结果的版本化 JSON Schema |
 | `tests/` | Python 单元测试与双端共用合成范例包 `fixtures/synthetic_session_v1.zip` |
 | `docs/` | 契约规范、上游固定、依赖管理、光学核心规范、实施方案 |
@@ -38,6 +38,11 @@ PYTHONPATH=python python -m mirror_cli make-sample --output sample.zip
 
 # 执行标准合成案例：正向仿真 + 回放求解 + 解析交叉验证（PR-02）
 PYTHONPATH=python python -m mirror_cli simulate --case sphere_pos --output out/sphere_pos
+
+# 条带模板 → 实测布局登记 → 校验 → 路径可见性检查（PR-05，见 docs/human/h02-h04-strip-template-and-layout.md）
+PYTHONPATH=python python -m mirror_cli template --preset bench_A --output out/bench_A
+PYTHONPATH=python python -m mirror_cli register --template out/bench_A/template.json --measurement out/bench_A/measurement.json --output out/layouts
+PYTHONPATH=python python -m mirror_cli visibility --layout out/bench_A/template.json --camera out/camera.json --distance 0.6
 ```
 
 Android/Kotlin（契约与探测模块只需 JDK 17，Gradle wrapper 自动解析；

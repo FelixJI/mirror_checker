@@ -138,6 +138,19 @@ def check_positive_int(value: object, field: str, where: str) -> int:
     return value
 
 
+#: 受限标识：用于拼接记录 ID 与文件路径，不允许路径分隔符、点号或空白。
+IDENTIFIER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,40}\Z")
+
+
+def check_identifier(value: object, field: str, where: str) -> str:
+    """校验受限标识符（首位字母数字，其后字母数字/下划线/连字符，1–41 位），返回原值。"""
+    if not isinstance(value, str) or not IDENTIFIER_PATTERN.match(value):
+        raise ContractError(
+            f"{where}: {field}={value!r} 必须是受限标识（字母数字、下划线、连字符；首位字母数字；1–41 位）"
+        )
+    return value
+
+
 def check_ns_timestamp(value: object, field: str, where: str) -> str:
     """校验纳秒时间戳：十进制字符串。"""
     if not isinstance(value, str) or not NS_TIMESTAMP_PATTERN.match(value):

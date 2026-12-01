@@ -518,13 +518,12 @@ def _validate_layout(session: dict[str, Any], entries: dict[str, bytes]) -> dict
             raise ContractError(f"{SESSION_MANIFEST_NAME}: 仅诊断会话可声明 layout.present=false 并省略 {LAYOUT_PATH}")
         return {}
     layout = _load_json(_require_entry(entries, LAYOUT_PATH), LAYOUT_PATH)
-    where = LAYOUT_PATH
     if not isinstance(layout, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
-    check_schema_version(layout.get("schema_version"), where)
+        raise ContractError(f"{LAYOUT_PATH}: 根节点必须是对象")
+    check_schema_version(layout.get("schema_version"), LAYOUT_PATH)
     if not isinstance(layout.get("layout_id"), str) or not layout["layout_id"]:
-        raise ContractError(f"{where}: layout_id 必须是非空字符串")
-
+        raise ContractError(f"{LAYOUT_PATH}: layout_id 必须是非空字符串")
+    # 会话清单对 layout 的引用必须与包内 layout.json 一致（独立登记文件没有这一层，由 validate_layout_document 单独校验）
     if (
         not isinstance(ref, dict)
         or ("present" in ref and ref["present"] is not True)
@@ -532,6 +531,16 @@ def _validate_layout(session: dict[str, Any], entries: dict[str, bytes]) -> dict
         or ref.get("layout_id") != layout["layout_id"]
     ):
         raise ContractError(f"{SESSION_MANIFEST_NAME}: layout 引用与 {LAYOUT_PATH} 不一致")
+    return validate_layout_document(layout, LAYOUT_PATH)
+
+
+def validate_layout_document(layout: Any, where: str = LAYOUT_PATH) -> dict[str, Any]:
+    """校验一份 layout.json 文档（会话包内或独立登记文件共用）。"""
+    if not isinstance(layout, dict):
+        raise ContractError(f"{where}: 根节点必须是对象")
+    check_schema_version(layout.get("schema_version"), where)
+    if not isinstance(layout.get("layout_id"), str) or not layout["layout_id"]:
+        raise ContractError(f"{where}: layout_id 必须是非空字符串")
 
     strips = layout.get("strips")
     if not isinstance(strips, list) or not strips:
