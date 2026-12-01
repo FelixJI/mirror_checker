@@ -25,21 +25,21 @@ def _rotation(x, y, z=0):
     ) @ np.array([[1, 0, 0], [0, a, -u], [0, u, a]])
 
 
-def _image(points):
+def _image(points, fx, fy, k1, k2):
     x, y = (points[:, :2] / points[:, 2:3]).T
     r2 = x*x + y*y
-    radial = 1 - 0.13*r2 + 0.04*r2*r2
+    radial = 1 + k1*r2 + k2*r2*r2
     dx = 2*0.002*x*y - 0.003*(r2 + 2*x*x)
     dy = 0.002*(r2 + 2*y*y) - 2*0.003*x*y
-    return np.column_stack((802*(x*radial + dx) + 641.4, 791*(y*radial + dy) + 472.8))
+    return np.column_stack((fx*(x*radial + dx) + 641.4, fy*(y*radial + dy) + 472.8))
 
 
-def synthetic_observations():
+def synthetic_observations(camera=(802, 791, -.13, .04), mirror_tilt_scale=1):
     device_hash = "b" * 64
     def view(name, i, points, holdout):
         return {"pose_id": f"{name}-{i}", "source": f"synthetic/{name}/{i}/Y",
                 "device_config_hash": device_hash, "split": "holdout" if holdout else "fit",
-                "image_points_px": _image(points).tolist()}
+                "image_points_px": _image(points, *camera).tolist()}
 
     board = np.array([[x*0.035, y*0.035, 0] for x in range(-3, 4) for y in range(-2, 3)])
     board_views = []
@@ -60,7 +60,7 @@ def synthetic_observations():
     # View the physical screen from the reflected camera, intersect that ray with the
     # measured mirror, then project the actual point of incidence in the real camera.
     for i, (x, y, d) in enumerate([(.10,-.05,.44), (-.08,.12,.4), (.02,-.13,.37), (-.11,-.06,.46)]):
-        normal = _rotation(x, y)[:, 2]
+        normal = _rotation(x * mirror_tilt_scale, y * mirror_tilt_scale)[:, 2]
         virtual_camera = 2*d*normal
         directions = physical - virtual_camera
         hits = virtual_camera + directions * ((d - virtual_camera @ normal)/(directions @ normal))[:, None]
@@ -116,6 +116,23 @@ class CalibrationGeometryTest(unittest.TestCase):
             px = np.array(row["image_points_px"]).reshape(4, 3, 2)
             row["image_points_px"] = px[::-1].reshape(-1, 2).tolist()
         with self.assertRaisesRegex(ValueError, "背面"):
+            solve_geometry(self.data)
+
+    def test_strong_distortion_inverts_to_correct_rays(self):
+        data, rotation, center = synthetic_observations((602, 591, -.55, .275), mirror_tilt_scale=3)
+        item = solve_geometry(data)["screen_extrinsics"]
+        self.assertLess(max(view["rms_px"] for view in item["views"]), 0.05)
+        np.testing.assert_allclose(item["T_C_D"]["rotation"], rotation, rtol=0, atol=2e-4)
+        np.testing.assert_allclose(item["T_C_D"]["translation_m"], center, rtol=0, atol=3e-5)
+
+    def test_rejects_copied_samples_with_changed_metrology(self):
+        rows = self.data["screen"]["views"]
+        held = rows.pop()
+        held["image_points_px"] = copy.deepcopy(rows[0]["image_points_px"])
+        held["reference_plane"]["unit_normal_C"] = rows[0]["reference_plane"]["unit_normal_C"]
+        held["reference_plane"]["offset_m"] = rows[0]["reference_plane"]["offset_m"] + .00011
+        rows.insert(0, held)
+        with self.assertRaisesRegex(ValueError, "像点观测"):
             solve_geometry(self.data)
 
     def test_refuses_relabelled_and_degenerate_poses(self):

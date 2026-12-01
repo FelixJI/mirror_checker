@@ -70,6 +70,9 @@ def _views(rows, count, image_size, binding, seen):
         result[split].append((row, px))
     if len(result["fit"]) < 3 or not result["holdout"]:
         raise ValueError("须有至少三个拟合姿态和一个留出姿态")
+    for row, px in result["holdout"]:
+        if any(np.array_equal(px, fit_px) for _, fit_px in result["fit"]):
+            raise ValueError(f"{row['pose_id']} 留出集重复使用拟合像点观测")
     return result
 
 
@@ -161,8 +164,15 @@ def _screen(model, points, views, K, distortion, limit):
                for other, off in fitted_planes):
             raise ValueError("拟合参考平面姿态重合")
         fitted_planes.append((n, d))
-        uv = cv2.undistortPoints(px.reshape(-1, 1, 2), K, distortion).reshape(-1, 2)
+        uv = cv2.undistortPointsIter(
+            px.reshape(-1, 1, 2), K, distortion, None, None,
+            (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-12),
+        ).reshape(-1, 2)
         rays = np.column_stack((uv, np.ones(len(points))))
+        projected, _ = cv2.projectPoints(rays, np.zeros(3), np.zeros(3), K, distortion)
+        inversion_error = np.linalg.norm(projected.reshape(-1, 2) - px, axis=1)
+        if not np.isfinite(inversion_error).all() or inversion_error.max() > min(1e-6, limit * .01):
+            raise ValueError(f"{row['pose_id']} 畸变反投影未收敛到像素精度")
         rays -= 2 * np.outer(rays @ n, n)
         rays /= np.linalg.norm(rays, axis=1)[:, None]
         projectors = np.eye(3) - rays[:, :, None] * rays[:, None, :]
