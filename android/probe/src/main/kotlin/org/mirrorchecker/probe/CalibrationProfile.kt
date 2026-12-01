@@ -41,10 +41,12 @@ class ObservedCamera(
         val ok: Boolean get() = verdict == Verdict.MATCH
     }
 
-    /** 档案已建立固定条件的字段（按固定顺序）。 */
-    val fixed: List<String> = OBSERVED_CAMERA_FIELDS.filter { fields[it]?.status == STATUS_FIXED }
+    private val orderedFields = OBSERVED_CAMERA_FIELDS + (fields.keys - OBSERVED_CAMERA_FIELDS)
+
+    /** 档案已建立固定条件的字段，包含本版本无法核对的新字段。 */
+    val fixed: List<String> = orderedFields.filter { fields[it]?.status == STATUS_FIXED }
     /** 待复核字段。 */
-    val review: List<String> = OBSERVED_CAMERA_FIELDS.filter { fields[it]?.status == STATUS_REVIEW }
+    val review: List<String> = orderedFields.filter { fields[it]?.status == STATUS_REVIEW }
 
     /** 是否有可核对的固定条件。 */
     val hasFixed: Boolean get() = fixed.isNotEmpty()
@@ -66,8 +68,8 @@ class ObservedCamera(
         val actual: JsonElement? = captureResult?.get(name) ?: JsonNull
         when (name) {
             "focus_distance_diopters" -> {
-                val a = (actual as? JsonPrimitive)?.doubleOrNull
-                val e = (expected as? JsonPrimitive)?.doubleOrNull
+                val a = actual.toFocus()
+                val e = expected.toFocus()
                 when {
                     a == null -> FieldCheck(name, Verdict.UNVERIFIABLE, "本帧未记录 focus_distance_diopters，无法核对（档案 ${fmt(e)} D）")
                     e == null -> FieldCheck(name, Verdict.UNVERIFIABLE, "档案固定值不是数值：$expected")
@@ -80,8 +82,8 @@ class ObservedCamera(
                 }
             }
             "distortion_correction_mode" -> {
-                val a = (actual as? JsonPrimitive)?.intOrNull
-                val e = (expected as? JsonPrimitive)?.intOrNull
+                val a = actual.toMode()
+                val e = expected.toMode()
                 when {
                     a == null -> FieldCheck(name, Verdict.UNVERIFIABLE, "本帧未记录 distortion_correction_mode，无法核对（档案 ${modeName(e)}）")
                     e == null -> FieldCheck(name, Verdict.UNVERIFIABLE, "档案固定值不是整数：$expected")
@@ -128,12 +130,18 @@ class ObservedCamera(
 
         private data class Rect(val left: Int, val top: Int, val width: Int, val height: Int)
 
+        private fun JsonElement?.toFocus(): Double? =
+            (this as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull?.takeIf { it.isFinite() && it >= 0 }
+
+        private fun JsonElement?.toMode(): Int? =
+            (this as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+
         private fun JsonObject.toCrop(): Rect? {
-            fun int(key: String): Int? = (this@toCrop[key] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+            fun int(key: String): Int? = get(key).toMode()
             val left = int("left") ?: return null
             val top = int("top") ?: return null
-            val width = int("width") ?: return null
-            val height = int("height") ?: return null
+            val width = int("width")?.takeIf { it > 0 } ?: return null
+            val height = int("height")?.takeIf { it > 0 } ?: return null
             return Rect(left, top, width, height)
         }
 
@@ -143,8 +151,8 @@ class ObservedCamera(
         }
 
         private fun formatFixed(name: String, value: JsonElement): String = when (name) {
-            "focus_distance_diopters" -> "${fmt((value as? JsonPrimitive)?.doubleOrNull)} D"
-            "distortion_correction_mode" -> modeName((value as? JsonPrimitive)?.intOrNull)
+            "focus_distance_diopters" -> "${fmt(value.toFocus())} D"
+            "distortion_correction_mode" -> modeName(value.toMode())
             "crop_region_px" -> rectOf(value)
             else -> value.toString()
         }
@@ -165,16 +173,16 @@ class ObservedCamera(
             val review = ArrayList<String>()
             fieldsObj.forEach { (name, raw) ->
                 val fieldObj = raw as? JsonObject ?: throw ContractException("$where: observed_camera.fields.$name 必须是对象，实际为 $raw")
-                val status = fieldObj["status"]?.jsonPrimitive?.contentOrNull
+                val status = (fieldObj["status"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
                 val value = fieldObj["value"] ?: JsonNull
-                val reason = fieldObj["reason"]?.jsonPrimitive?.contentOrNull
+                val reason = (fieldObj["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
                 when (status) {
                     STATUS_FIXED -> {
                         if (value is JsonNull) throw ContractException("$where: observed_camera.fields.$name status=fixed 的字段必须带固定值")
-                        if (name == "focus_distance_diopters" && (value as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull == null) {
-                            throw ContractException("$where: observed_camera.fields.$name 固定值必须是数值，实际为 $value")
+                        if (name == "focus_distance_diopters" && value.toFocus() == null) {
+                            throw ContractException("$where: observed_camera.fields.$name 固定值必须是数值且有限、非负，实际为 $value")
                         }
-                        if (name == "distortion_correction_mode" && (value as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull == null) {
+                        if (name == "distortion_correction_mode" && value.toMode() == null) {
                             throw ContractException("$where: observed_camera.fields.$name 固定值必须是整数，实际为 $value")
                         }
                         if (name == "crop_region_px" && (value as? JsonObject)?.toCrop() == null) {
@@ -193,14 +201,15 @@ class ObservedCamera(
                 parsed[name] = Field(name, status!!, value, reason)
             }
             fun checkList(key: String, expected: List<String>) {
-                val listed = (obj[key] as? JsonArray)?.map { it.jsonPrimitive.contentOrNull }
-                if (listed != null && listed != expected) {
-                    throw ContractException("$where: observed_camera.$key 列表 $listed 与 fields 不一致（档案损坏）")
+                val raw = obj[key] ?: return
+                val listed = (raw as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull }
+                if (listed != expected) {
+                    throw ContractException("$where: observed_camera.$key 列表 $raw 与 fields 不一致（档案损坏）")
                 }
             }
             checkList("fixed", fixed)
             checkList("diagnostic_review", review)
-            val framesChecked = obj["frames_checked"]?.jsonPrimitive?.intOrNull
+            val framesChecked = obj["frames_checked"].toMode()
             return ObservedCamera(parsed, framesChecked)
         }
     }
@@ -461,10 +470,13 @@ class CalibrationProfile private constructor(
                 ?: conditions["notes"]?.jsonPrimitive?.contentOrNull
 
             val parsed = ArrayList<Item>(items.size)
+            val kinds = mutableSetOf<String>()
+            val files = mutableSetOf(indexName)
             items.forEachIndexed { i, entry ->
                 val itemWhere = "$where: $indexName items[$i]"
                 val item = entry as? JsonObject ?: throw ContractException("$itemWhere: 必须是对象")
                 val kind = item.requireString("kind", itemWhere)
+                if (!kinds.add(kind)) throw ContractException("$itemWhere: kind=$kind 重复")
                 val status = item["status"]?.jsonPrimitive?.contentOrNull
                 when (status) {
                     "preliminary" -> Unit
@@ -477,9 +489,10 @@ class CalibrationProfile private constructor(
                     )
                 }
                 val file = item.requireString("file", itemWhere)
-                if (!CalibrationProfileArchive.SAFE_FILE.matches(file) || file == indexName) {
+                if (!CalibrationProfileArchive.SAFE_FILE.matches(file)) {
                     throw ContractException("$itemWhere: file=$file 必须是根目录下的安全文件名（不含路径分隔或 ..）")
                 }
+                if (!files.add(file)) throw ContractException("$itemWhere: 条目文件名重复或与 $indexName 冲突：$file")
                 val bytes = entries[file]
                     ?: throw ContractException("$itemWhere: 条目文件 $file 不在包内")
                 // 完整性由既有会话清单负责；标定档不新增条目级或整包摘要（items[] 若带 sha256 仅忽略，不核对、不生成）。
@@ -505,7 +518,7 @@ class CalibrationProfile private constructor(
                 parsed.add(Item(kind, status!!, file, bytes))
             }
 
-            val extra = entries.keys - setOf(indexName) - parsed.map { it.file }.toSet()
+            val extra = entries.keys - files
             if (extra.isNotEmpty()) {
                 throw ContractException("$where: 包内存在未登记条目: ${extra.sorted().take(3)}")
             }

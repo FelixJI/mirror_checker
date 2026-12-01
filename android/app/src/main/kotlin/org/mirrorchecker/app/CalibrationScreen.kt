@@ -38,10 +38,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
+import org.mirrorchecker.probe.CalibrationCapturePurpose
 import org.mirrorchecker.probe.CalibrationCaptureRecipe
 import org.mirrorchecker.probe.CalibrationProfile
 import org.mirrorchecker.probe.CalibrationProfileArchive
@@ -49,8 +46,15 @@ import org.mirrorchecker.probe.CalibrationProfileStore
 import org.mirrorchecker.probe.CaptureNotes
 import org.mirrorchecker.probe.ControlClassifier
 import org.mirrorchecker.probe.DiagnosticSessionStore
+import org.mirrorchecker.probe.MeasuredScreenSize
 import org.mirrorchecker.probe.ProbeReport
-import java.time.Instant
+import org.mirrorchecker.probe.calibrationCaptureNotes
+
+private data class CalibrationCapture(
+    val camera: CaptureSelection,
+    val profile: CalibrationProfile?,
+    val notes: CaptureNotes,
+)
 
 /**
  * PR-06 标定入口：PC 离线档案导入、配置匹配回显、档案绑定采集与 H05 几何采集的人工记录。
@@ -75,19 +79,32 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var exporting by remember { mutableStateOf(false) }
     var exportId by rememberSaveable { mutableStateOf<String?>(null) }
-    var selection by remember { mutableStateOf<CaptureSelection?>(null) }
+    var capture by remember { mutableStateOf<CalibrationCapture?>(null) }
     // 「确认同一实物设备」动作：选用 preliminary 档案后，点按开始采集先弹出证据核对，确认后才进入采集。
     var pendingCamera by remember { mutableStateOf<CaptureSelection?>(null) }
-    var sameDeviceConfirmed by remember { mutableStateOf(false) }
 
     // H05 几何采集的人工记录（写入 experiment.json）
     var operatorName by rememberSaveable { mutableStateOf("unknown") }
     var runLabel by rememberSaveable { mutableStateOf("") }
-    var purpose by rememberSaveable { mutableStateOf("fit") }
+    var purpose by rememberSaveable { mutableStateOf<CalibrationCapturePurpose?>(null) }
     var poseLabel by rememberSaveable { mutableStateOf("") }
     var screenWmm by rememberSaveable { mutableStateOf("") }
     var screenHmm by rememberSaveable { mutableStateOf("") }
-    var notes by remember { mutableStateOf<List<JsonObject>>(emptyList()) }
+    val widthMm = screenWmm.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
+    val heightMm = screenHmm.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
+    val screenSize = if (widthMm != null && heightMm != null) MeasuredScreenSize(widthMm, heightMm) else null
+    val screenSizeValid = screenSize != null || (screenWmm.isBlank() && screenHmm.isBlank())
+    val readyToCapture = purpose != null && screenSizeValid
+
+    fun beginCapture(camera: CaptureSelection, profile: CalibrationProfile?) {
+        val capturePurpose = purpose ?: return
+        if (!screenSizeValid) return
+        capture = CalibrationCapture(
+            camera,
+            profile,
+            calibrationCaptureNotes(operatorName, capturePurpose, runLabel, poseLabel, screenSize),
+        )
+    }
 
     fun refreshProfiles() {
         scope.launch {
@@ -165,20 +182,21 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
         }
     }
 
-    val active = selection
+    val active = capture
     if (active != null) {
-        val chosen = selected
         FullscreenCapture(
-            activity, sessions, active, chosen, CaptureNotes(operatorName.ifBlank { "unknown" }, notes), recipe = CalibrationCaptureRecipe,
-            sameDeviceConfirmed = sameDeviceConfirmed,
+            activity, sessions, active.camera, active.profile, active.notes, recipe = CalibrationCaptureRecipe,
+            sameDeviceConfirmed = active.profile != null,
         ) { result, status ->
             if (result != null) {
                 completed = listOf(result) + completed.filterNot { it.id == result.id }
                 refreshSessions()
+                runLabel = ""
+                purpose = null
+                poseLabel = ""
             }
             message = status
-            selection = null
-            sameDeviceConfirmed = false
+            capture = null
         }
         return
     }
@@ -217,10 +235,9 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
             },
             confirmButton = {
                 Button(
-                    enabled = precheck.second,
+                    enabled = precheck.second && readyToCapture,
                     onClick = {
-                        sameDeviceConfirmed = true
-                        selection = confirming
+                        beginCapture(confirming, chosen)
                         pendingCamera = null
                     },
                 ) { Text("确认同一实物设备并开始") }
@@ -295,73 +312,30 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
         item {
             Text("几何采集记录（写入 experiment.json）", style = MaterialTheme.typography.titleMedium)
             Text(
-                "有标定板或可信参考镜时，把它放在镜面位置、按“拟合集”记录姿态并采集；没有板/镜也可只采屏幕编码点" +
-                    "（配方可复算屏幕点像素中心，仅用于相机内参与屏幕映射）。“留出集”姿态只用于误差评估，不参与拟合。" +
-                    "无法在本机定案的项目记为 unknown，由电脑端误差分析处理。",
+                "直接拍摄标定板时，记录标定板的位置和倾角。拍摄屏幕编码点的镜面反射时，记录参考镜的姿态。" +
+                    "每组选择拟合集或留出集，留出组供电脑端评估误差。",
                 style = MaterialTheme.typography.bodySmall,
             )
             OutlinedTextField(value = operatorName, onValueChange = { operatorName = it }, label = { Text("操作者") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
             OutlinedTextField(value = runLabel, onValueChange = { runLabel = it }, label = { Text("轮次标签（如 cal-01）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { purpose = "fit" }, enabled = purpose != "fit") { Text(if (purpose == "fit") "用途：拟合集（选中）" else "用途：拟合集") }
-                OutlinedButton(onClick = { purpose = "holdout" }, enabled = purpose != "holdout") { Text(if (purpose == "holdout") "用途：留出集（选中）" else "用途：留出集") }
+                CalibrationCapturePurpose.entries.forEach { option ->
+                    OutlinedButton(onClick = { purpose = option }, enabled = purpose != option) {
+                        Text(option.label + if (purpose == option) "（选中）" else "")
+                    }
+                }
             }
             OutlinedTextField(value = poseLabel, onValueChange = { poseLabel = it }, label = { Text("姿态说明（如：正视居中 / 右上倾斜约 15°）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        }
+        item {
+            Text("设备设置", style = MaterialTheme.typography.titleMedium)
+            Text("按直尺或卡尺量取屏幕显示区。宽、高都留空时记录为 unknown，本设备的尺寸可沿用到下一组。", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = screenWmm, onValueChange = { screenWmm = it }, label = { Text("屏幕显示区宽 mm") }, modifier = Modifier.weight(1f), singleLine = true)
                 OutlinedTextField(value = screenHmm, onValueChange = { screenHmm = it }, label = { Text("高 mm") }, modifier = Modifier.weight(1f), singleLine = true)
             }
-            val widthMm = screenWmm.trim().toDoubleOrNull()
-            val heightMm = screenHmm.trim().toDoubleOrNull()
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        notes = notes + buildJsonObject {
-                            put("time_utc", Instant.now().toString())
-                            put("kind", "pose")
-                            put("run_label", runLabel.ifBlank { "unnamed" })
-                            put("purpose", purpose)
-                            put("pose_label", poseLabel.ifBlank { "未填写" })
-                            put("note", "姿态 ${poseLabel.ifBlank { "未填写" }}（$purpose，${runLabel.ifBlank { "unnamed" }}）")
-                        }
-                        message = "已记录姿态条目，共 ${notes.size} 条；采集时一并写入。"
-                    },
-                    enabled = poseLabel.isNotBlank() || runLabel.isNotBlank(),
-                ) { Text("记录当前姿态") }
-                OutlinedButton(
-                    onClick = {
-                        notes = notes + buildJsonObject {
-                            put("time_utc", Instant.now().toString())
-                            put("kind", "setup")
-                            put("screen_measured_mm", buildJsonObject { put("present", false) })
-                            put("note", "未实测屏幕显示区尺寸（unknown，进入误差分析）")
-                        }
-                        message = "已记录：屏幕尺寸 unknown。"
-                    },
-                ) { Text("屏幕尺寸记为 unknown") }
-            }
-            Button(
-                onClick = {
-                    notes = notes + buildJsonObject {
-                        put("time_utc", Instant.now().toString())
-                        put("kind", "setup")
-                        put("screen_measured_mm", buildJsonObject {
-                            put("present", true)
-                            put("width_mm", widthMm!!)
-                            put("height_mm", heightMm!!)
-                        })
-                        put("note", "屏幕显示区实测 ${widthMm}×${heightMm} mm（直尺/卡尺量取，人工记录）")
-                    }
-                    message = "已记录屏幕实测尺寸。"
-                },
-                enabled = widthMm != null && heightMm != null && widthMm > 0 && heightMm > 0,
-            ) { Text("记录屏幕实测尺寸") }
-            Text("已记录 ${notes.size} 条（操作者 ${operatorName.ifBlank { "unknown" }}）", style = MaterialTheme.typography.bodySmall)
-            notes.forEach { entry ->
-                Text("· ${entry["note"]?.jsonPrimitive?.contentOrNull}"", style = MaterialTheme.typography.bodySmall)
-            }
-            if (notes.isNotEmpty()) {
-                OutlinedButton(onClick = { notes = emptyList(); message = "已清空记录。" }) { Text("清空记录") }
+            if (!screenSizeValid) {
+                Text("请同时填写有效的宽和高，或将两项清空。", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
         }
 
@@ -369,6 +343,9 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
         item {
             val chosen = selected
             Text("采集", style = MaterialTheme.typography.titleMedium)
+            if (purpose == null) {
+                Text("请先选择本组的几何采集用途。", style = MaterialTheme.typography.bodySmall)
+            }
             Text(
                 if (chosen == null) "不绑定档案（诊断模式，配置指纹仍写入 device.json 供电脑端生成档案）。"
                 else "将绑定档案 ${chosen.calibrationId} 采集：开始采集前核对设备配置与源设备标识（系统更新后标识改变即拒绝；同型号同固件的多台设备" +
@@ -388,8 +365,8 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
             items(cameras, key = { it.camera.cameraId }) { camera ->
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Button(
-                        onClick = { if (selected != null) pendingCamera = camera else selection = camera },
-                        enabled = !exporting && exportId == null,
+                        onClick = { if (selected != null) pendingCamera = camera else beginCapture(camera, null) },
+                        enabled = readyToCapture && !exporting && exportId == null,
                     ) {
                         val tag = selected?.let { " · 绑定 ${it.calibrationId}" } ?: " · 不绑定档案"
                         Text("前摄 ${camera.camera.cameraId} · ${camera.stream.size.widthPx} × ${camera.stream.size.heightPx}$tag · 开始采集")

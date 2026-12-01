@@ -325,6 +325,26 @@ class CalibrationProfileTest {
     }
 
     @Test
+    fun `档案索引拒绝重复 kind 和 file 及 index 自引用`() {
+        fun item(kind: String, file: String) = buildJsonObject {
+            put("kind", kind)
+            put("status", "preliminary")
+            put("file", file)
+        }
+        val body = "{}".toByteArray()
+        val a = "camera_intrinsics.json" to body
+        val b = "screen_mapping.json" to body
+        fun reject(second: JsonObject, expected: String, vararg files: Pair<String, ByteArray>) {
+            val indexBytes = index(listOf(a, b), itemOverrides = listOf(item("camera_intrinsics", a.first), second))
+            val error = assertThrows(ContractException::class.java) { read(zip(indexBytes, *files)) }
+            assertTrue("实际：${error.message}", error.message!!.contains(expected))
+        }
+        reject(item("camera_intrinsics", b.first), "kind=camera_intrinsics 重复", a, b)
+        reject(item("screen_mapping", a.first), "条目文件名重复", a)
+        reject(item("screen_mapping", "index.json"), "与 index.json 冲突", a)
+    }
+
+    @Test
     fun `条目体与索引的绑定字段不一致被拒绝，1_0 旧包没有这些字段仍接受`() {
         val a = "camera_intrinsics.json" to entryBody("camera_intrinsics")
         val other = "screen_mapping.json" to entryBody("screen_mapping")
@@ -396,6 +416,10 @@ class CalibrationProfileTest {
             },
             "fixed 列表",
         )
+        reject(JsonObject(observed() + ("fixed" to JsonPrimitive("none"))), "fixed 列表")
+        reject(JsonObject(observed() + ("fixed" to buildJsonArray { add(buildJsonObject { }) })), "fixed 列表")
+        reject(observed(focus = JsonPrimitive(-1.0)), "有限、非负")
+        reject(observed(crop = JsonObject(fixedCrop + ("width" to JsonPrimitive(0)))), "固定值必须是")
     }
 
     @Test
@@ -702,8 +726,36 @@ class CalibrationProfileTest {
         assertUnbound("crop", crop, cropZip, "第 4 帧 crop_region_px", "width=2000")
         val (mode, modeZip) = run("mode", listOf(result(), result(mode = 0), result(), result(), result()))
         assertUnbound("mode", mode, modeZip, "第 2 帧 distortion_correction_mode", "0(OFF)", "2(HIGH_QUALITY)")
+        val strings = JsonObject(result() + mapOf(
+            "focus_distance_diopters" to JsonPrimitive("2.0"),
+            "distortion_correction_mode" to JsonPrimitive("2"),
+        ))
+        val (wrongType, wrongTypeZip) = run("wrongType", listOf(strings, result(), result(), result(), result()))
+        assertUnbound("wrongType", wrongType, wrongTypeZip, "2 处", "第 1 帧 focus_distance_diopters", "无法核对")
         // 不套用的会话仍通过两端同一校验
         assertEquals("diagnostic", SessionPackage.open(focusZip).supportStatus)
+    }
+
+    @Test
+    fun `无法识别的新固定条件阻止套用档案并保留诊断数据`() {
+        val profile = read(profileZip(observed = buildJsonObject {
+            put("fields", buildJsonObject {
+                put("future_camera_condition", buildJsonObject {
+                    put("status", "fixed")
+                    put("value", 1)
+                })
+            })
+            put("fixed", buildJsonArray { add(JsonPrimitive("future_camera_condition")) })
+            put("diagnostic_review", buildJsonArray { })
+        }))
+        val sessions = DiagnosticSessionStore(directory.newFolder())
+        val saved = capture(sessions, calibration = profile, confirmed = true).publish()
+        assertNull(saved.calibrationId)
+        assertTrue(saved.bindingNote!!.contains("不识别的条件 future_camera_condition"))
+        val archive = directory.newFile()
+        archive.outputStream().use { sessions.writeZip(saved, it) }
+        assertEquals("diagnostic", SessionPackage.open(archive).supportStatus)
+        ZipFile(archive).use { assertNull(it.getEntry("calibration/index.json")) }
     }
 
     @Test
@@ -761,6 +813,34 @@ class CalibrationProfileTest {
             assertEquals(JsonPrimitive("holdout"), entry["purpose"])
             assertEquals(JsonPrimitive("右上倾斜"), entry["pose_label"])
         }
+    }
+
+    @Test
+    fun `连续采集的拟合和留出姿态分别出包且可沿用设备尺寸`() {
+        val sessions = DiagnosticSessionStore(directory.newFolder())
+        val size = MeasuredScreenSize(140.0, 210.0)
+        val fit = calibrationCaptureNotes("tester", CalibrationCapturePurpose.FIT, "cal-01", "正视居中", size)
+        val holdout = calibrationCaptureNotes("tester", CalibrationCapturePurpose.HOLDOUT, "cal-02", "右上倾斜", size)
+        for ((notes, expected) in listOf(fit to listOf("fit", "cal-01", "正视居中"), holdout to listOf("holdout", "cal-02", "右上倾斜"))) {
+            val saved = capture(sessions, notes = notes).publish()
+            val archive = directory.newFile()
+            archive.outputStream().use { sessions.writeZip(saved, it) }
+            ZipFile(archive).use { zip ->
+                val text = zip.getInputStream(zip.getEntry("experiment.json")).reader().use { it.readText() }
+                val entries = Json.parseToJsonElement(text).jsonObject.getValue("entries").jsonArray.map { it.jsonObject }
+                assertEquals(listOf("pose", "setup"), entries.map { it.getValue("kind").jsonPrimitive.content })
+                val (pose, setup) = entries
+                assertEquals(expected, listOf("purpose", "run_label", "pose_label").map { pose.getValue(it).jsonPrimitive.content })
+                assertEquals(
+                    buildJsonObject { put("present", true); put("width_mm", 140.0); put("height_mm", 210.0) },
+                    setup["screen_measured_mm"],
+                )
+            }
+        }
+        val unknown = calibrationCaptureNotes("", CalibrationCapturePurpose.FIT, "", "", null)
+        assertEquals("unknown", unknown.operator)
+        assertEquals(JsonPrimitive("unknown"), unknown.entries[0]["pose_label"])
+        assertEquals(buildJsonObject { put("present", false) }, unknown.entries[1]["screen_measured_mm"])
     }
 
     // ------------------------------------------------------------------ 辅助

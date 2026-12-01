@@ -87,7 +87,7 @@ object CalibrationProfileArchive {
         return CalibrationProfile.fromIndex(entries, where)
     }
 
-    private fun referencedFiles(index: ByteArray, where: String): List<String> {
+    private fun referencedFiles(index: ByteArray, where: String): Set<String> {
         val element = try {
             Json.parseToJsonElement(index.decodeToString())
         } catch (exc: Exception) {
@@ -95,13 +95,17 @@ object CalibrationProfileArchive {
         }
         val items = (element as? JsonObject)?.get("items") as? JsonArray
             ?: throw ContractException("$where: items 必须是数组")
-        return items.map { item ->
+        val files = mutableSetOf<String>()
+        items.forEach { item ->
             val file = (item as? JsonObject)?.get("file")?.let { (it as? JsonPrimitive)?.content }
-            if (file == null || !SAFE_FILE.matches(file) || file == INDEX_NAME) {
+            if (file == null || !SAFE_FILE.matches(file)) {
                 throw ContractException("$where: 条目 file=$file 必须是根目录下的安全文件名")
             }
-            file
+            if (file == INDEX_NAME || !files.add(file)) {
+                throw ContractException("$where: 条目文件名重复或与 $INDEX_NAME 冲突：$file")
+            }
         }
+        return files
     }
 
     /** 生成与 PC 产物同结构的离线档案 ZIP（供测试与回归构造样例）。 */
