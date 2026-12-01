@@ -41,7 +41,7 @@
 | E05 | 距离约束 | L3 | `DistanceOpticScreen`（M 原点到屏幕中心，§6.3 端点语义） | 尺具 3 次读数的标准差 + 分辨率 + 视差 |
 | E06 | 相机内参与畸变 | L4 | `calibration/index.json` 的 `camera_intrinsics` | 留出视角重投影残差；≥ 3 次独立标定的参数离散度 |
 | E07 | 屏幕物理映射 | L4 | `device.json.display.effective_luminous.width_m/height_m` | 检查线图案下实测 2 次，工具分辨率 |
-| E08 | 相机—屏幕外参 | L4 | `calibration/index.json`（`T_C_D`） | 参考镜标定重复 ≥ 3 次的离散度与残差 |
+| E08 | 相机—屏幕外参 | L4 | `calibration/index.json` 中 `kind=screen_mapping` 等条目所指向的标定文件内的 `T_C_D`（§8.2 逐站结果字段；索引本身不含 `T_C_D`） | 参考镜标定重复 ≥ 3 次的离散度与残差 |
 | E09 | 灰度响应 | L4 | `calibration/index.json` 的 `gray_response` | 响应拟合残差、调制度、相位残差图 |
 | E10 | 打印尺度 | L4 | `layout.json.strips[].markers[].side_length_m`（横纵分别） | 卡尺量 ≥ 5 枚标签的边长，均值偏差 + 标准差 |
 | E11 | 条带布局（间距、原点差、相对倾斜、不共面） | L4 | `layout.json.strip_relations`、`strips[].markers[].corners_layout_m` | H04 实测；直尺 + 塞尺跨两条检查共面性 |
@@ -118,8 +118,10 @@ res = solve.solve_from_observations(case, reference_plane=surface.reference_plan
 ### 4.3 共享误差的合成规则
 
 - 单站一次结果：`y = f(p_L4, p_L3, p_L2, p_L1)`。
-- 固定重复：`Var_fixed = σ_L1² + σ_L2²`；重摆：`Var_remount = Var_fixed + σ_L3²`；
+- 固定重复（单个 attempt）：`Var_fixed = σ_L1² + σ_L2²`；重摆单个 attempt：`Var_remount = Var_fixed + σ_L3²`；
   跨会话/跨日再加 `σ_L4²`。H06-A/B 直接给出前两项。
+- 以每站 k 个 attempt 的均值为统计单位时（H06-B 的 k = 2）：`Var(均值) = Var_fixed / k + σ_L3²`，
+  反推 `σ_L3² = Var(均值) − Var_fixed / k`；不得把均值方差直接当作单个 attempt 的方差。
 - N 站平均：`Var(mean_N) = (σ_L1² + σ_L2² + σ_L3²) / N + σ_L4²` —— L4 **不随 N 缩小**。
 - 随机项独立时方和根；系统偏差项**代数和**，并给出区间 `[Σb − kσ, Σb + kσ]`。
 - 与 H07 比较时，E11/E16/E17 为共享源，差值中已部分抵消；报告时说明，不重复计入。
@@ -133,8 +135,11 @@ res = solve.solve_from_observations(case, reference_plane=surface.reference_plan
 
 ### 4.5 解析核对项（用于校验 Level 0 的量级）
 
-- 有效反射面深度与复装偏差：`ΔM ≈ ∓ 2ΔD / D`，`D = d_c + d_t`，`ΔD = δ` 或 `ε`
-  （推导见实物协议 §3.2）。算例（假设输入）：`D = 1.5 m`，`ΔD = 1 mm` → 约 0.13 个百分点。
+- 有效反射面深度与复装偏差：`M_meas / M_true = D_A / D_B`，故 `ΔM ≈ ∓(D_B − D_A) / D`，
+  `D_B − D_A = 2ε + 2Δδ`（ε：B 相对 A 的前表面位移；Δδ：有效反射面深度差；推导见
+  实物协议 §3.2）。算例（假设输入）：`D = 1.5 m`，`ε = 1 mm` → 约 0.13 个百分点。
+  斜入射时 δ 须用精确式 `t·cos θ_i/(n·cos θ_t)`，否则残差随 θ_i 增大（`t = 4 mm, D ≈ 1.4 m`
+  时 30° 约 0.03 个百分点）。
 - 深度—斜率耦合：基准平面偏离 1 mm 时法线出现 > 10× 的可测系统偏差
   （[docs/optics.md](../optics.md) §4.1，`test_reference_plane_must_match_external_constraint`）。
   E05/E12 对比例的敏感度通常远大于逐帧噪声，预算表中不得把二者同等对待。
