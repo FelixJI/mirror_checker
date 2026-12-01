@@ -164,10 +164,14 @@ def _screen(model, points, views, K, distortion, limit):
                for other, off in fitted_planes):
             raise ValueError("拟合参考平面姿态重合")
         fitted_planes.append((n, d))
-        uv = cv2.undistortPointsIter(
-            px.reshape(-1, 1, 2), K, distortion, None, None,
-            (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-12),
-        ).reshape(-1, 2)
+        criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 100, 1e-12)
+        pixels = px.reshape(-1, 1, 2)
+        if hasattr(cv2, "undistortPointsIter"):
+            normalized = cv2.undistortPointsIter(pixels, K, distortion, None, None, criteria)
+        else:
+            # OpenCV 5 exposes the same iteration controls on undistortPoints.
+            normalized = cv2.undistortPoints(pixels, K, distortion, criteria=criteria)
+        uv = normalized.reshape(-1, 2)
         rays = np.column_stack((uv, np.ones(len(points))))
         projected, _ = cv2.projectPoints(rays, np.zeros(3), np.zeros(3), K, distortion)
         inversion_error = np.linalg.norm(projected.reshape(-1, 2) - px, axis=1)
