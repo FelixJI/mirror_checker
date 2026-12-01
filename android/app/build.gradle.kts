@@ -14,8 +14,8 @@ android {
         // （Actions → release → patch/minor/major 或显式版本，见 .github/workflows/release.yml）
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.4.1"
     }
 
     buildTypes {
