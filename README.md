@@ -5,8 +5,8 @@
 纵向成像比例变化（`Mx`、`My`、`Mx/My-1`）。
 
 实施计划见 [docs/plans/SOFAST_安卓镜面检测实施方案_v2.md](docs/plans/SOFAST_安卓镜面检测实施方案_v2.md)。
-当前进度：**PR-03（安卓能力探测与屏幕渲染）**。本仓库尚不输出
-任何实际镜子的测量结论。
+已支持安卓诊断采集、标定档回传和[离线模拟工作台](docs/workbench.md)。
+模拟回放用于核验算法与数据流。实际镜面的定量资格仍待现场验证。
 
 ## 目录结构
 
@@ -16,7 +16,7 @@
 | `android/app` | 诊断 APK（PR-03）：Camera2 能力探测、试开相机流、像素确定的全屏图案、报告导出 |
 | `python/mirror_core/` | 契约、坐标变换、会话校验与合成数据生成；PR-05：标记族、可打印条带模板、实测布局登记、路径可见性检查 |
 | `python/mirror_core/optics/` | 光学核心（PR-02）：表面族、条纹编解码、正向光线模型、回放求解与合成案例 |
-| `python/mirror_cli/` | `validate` / `make-sample` / `simulate` 命令；PR-05：`template` / `register` / `check` / `visibility`（`solve`→PR-07、`workbench`→PR-08） |
+| `python/mirror_cli/` | `validate` / `make-sample` / `simulate` 命令；PR-05：`template` / `register` / `check` / `visibility`；模拟回放 `station` / `solve` / `workbench` / `fusion` / `regression` |
 | `schemas/` | 会话、设备、标定、布局、配方、观测与结果的版本化 JSON Schema |
 | `tests/` | Python 单元测试与双端共用合成范例包 `fixtures/synthetic_session_v1.zip` |
 | `docs/` | 契约规范、上游固定、依赖管理、光学核心规范、实施方案 |

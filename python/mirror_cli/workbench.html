@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>镜面工作台</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f4f1;color:#172c32;font:15px/1.6 system-ui;margin:0}
+header{background:#102d33;color:white}header div,main{width:min(1120px,92%);margin:auto}
+header div,.line{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+header div{height:68px}header b{font-size:19px}header span{color:#a4ded1}
+h1{font-size:30px;letter-spacing:-1px;margin:36px 0 22px}h2{font-size:18px;margin:0 0 20px}
+section,form{background:white;border:1px solid #d4deda;border-radius:12px;padding:24px}
+.layout{display:grid;grid-template-columns:minmax(280px,340px) minmax(0,1fr);gap:22px;align-items:start}
+label{display:block;color:#496064;font-size:14px;margin:12px 0}
+input,select,button{font:inherit;width:100%;border:1px solid #b5c8c6;padding:10px;border-radius:6px;background:white;color:inherit}
+input,select{margin-top:6px}button{cursor:pointer;background:#006c61;color:white;border:0;font-weight:600}
+button:disabled{opacity:.55}a,.link{color:#006c61;text-decoration:underline;text-underline-offset:4px;cursor:pointer}
+.link{background:none;width:auto;padding:0;font-size:14px}
+small,p{color:#536c70}article{padding:18px 0;border-top:1px solid #dce4e3;overflow-wrap:anywhere}
+article:first-child{border-top:none}article a{margin-right:15px}output{display:block;color:#a64626}
+.metrics{display:flex;flex-wrap:wrap;gap:20px;margin:16px 0;background:#eaf5f0;padding:16px}
+.metrics b{display:block;font:600 22px ui-monospace,monospace}
+#history{margin:22px 0 48px}#history button{text-align:left}canvas{display:block;width:100%;image-rendering:pixelated;background:#122f37;border-radius:6px}
+@media(max-width:780px){.layout{grid-template-columns:1fr}h1{font-size:25px}section,form{padding:18px}}
+</style>
+<header><div><b>镜面工作台</b><span>本机 · 诊断模式</span></div></header>
+<main><h1>单站回放</h1><div class="layout">
+<form id="form"><h2>输入与观察条件</h2>
+<label>模拟场景<select id="scene"></select></label>
+<a id="download" download>下载模拟原始包</a>
+<label>或导入本地 ZIP<input type="file" id="file" accept=".zip"></label>
+<small>选择文件后优先使用文件。设备包仅检查采集记录。</small>
+<label>眼点距离（米）<input type="number" id="eye" value="1" min=".01" max="100" step="any" required></label>
+<label>目标距离（米）<input type="number" id="target" value="1" min=".01" max="100" step="any" required></label>
+<button id="run">开始分析</button><output id="error"></output></form>
+<section><h2>分析结果</h2><div id="detail">选择模拟场景或导入会话包，开始分析。</div></section></div>
+<section id="history"><h2>本地任务</h2><div id="rows"></div></section></main>
+<script>
+const $ = id => document.getElementById(id);
+let active, rendered, source;
+const states = {queued:'排队中', running:'分析中', succeeded:'已完成', failed:'失败'};
+function add(parent, tag, text, css='') {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  el.className = css;
+  parent.append(el);
+  return el;
+}
+async function request(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok) throw Error((await response.json()).error);
+  return response;
+}
+function preview(parent, pixels) {
+  const canvas = add(parent,'canvas','法线水平分量');
+  canvas.width = 48;
+  canvas.height = 32;
+  const ctx = canvas.getContext('2d');
+  const peak = Math.max(1e-10,...pixels.map(p=>Math.abs(p.normal_m[0])));
+  for (const p of pixels) {
+    const t = p.normal_m[0] / peak;
+    ctx.fillStyle = 'hsl(' + (175 - t*125) + ' 60% 55%)';
+    ctx.fillRect(...p.pixel,1,1);
+  }
+  add(parent,'p','法线水平分量 · 蓝色为负，橙色为正，深色为缺测。色阶范围 ±'+peak.toExponential(2));
+}
+function frameViewer(parent, frames) {
+  const label = add(parent,'label','原始帧');
+  const slider = add(label,'input','');
+  slider.type='range';
+  slider.min=0;
+  slider.max=frames.length-1;
+  slider.value=0;
+  const title=add(parent,'small','');
+  const ctx=add(parent,'canvas','原始帧').getContext('2d');
+  ctx.canvas.width=48;
+  ctx.canvas.height=32;
+  slider.oninput=()=>{
+    const frame=frames[slider.value];
+    title.textContent=(Number(slider.value)+1)+' / '+frames.length+' · '+frame.pattern;
+    frame.intensities.forEach((value,i)=>{
+      const gray=Math.round(255*value);
+      ctx.fillStyle='rgb('+gray+','+gray+','+gray+')';
+      ctx.fillRect(i%48,Math.floor(i/48),1,1);
+    });
+  };
+  slider.oninput();
+}
+async function show(job) {
+  const id = job.job_id;
+  const panel = document.createElement('div');
+  add(panel,'b',states[job.status]+' · '+id.slice(0,8));
+  if (job.error) add(panel,'output',job.error);
+  if (job.status==='succeeded') {
+    const report = await (await request('/'+id+'/report.json')).json();
+    add(panel,'p',report.source.station_id || report.source.session_id);
+    add(panel,'small','眼点距离 '+report.parameters.eye_distance_m+' m · 目标距离 '+report.parameters.target_distance_m+' m');
+    if (report.observation) {
+      const m = report.observation.metrics;
+      if (m) {
+        const group = add(panel,'div','','metrics');
+        for (const key of ['Mx','My','ratio']) add(add(group,'div',key),'b',m[key].toFixed(6));
+      }
+      add(panel,'p',m?'合成模型推断 · 仅供诊断':'当前观察条件无法判断');
+      const result = await (await request('/'+id+'/result.json')).json();
+      preview(panel,result.pixels);
+      frameViewer(panel,await (await request('/'+id+'/frames')).json());
+      add(panel,'a','回放数据').href='/'+id+'/result.json';
+    } else add(panel,'p',report.reason+' · '+report.source.frames+' 帧');
+    add(panel,'a','下载报告').href='/'+id+'/report.zip';
+  }
+  add(panel,'a','原始包').href='/'+id+'/source.zip';
+  add(panel,'button','用此包重算','link').onclick=()=>submit('/'+id+'/source.zip');
+  if (active===id) {
+    $('detail').replaceChildren(panel);
+    rendered=id+job.status;
+  }
+}
+async function refresh() {
+  const jobs=await (await request('/jobs')).json();
+  $('rows').replaceChildren();
+  if (!jobs.length) return add($('rows'),'small','暂无任务');
+  active ||= jobs[0].job_id;
+  for (const job of jobs) {
+    const row=add($('rows'),'article','','line');
+    add(row,'button',job.job_id.slice(0,8)+' · '+states[job.status],'link').onclick=()=>{
+      active=job.job_id;
+      $('eye').value=job.parameters.eye_distance_m;
+      $('target').value=job.parameters.target_distance_m;
+      refresh().catch(fail);
+    };
+    add(row,'small',job.parameters.eye_distance_m+' m / '+job.parameters.target_distance_m+' m · '+new Date(job.created_utc).toLocaleString());
+    if (active===job.job_id && rendered!==active+job.status) await show(job);
+  }
+  if (jobs.some(j=>['queued','running'].includes(j.status))) {
+    clearTimeout(source);
+    source=setTimeout(()=>refresh().catch(fail),900);
+  }
+}
+function fail(e){ $('error').textContent=e.message; }
+async function submit(url) {
+  if (!$('form').reportValidity()) return;
+  $('run').disabled=true;
+  $('error').textContent='';
+  try {
+    const body=url ? await (await request(url)).blob() : $('file').files[0];
+    const response=await request('/jobs?eye='+$('eye').value+'&target='+$('target').value,
+      {method:'POST',body,headers:{'Content-Type':'application/zip'}});
+    active=(await response.json()).job_id;
+    await refresh();
+  } catch(e){fail(e)} finally {$('run').disabled=false}
+}
+$('form').onsubmit=e=>{e.preventDefault();submit($('file').files.length?null:$('download').href)};
+$('scene').onchange=()=>{$('download').href='/example/'+$('scene').value+'.zip'};
+request('/cases').then(r=>r.json()).then(cases=>{
+  for(const [key,title] of Object.entries(cases)) add($('scene'),'option',title).value=key;
+  $('scene').onchange();
+  return refresh();
+}).catch(fail);
+</script></html>

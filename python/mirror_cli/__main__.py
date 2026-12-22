@@ -228,20 +228,69 @@ def _cmd_check_calibration(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_solve(args: argparse.Namespace) -> int:
-    print(
-        "solve 计划于 PR-07 交付（真实单站 SOFAST 适配）；PR-01 只提供 validate。",
-        file=sys.stderr,
-    )
-    return 2
+def _export(path, data):
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
-def _cmd_workbench(args: argparse.Namespace) -> int:
-    print(
-        "workbench 计划于 PR-08 交付（电脑工作台）；PR-01 只提供 validate。",
-        file=sys.stderr,
-    )
-    return 2
+def _cmd_solve(args):
+    from mirror_core.jobs import Jobs, report_zip
+    import json
+
+    output = Path(args.output)
+    jobs = Jobs(output)
+    ident = jobs.submit(Path(args.session).read_bytes(), args.eye, args.target)
+    jobs.process(ident)
+    job = next(item for item in jobs.list() if item["job_id"] == ident)
+    if job["status"] != "succeeded":
+        raise ContractError(job["error"] or job["status"])
+    folder = output / ident
+    folder.mkdir(exist_ok=True)
+    report = json.loads(jobs.read(ident, "report"))
+    _export(folder / "job.json", json.dumps(job, ensure_ascii=False, indent=2).encode())
+    _export(folder / "report.zip", report_zip(report))
+    if report["status"] == "synthetic":
+        _export(folder / "result.json", jobs.read(ident, "result"))
+    print(report.get("reason", "模拟回放完成"), folder)
+    return 0
+
+
+def _cmd_workbench(args):
+    from .workbench import serve
+    if args.host != "127.0.0.1" or not 1 <= args.port <= 65535:
+        raise ContractError("工作台仅支持 127.0.0.1 和有效端口")
+    serve(args.port, args.directory)
+    return 0
+
+
+def _cmd_experiment(args):
+    from mirror_core.canonical import canonical_json_bytes
+    import json
+
+    passed = True
+    if args.mode == "station":
+        from mirror_core.jobs import example
+        payload = example(args.case)
+    elif args.mode == "fusion":
+        from mirror_core.fusion import simulate_fusion
+        payload = canonical_json_bytes(simulate_fusion(args.case))
+    else:
+        from mirror_core.regression import run_regression
+        manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8")) if args.manifest else None
+        report = run_regression(manifest)
+        payload = canonical_json_bytes(report)
+        passed = report["all_passed"]
+    with Path(args.output).open("xb") as stream:
+        stream.write(payload)
+    return int(not passed)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -325,15 +374,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_calibrate.add_argument("--require-geometry", action="store_true", help="缺几何条目时退出码 1（仍写出 ZIP）")
     p_calibrate.set_defaults(func=_cmd_calibrate)
 
-    p_solve = sub.add_parser("solve", help="求解会话（PR-07 交付）")
+    p_solve = sub.add_parser("solve", help="回放模拟单站 ZIP 或检查设备会话 ZIP")
     p_solve.add_argument("session", help="会话包路径（ZIP）")
     p_solve.add_argument("--output", required=True, help="结果目录")
+    p_solve.add_argument("--eye", type=float, default=1.0, help="眼点距离（米）")
+    p_solve.add_argument("--target", type=float, default=1.0, help="目标距离（米）")
     p_solve.set_defaults(func=_cmd_solve)
 
     p_workbench = sub.add_parser("workbench", help="启动本地工作台（PR-08 交付）")
     p_workbench.add_argument("--host", default="127.0.0.1")
     p_workbench.add_argument("--port", type=int, default=8765)
+    p_workbench.add_argument("--directory", default=str(Path.home() / "MirrorChecker"))
     p_workbench.set_defaults(func=_cmd_workbench)
+
+    for mode, help_text in (("station", "创建模拟相移 ZIP"), ("fusion", "多站分块融合模拟"),
+                            ("regression", "合成与设备回归清单")):
+        command = sub.add_parser(mode, help=help_text)
+        command.add_argument("--output", required=True)
+        if mode == "regression":
+            command.add_argument("--manifest")
+        else:
+            command.add_argument("--case", choices=optics_cases.CASES, required=True)
+        command.set_defaults(func=_cmd_experiment, mode=mode)
 
     return parser
 
@@ -351,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except ContractError as exc:
+    except ValueError as exc:
         print(f"契约校验失败: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:
