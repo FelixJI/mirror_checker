@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
 fun AppRoot(activity: MainActivity) {
     var screen by rememberSaveable { mutableStateOf("probe") }
     when (screen) {
+        "report" -> ReportScreen(onExit = { screen = "probe" })
         "pattern" -> PatternScreen(activity, onExit = { screen = "probe" })
         "capture" -> DiagnosticCaptureScreen(activity, onExit = { screen = "probe" })
         "calibration" -> CalibrationScreen(activity, onExit = { screen = "probe" })
@@ -102,6 +103,7 @@ fun AppRoot(activity: MainActivity) {
             activity,
             onOpenPatterns = { screen = "pattern" },
             onOpenCapture = { screen = "capture" },
+            onOpenReport = { screen = "report" },
             onOpenCalibration = { screen = "calibration" },
         )
     }
@@ -117,6 +119,7 @@ fun ProbeScreen(
     onOpenPatterns: () -> Unit,
     onOpenCapture: () -> Unit,
     onOpenCalibration: () -> Unit,
+    onOpenReport: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -207,6 +210,7 @@ fun ProbeScreen(
             OutlinedButton(onClick = onOpenCalibration, enabled = busy == null) {
                 Text("标定档案与几何采集")
             }
+            OutlinedButton(onClick = onOpenReport, enabled = busy == null) { Text("查看离线报告") }
         }
         item {
             Text(message, style = MaterialTheme.typography.bodyMedium)

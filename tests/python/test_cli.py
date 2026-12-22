@@ -59,15 +59,18 @@ class CliTests(unittest.TestCase):
             check = _run(["validate", str(out)])
             self.assertEqual(check.returncode, 0, check.stderr)
 
-    def test_solve_is_explicit_not_implemented(self):
-        result = _run(["solve", str(FIXTURE), "--output", str(REPO_ROOT / "unused")])
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("PR-07", result.stderr)
+    def test_solve_diagnostic_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = _run(["solve", str(FIXTURE), "--output", tmp])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("仅完成会话契约检查", result.stdout)
+            self.assertEqual(len(list(Path(tmp).glob("*/report.zip"))), 1)
+            self.assertFalse(list(Path(tmp).glob("*/result.json")))
 
-    def test_workbench_is_explicit_not_implemented(self):
-        result = _run(["workbench", "--host", "127.0.0.1", "--port", "8765"])
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("PR-08", result.stderr)
+    def test_workbench_rejects_public_bind(self):
+        result = _run(["workbench", "--host", "0.0.0.0"])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("127.0.0.1", result.stderr)
 
 
 if __name__ == "__main__":

@@ -20,3 +20,6 @@ dev = ["jsonschema>=4,<5", "pytest"]
 [tool.setuptools]
 package-dir = { "" = "python" }
 packages = ["mirror_core", "mirror_core.optics", "mirror_cli"]
+
+[tool.setuptools.package-data]
+mirror_cli = ["workbench.html"]
