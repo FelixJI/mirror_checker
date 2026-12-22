@@ -228,6 +228,19 @@ def _cmd_check_calibration(args: argparse.Namespace) -> int:
     return 0
 
 
+def _export(path, data):
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def _cmd_solve(args):
     from mirror_core.jobs import Jobs, report_zip
     import json
@@ -242,10 +255,10 @@ def _cmd_solve(args):
     folder = output / ident
     folder.mkdir(exist_ok=True)
     report = json.loads(jobs.read(ident, "report"))
-    (folder / "job.json").write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
-    (folder / "report.zip").write_bytes(report_zip(report))
+    _export(folder / "job.json", json.dumps(job, ensure_ascii=False, indent=2).encode())
+    _export(folder / "report.zip", report_zip(report))
     if report["status"] == "synthetic":
-        (folder / "result.json").write_bytes(jobs.read(ident, "result"))
+        _export(folder / "result.json", jobs.read(ident, "result"))
     print(report.get("reason", "模拟回放完成"), folder)
     return 0
 

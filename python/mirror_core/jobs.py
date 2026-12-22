@@ -121,6 +121,7 @@ class Jobs:
             db.execute("INSERT OR IGNORE INTO sources VALUES (?,?)", (digest, data))
             db.execute("INSERT OR IGNORE INTO jobs VALUES (?,?,?,?,'queued',NULL,NULL,NULL)",
                        (uuid.uuid4().hex, key, json.dumps(params), now))
+            db.execute("UPDATE jobs SET status='queued',error=NULL WHERE inputs=? AND status='failed'", (key,))
             return db.execute("SELECT id FROM jobs WHERE inputs=?", (key,)).fetchone()[0]
 
     def list(self):
@@ -140,9 +141,21 @@ class Jobs:
             return row[0]
 
     def process(self, job_id):
+        # 独立连接只持有该任务的锁。进程退出由操作系统释放，不影响其他任务入队。
+        key = uuid.UUID(hex=job_id).hex
+        with closing(sqlite3.connect(self.db.with_name(key + ".lease"), timeout=0)) as lease:
+            try:
+                lease.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                    return
+                raise
+            self._process(key)
+
+    def _process(self, job_id):
         with closing(sqlite3.connect(self.db)) as db:
             with db:
-                changed = db.execute("UPDATE jobs SET status='running' WHERE id=? AND status='queued'", (job_id,))
+                changed = db.execute("UPDATE jobs SET status='running' WHERE id=? AND status IN ('queued','running')", (job_id,))
                 if not changed.rowcount:
                     return
             try:
@@ -163,6 +176,4 @@ class Jobs:
                     db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?", (str(exc), job_id))
 
     def recover(self):
-        with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
-        return [j["job_id"] for j in reversed(self.list()) if j["status"] == "queued"]
+        return [j["job_id"] for j in reversed(self.list()) if j["status"] in ("queued", "running")]

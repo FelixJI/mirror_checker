@@ -3,6 +3,9 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import sqlite3
+from unittest.mock import patch
+from contextlib import closing
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from urllib.request import urlopen, Request
@@ -42,7 +45,10 @@ class JobsTest(unittest.TestCase):
                 self.assertEqual(first, upload(1))
                 self.assertNotEqual(first, upload(2))
                 worker.shutdown()
+                with urlopen(base + "/" + first + "/frames") as response:
+                    self.assertEqual(json.load(response)[0]["pattern"], "black")
                 with urlopen(base + "/" + first + "/report.zip") as response:
+                    self.assertEqual(response.headers.get_filename(), "report.zip")
                     with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
                         self.assertEqual(set(archive.namelist()), {"report.json", "report.html"})
                         report = json.loads(archive.read("report.json"))
@@ -68,3 +74,20 @@ class JobsTest(unittest.TestCase):
             self.jobs.submit(data[:-100])
         with self.assertRaises(ContractError):
             self.jobs.submit(data, float("nan"))
+
+    def test_exclusive_resume_and_retry(self):
+        data = Path("tests/fixtures/synthetic_session_v1.zip").read_bytes()
+        ident = self.jobs.submit(data)
+        with closing(sqlite3.connect(self.jobs.db)) as db, db:
+            db.execute("UPDATE jobs SET status='running'")
+        with closing(sqlite3.connect(self.jobs.db.with_name(ident + ".lease"))) as lease:
+            lease.execute("BEGIN IMMEDIATE")
+            self.assertIn(ident, self.jobs.recover())
+            self.jobs.process(ident)
+            self.assertEqual(self.jobs.list()[0]["status"], "running")
+        with patch("mirror_core.jobs.analyze", side_effect=OSError("temporary")):
+            self.jobs.process(ident)
+        self.assertEqual(self.jobs.list()[0]["status"], "failed")
+        self.assertEqual(self.jobs.submit(data), ident)
+        self.jobs.process(ident)
+        self.assertEqual(self.jobs.list()[0]["status"], "succeeded")

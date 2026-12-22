@@ -78,7 +78,9 @@ _STRIP = _strip_pixels()
 
 def make_station(name: str) -> dict:
     """生成黑白掩膜帧和两轴多频四步相移帧，行主序、线性归一化。"""
-    scene = trace_scene(case_definition(name).surface, CAMERA, SCREEN)
+    surface = case_definition(name).surface
+    point, normal = surface.reference_plane
+    scene = trace_scene(surface, CAMERA, SCREEN)
     frames = []
     for pattern in _PATTERN:
         pixels = [0.0] * (_WIDTH * _HEIGHT)
@@ -95,6 +97,7 @@ def make_station(name: str) -> dict:
             frame["intensities"][index] = value
     return {
         **_rig(), "station_id": name, "frames": frames,
+        "reference_plane_p": {"point_m": list(point), "normal": list(normal)},
         "T_M_P": Transform.from_pose("P", "M", _IDENTITY, _ORIGIN).to_mapping(),
     }
 
@@ -167,6 +170,18 @@ def _matches(actual, expected) -> bool:
     return not isinstance(actual, bool) and actual == expected
 
 
+def _reference_plane(doc):
+    plane = doc.get("reference_plane_p")
+    if not isinstance(plane, dict) or not _matches(plane.get("point_m"), list(_ORIGIN)):
+        raise ContractError("模拟台架 reference_plane_p 必须锚定 P 原点")
+    normal = plane.get("normal")
+    if (not isinstance(normal, list) or len(normal) != 3
+            or any(type(v) not in (int, float) or not -1 <= v <= 1 for v in normal)
+            or normal[2] <= 0 or abs(math.hypot(*normal) - 1) > 1e-10):
+        raise ContractError("reference_plane_p 需要朝向正 z 的单位法线")
+    return _ORIGIN, tuple(normal)
+
+
 def solve_station(doc: dict) -> SolveResult:
     """从序列化输入重新生成射线，在 P 系求解。"""
     if not isinstance(doc, dict):
@@ -176,10 +191,11 @@ def solve_station(doc: dict) -> SolveResult:
             raise ContractError(f"模拟台架 {key} 不匹配")
     check_identifier(doc.get("station_id"), "station_id", "模拟台架")
     _pose(doc)
+    reference = _reference_plane(doc)
     observations = _observations(_read_frames(doc))
     inputs = ForwardResult(CAMERA, SCREEN, "unknown", _PERIODS, _PERIODS, observations)
     try:
-        return solve_from_observations(inputs, (_ORIGIN, (0, 0, 1)))
+        return solve_from_observations(inputs, reference)
     except (ValueError, ArithmeticError) as exc:
         raise ContractError(f"单站求解失败：{exc}") from exc
 
@@ -199,6 +215,11 @@ def replay_station(doc: dict) -> dict:
     } for p in solved.pixels]
     return {
         **_rig(), "station_id": doc["station_id"], "local_frame_id": "P", "mirror_frame_id": "M",
+        "reference_plane_p": doc["reference_plane_p"],
+        "reference_plane_m": {
+            "point_m": list(pose.apply_point(solved.reference_plane[0])),
+            "normal": list(pose.apply_vector(solved.reference_plane[1])),
+        },
         "T_M_P": pose.to_mapping(), "T_M_C": pose.compose(_T_P_C).to_mapping(),
         "trans_alignment": Transform.from_pose("P", "P", _IDENTITY, _ORIGIN).to_mapping(),
         "alignment_center_p_m": list(_ORIGIN), "normal_convention": "positive P.z",

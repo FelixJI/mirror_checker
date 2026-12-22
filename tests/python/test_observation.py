@@ -94,5 +94,33 @@ class ObservationTest(unittest.TestCase):
         self.assertAlmostEqual(result["metrics"]["My"], 200/199, places=6)
         self.assertAlmostEqual(result["metrics"]["Mx"], 1, places=6)
         doc["T_M_P"]["translation_m"] = [0, 0, 0.1]
-        with self.assertRaises(ContractError):
-            observe_station(doc)
+        shifted = observe_station(doc)
+        self.assertAlmostEqual(shifted["metrics"]["My"], 200/199.1, places=6)
+        self.assertEqual(shifted["reference_plane"]["point_m"], (0, 0, 0.1))
+
+    def test_tilted_reference_follows_pose_without_station_name(self):
+        from mirror_core.station import make_station
+        from mirror_core.observation import observe_station
+
+        doc = make_station("tilted_plane")
+        doc["station_id"] = "independent"
+        for angle in (0, 0.01):
+            c, s = math.cos(angle), math.sin(angle)
+            doc["T_M_P"]["rotation"] = [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+            doc["T_M_P"]["translation_m"] = [0.001, 0.002, 0.01]
+            report = observe_station(doc)
+            metrics = report["metrics"]
+            self.assertAlmostEqual(metrics["Mx"], 1, places=8)
+            self.assertAlmostEqual(metrics["My"], 1, places=8)
+            self.assertAlmostEqual(metrics["shear_rad"], 0, places=8)
+            nx, _, nz = doc["reference_plane_p"]["normal"]
+            self.assertAlmostEqual(report["reference_plane"]["normal"][0], c*nx+s*nz)
+
+    def test_ripple_aliases_coarse_grid(self):
+        from mirror_core.optics.surfaces import RippleSurface
+
+        for wavelength in (0.01, 0.0001, 1e-6):
+            report = observe(RippleSurface(0, 1e-4, wavelength))
+            self.assertEqual(report["status"], "unavailable")
+            self.assertIsNone(report["metrics"])
+        self.assertEqual(observe(RippleSurface(0, 1e-7, 0.01))["status"], "model_inference")

@@ -10,7 +10,7 @@ from .optics.linalg import (
     Vec3, point_on_ray, vec_cross, vec_dot, vec_normalize, vec_reflect, vec_sub,
 )
 from .optics.solve import SolveResult, _FittedSurface
-from .optics.surfaces import HeightSurface, Plane
+from .optics.surfaces import HeightSurface, Plane, RippleSurface
 
 
 @dataclass(frozen=True)
@@ -88,9 +88,17 @@ def _image(surface, scene, bounds):
     xmin, xmax, ymin, ymax = bounds
     x, y = (xmin+xmax)/2, (ymin+ymax)/2
     # 对整个局部孔径筛查折叠，避免只检查中心而接受多值区域。
-    for i in range(5):
+    nx = 4
+    if isinstance(surface, RippleSurface):
+        wavelength = surface.ripple_wavelength
+        if not math.isfinite(wavelength) or wavelength < 32e-6:
+            raise ValueError("波纹超出差分分辨率")
+        nx = max(nx, math.ceil(16 * (xmax-xmin) / wavelength))
+        if nx > 4096:
+            raise ValueError("波纹折叠检查超出局部采样预算")
+    for i in range(nx+1):
         for j in range(5):
-            _derivatives(surface, scene, xmin+(xmax-xmin)*i/4, ymin+(ymax-ymin)*j/4)
+            _derivatives(surface, scene, xmin+(xmax-xmin)*i/nx, ymin+(ymax-ymin)*j/4)
     for _ in range(16):
         if not (xmin < x < xmax and ymin < y < ymax):
             raise ValueError("视线落在局部孔径外")
@@ -207,29 +215,45 @@ def observe_case(name, eye_distance_m=1.0, target_distance_m=1.0):
 
 
 def observe_station(doc, eye_distance_m=1.0, target_distance_m=1.0):
-    """局部基准与 M 的 z=0 重合时，在固定的 M 系中比较成像。"""
+    """把安装参考面与局部拟合同时变换到固定的 M 系。"""
     from .station import solve_station
     from .transforms import Transform
 
     scene = Scene((0.0, 0.0, eye_distance_m), (0.0, 0.0, target_distance_m), 0.001)
     solution = solve_station(doc)
     pose = Transform.from_mapping(doc["T_M_P"], "T_M_P")
-    if math.dist(pose.rotation[2], (0, 0, 1)) > 1e-10 or abs(pose.translation_m[2]) > 1e-10:
-        raise ContractError("单站观察要求 P 基准面与 M 基准面重合")
+    point, normal = solution.reference_plane
+    plane = pose.apply_point(point), pose.apply_vector(normal)
+    reference = _Reference(plane)
     inverse = pose.inverse()
     local = _FittedSurface(solution.fit)
 
     class MountedSurface(HeightSurface):
         def height(self, x, y):
-            return local.height(*inverse.apply_point((x, y, 0))[:2])
+            # 沿 M 的竖线求交。隐函数 F = z_P - h_P(x_P, y_P)。
+            z = reference.height(x, y)
+            for _ in range(12):
+                u, v, w = inverse.apply_point((x, y, z))
+                residual = w - local.height(u, v)
+                if abs(residual) < 1e-13:
+                    return z
+                gx, gy = local.gradient(u, v)
+                derivative = pose.apply_vector((-gx, -gy, 1))[2]
+                if derivative <= 1e-8:
+                    raise ValueError("安装姿态不支持单值高度场")
+                z -= residual / derivative
+            raise ValueError("安装面求交未收敛")
 
-        def gradient(self, x, y):
-            gx, gy = local.gradient(*inverse.apply_point((x, y, 0))[:2])
-            return pose.apply_vector((gx, gy, 0))[:2]
+        def normal(self, x, y):
+            u, v, _ = inverse.apply_point((x, y, self.height(x, y)))
+            normal = pose.apply_vector(local.normal(u, v))
+            if normal[2] <= 1e-8:
+                raise ValueError("安装面法线超出高度场范围")
+            return normal
 
     pixels = tuple(replace(p, intersection_m=pose.apply_point(p.intersection_m))
                    for p in solution.pixels)
-    report = _observe_grid(replace(solution, pixels=pixels), scene, MountedSurface())
+    report = _observe_grid(replace(solution, pixels=pixels, reference_plane=plane), scene, MountedSurface())
     report.update(provenance="synthetic", station_id=doc["station_id"],
                   T_M_P=doc["T_M_P"], interval_method="distance_grid_3x3")
     return report

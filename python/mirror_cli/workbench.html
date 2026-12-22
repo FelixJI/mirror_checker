@@ -94,6 +94,7 @@ async function show(job) {
   if (job.status==='succeeded') {
     const report = await (await request('/'+id+'/report.json')).json();
     add(panel,'p',report.source.station_id || report.source.session_id);
+    add(panel,'small','眼点距离 '+report.parameters.eye_distance_m+' m · 目标距离 '+report.parameters.target_distance_m+' m');
     if (report.observation) {
       const m = report.observation.metrics;
       if (m) {

@@ -33,6 +33,10 @@ class StationTest(unittest.TestCase):
 
     def test_rejects_bad_geometry_direction_marker_and_phase(self):
         for mutate in (
+            lambda d: d.pop("reference_plane_p"),
+            lambda d: d["reference_plane_p"].update(normal=[0, 0, True]),
+            lambda d: d["reference_plane_p"].update(normal=[0, 0, -1]),
+            lambda d: d["reference_plane_p"].update(point_m=[0, 0, 0.2]),
             lambda d: d.update(provenance="device"),
             lambda d: d.update(image_axes="mirrored"),
             lambda d: d["distance"].update(value_m=0.18),
