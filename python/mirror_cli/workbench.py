@@ -19,7 +19,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         if mime == "application/zip":
-            filename = self.path.rsplit("/", 1)[-1]
+            filename = "station.zip"
+            if self.path.endswith("/report.zip"):
+                filename = "report.zip"
+            elif self.path.endswith("/source.zip"):
+                filename = "source.zip"
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
