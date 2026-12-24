@@ -78,6 +78,130 @@ class ValidSessionTests(unittest.TestCase):
         self.assertEqual(package.total_frames, 18)
 
 
+class CaptureRecordTests(unittest.TestCase):
+    """清单完整时还要核对尝试索引、原包归属与传感器序列。"""
+
+    def setUp(self):
+        self.data = fixture_bytes()
+        self.entries = read_entries(self.data)
+        self.session = json.loads(self.entries["session.json"])
+        self.attempt = json.loads(self.entries[ATTEMPT_JSON])
+        self.refs = self.session["patches"][0]["attempts"]
+        self.changes = {}
+
+    def open_package(self):
+        changes = {"session.json": canonical_json_bytes(self.session),
+                   ATTEMPT_JSON: canonical_json_bytes(self.attempt), **self.changes}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "capture.zip"
+            path.write_bytes(rewrite(self.data, changes))
+            return SessionPackage.open(path)
+
+    def test_pattern_id_must_match_the_entire_string(self):
+        recipe = json.loads(self.entries["recipe.json"])
+        label = "1\n"
+        recipe["patterns"][0]["pattern_id"] = label
+        recipe["recipe_hash"] = hash_object_excluding(recipe, "recipe_hash")
+        self.changes["recipe.json"] = canonical_json_bytes(recipe)
+        self.session["recipe"]["recipe_hash"] = self.attempt["recipe_hash"] = recipe["recipe_hash"]
+        self.attempt["expected_frames"][0] = self.attempt["frames"][0]["pattern_id"] = label
+        with self.assertRaisesRegex(contracts.ContractError, "recipe.json.*pattern_id"):
+            self.open_package()
+
+    def test_missing_or_inconsistent_index_status(self):
+        for status in ("aborted", "collecting", None, "unknown", []):
+            with self.subTest(status=status):
+                self.refs[0]["capture_status"] = status
+                with self.assertRaisesRegex(contracts.ContractError, r"attempts\[0\].*capture_status"):
+                    self.open_package()
+        del self.refs[0]["capture_status"]
+        with self.assertRaisesRegex(contracts.ContractError, "capture_status"):
+            self.open_package()
+
+    def test_interrupted_status_does_not_mask_contradictory_index(self):
+        self.session["capture_status"] = "aborted"
+        self.refs[0]["capture_status"] = "collecting"
+        with self.assertRaisesRegex(contracts.ContractError, "capture_status.*不一致"):
+            self.open_package()
+        self.attempt["capture_status"] = "collecting"
+        self.session["capture_status"] = "collecting"
+        self.assertEqual(self.open_package().capture_status, "collecting")
+
+    def test_unreferenced_patch_entries_even_with_complete_manifest(self):
+        for leaf in ("attempt.json", "observations.json", "frames/old.bin"):
+            with self.subTest(leaf=leaf):
+                extra = "patches/P0001/attempts/A099/" + leaf
+                self.session["files"].append({"path": extra})
+                self.changes[extra] = b"unused"
+                with self.assertRaisesRegex(contracts.ContractError, "A099/.*未.*引用"):
+                    self.open_package()
+                self.session["files"].pop()
+                self.changes.clear()
+
+    def test_empty_or_duplicate_attempts(self):
+        self.refs.append(dict(self.refs[0]))
+        with self.assertRaisesRegex(contracts.ContractError, "重复.*attempt"):
+            self.open_package()
+        self.refs.clear()
+        with self.assertRaisesRegex(contracts.ContractError, "attempts.*非空"):
+            self.open_package()
+
+    def test_empty_session_requires_an_unfinished_status_and_no_leftovers(self):
+        self.session["patches"] = []
+        self.session["capture_status"] = "aborted"
+        with self.assertRaisesRegex(contracts.ContractError, "patches/.*未.*引用"):
+            self.open_package()
+        self.changes = {path: None for path in self.entries if path.startswith("patches/")}
+        for status in ("aborted", "collecting"):
+            self.session["capture_status"] = status
+            self.assertEqual(self.open_package().total_frames, 0)
+        self.session["capture_status"] = "complete"
+        with self.assertRaisesRegex(contracts.ContractError, "complete.*至少"):
+            self.open_package()
+
+    def test_invalid_manifest_paths_cannot_hide_unreferenced_files(self):
+        for path in ("./patches/extra", "patches//extra", "patches/../extra", "patches\\extra"):
+            with self.subTest(path=path):
+                self.session["files"].append({"path": path})
+                self.changes[path] = b"unexpected"
+                with self.assertRaisesRegex(contracts.ContractError, "files.*相对路径"):
+                    self.open_package()
+                self.session["files"].pop()
+                self.changes.clear()
+
+    def test_unique_file_and_exact_sensor_order(self):
+        first, second = self.attempt["frames"][:2]
+        for field, value, reason in (
+            ("file", first["file"], "重复引用原始文件"),
+            ("sensor_timestamp_ns", first["sensor_timestamp_ns"], "严格递增"),
+            ("sensor_timestamp_ns", "9", "严格递增"),
+            ("sensor_timestamp_ns", "99\n", "十进制数字字符串"),
+            ("frame_index", True, "frame_index"),
+        ):
+            with self.subTest(field=field, value=value):
+                before = second[field]
+                second[field] = value
+                with self.assertRaisesRegex(contracts.ContractError, r"frames\[1\].*" + reason):
+                    self.open_package()
+                second[field] = before
+
+    def test_distinct_attempts_can_restart_clock_and_reuse_file_names(self):
+        base = ATTEMPT_JSON.removesuffix("attempt.json")
+        for i, frame in enumerate(self.attempt["frames"]):
+            frame.update(timestamp_source="UNKNOWN", sensor_timestamp_ns=str(10**24 - 1 + i))
+        # 不同帧允许有相同字节。每个尝试都有独立文件，时钟可以各自从相同时间开始。
+        self.changes[base + "frames/0001.bin"] = self.entries[base + "frames/0000.bin"]
+        self.refs.append(dict(self.refs[0], attempt_id="A002", path=ATTEMPT_JSON.replace("A001", "A002")))
+        for path, data in self.entries.items():
+            if path.startswith(base):
+                other = path.replace("A001", "A002")
+                self.session["files"].append({"path": other})
+                if path == ATTEMPT_JSON:
+                    data = canonical_json_bytes(dict(self.attempt, attempt_id="A002"))
+                self.changes[other] = data
+        self.assertEqual(self.open_package().total_frames, 36)
+
+
 class SessionValidationFailureTests(unittest.TestCase):
     def _assert_error(self, data: bytes, pattern: str):
         with tempfile.TemporaryDirectory() as tmp:

@@ -153,7 +153,7 @@ def check_identifier(value: object, field: str, where: str) -> str:
 
 def check_ns_timestamp(value: object, field: str, where: str) -> str:
     """校验纳秒时间戳：十进制字符串。"""
-    if not isinstance(value, str) or not NS_TIMESTAMP_PATTERN.match(value):
+    if not isinstance(value, str) or not NS_TIMESTAMP_PATTERN.fullmatch(value):
         raise ContractError(
             f"{where}: {field} 必须是十进制数字字符串（纳秒），实际为 {value!r}；"
             "JSON 数值形式的纳秒时间戳会有精度损失，契约不允许"
@@ -172,7 +172,8 @@ def check_rel_path(value: object, field: str, where: str) -> str:
     """校验包内相对路径：POSIX 分隔、不得越界。"""
     if not isinstance(value, str) or not value:
         raise ContractError(f"{where}: {field} 必须是非空字符串")
-    if "\\" in value or value.startswith("/") or ".." in value.split("/") or value.endswith("/"):
+    if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", value)
+            or any(part in ("", ".", "..") for part in value.split("/"))):
         raise ContractError(f"{where}: {field}={value!r} 必须是包内安全的相对路径（POSIX 分隔、无 ..）")
     return value
 
@@ -187,7 +188,7 @@ def is_frame_id(value: object) -> bool:
 
 
 def is_pattern_id(value: object) -> bool:
-    return isinstance(value, str) and _PATTERN_ID_PATTERN.match(value) is not None
+    return isinstance(value, str) and _PATTERN_ID_PATTERN.fullmatch(value) is not None
 
 
 def is_attempt_path(path: str) -> bool:

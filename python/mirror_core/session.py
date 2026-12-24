@@ -58,9 +58,7 @@ from .transforms import Transform
 
 _PATCHES_PREFIX = "patches/"
 _FRAME_FILE_PATTERN = re.compile(r"^frames/[A-Za-z0-9][A-Za-z0-9._-]*$")
-_ATTEMPT_FILE_PATTERN = re.compile(
-    r"^patches/[^/]+/attempts/[^/]+/(attempt\.json|observations\.json|frames/[^/]+)$"
-)
+_RECOVERY = "请保留原包，重新导出同次记录。若源记录仍冲突，请新建尝试整组重采，不要拼帧。"
 _PATTERN_KINDS = ("fringe", "gray", "mask", "white", "black")
 
 
@@ -184,8 +182,10 @@ def _validate(package: SessionPackage, session: dict[str, Any], entries: dict[st
     calibration_id = _validate_calibration(session, entries, device)
     layout = _validate_layout(session, entries)
     experiment = _validate_experiment(entries)
-    attempts = _validate_patches(session, entries, recipe, calibration_id, device)
-    _validate_session_completion(session, attempts)
+    try:
+        attempts = _validate_patches(session, entries, recipe, calibration_id, device)
+    except ContractError as exc:
+        raise ContractError(f"{exc}。{_RECOVERY}") from exc
 
     package.session = session
     package.device = device
@@ -454,11 +454,6 @@ def _validate_recipe(
     return recipe
 
 
-def _expected_pattern_sequence(recipe: dict[str, Any]) -> list[str]:
-    ordered = sorted(recipe["patterns"], key=lambda p: p["display_order"])
-    return [p["pattern_id"] for p in ordered] * recipe["repeats"]
-
-
 def _validate_calibration(
     session: dict[str, Any], entries: dict[str, bytes], device: dict[str, Any]
 ) -> str | None:
@@ -593,6 +588,13 @@ def _validate_experiment(entries: dict[str, bytes]) -> dict[str, Any]:
     return experiment
 
 
+def _path_segment(obj: dict, key: str, where: str) -> str:
+    value = obj.get(key)
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", value) or value in (".", ".."):
+        raise ContractError(f"{where}: {key} 必须是合法的单个路径段")
+    return value
+
+
 def _validate_patches(
     session: dict[str, Any],
     entries: dict[str, bytes],
@@ -604,21 +606,24 @@ def _validate_patches(
     if not isinstance(patches, list):
         raise ContractError(f"{SESSION_MANIFEST_NAME}: patches 必须是数组")
 
-    expected_sequence = _expected_pattern_sequence(recipe)
+    complete = session["capture_status"] == "complete"
+    if complete and not patches:
+        raise ContractError(f"{SESSION_MANIFEST_NAME}: patches 为空，标记 complete 的会话至少需要一次尝试")
+
+    ordered = sorted(recipe["patterns"], key=lambda p: p["display_order"])
+    cycle = [p["pattern_id"] for p in ordered]
     recipe_hash = recipe["recipe_hash"]
     device_hash = device["device_config_hash"]
     stream_w = device["camera"]["stream"]["width_px"]
     stream_h = device["camera"]["stream"]["height_px"]
 
     all_attempts: list[dict[str, Any]] = []
-    seen_attempt_paths: set[str] = set()
+    referenced: set[str] = set()
     for p, patch in enumerate(patches):
         patch_where = f"{SESSION_MANIFEST_NAME}: patches[{p}]"
         if not isinstance(patch, dict):
             raise ContractError(f"{patch_where}: 必须是对象")
-        patch_id = patch.get("patch_id")
-        if not isinstance(patch_id, str) or not patch_id or "/" in patch_id:
-            raise ContractError(f"{patch_where}: patch_id 必须是不含 / 的非空字符串")
+        patch_id = _path_segment(patch, "patch_id", patch_where)
         attempts = patch.get("attempts")
         if not isinstance(attempts, list) or not attempts:
             raise ContractError(f"{patch_where}: attempts 必须是非空数组")
@@ -626,17 +631,23 @@ def _validate_patches(
             att_where = f"{patch_where}: attempts[{a}]"
             if not isinstance(att_ref, dict):
                 raise ContractError(f"{att_where}: 必须是对象")
-            attempt_id = att_ref.get("attempt_id")
-            if not isinstance(attempt_id, str) or not attempt_id or "/" in attempt_id:
-                raise ContractError(f"{att_where}: attempt_id 必须是不含 / 的非空字符串")
+            attempt_id = _path_segment(att_ref, "attempt_id", att_where)
             aj_path = attempt_json_path(patch_id, attempt_id)
-            if aj_path in seen_attempt_paths:
-                raise ContractError(f"{att_where}: 重复的 attempt 路径 {aj_path}")
-            seen_attempt_paths.add(aj_path)
             if att_ref.get("path") != aj_path:
                 raise ContractError(f"{att_where}: path 必须是 {aj_path!r}")
+            if aj_path in referenced:
+                raise ContractError(f"{att_where}: 重复的 attempt 路径 {aj_path}")
+            referenced.add(aj_path)
 
+            indexed = check_enum(att_ref.get("capture_status"), CAPTURE_STATUSES, "capture_status", att_where)
             attempt = _load_json(_require_entry(entries, aj_path), aj_path)
+            if not isinstance(attempt, dict):
+                raise ContractError(f"{aj_path}: 根节点必须是对象")
+            status = check_enum(attempt.get("capture_status"), CAPTURE_STATUSES, "capture_status", aj_path)
+            if complete and status != "complete":
+                raise ContractError(f"{aj_path}: 会话标记 complete，但该尝试状态为 {status!r}，未完整落盘")
+            if indexed != status:
+                raise ContractError(f"{att_where}: capture_status={indexed} 与 {aj_path} 的 capture_status={status} 不一致")
             attempt["_patch_id"] = patch_id
             attempt["_path"] = aj_path
             _validate_attempt(
@@ -647,14 +658,18 @@ def _validate_patches(
                 recipe_hash,
                 calibration_id,
                 device_hash,
-                expected_sequence,
+                cycle,
+                recipe["repeats"],
                 stream_w,
                 stream_h,
+                referenced=referenced,
                 diagnostic=session.get("support_status") == "diagnostic",
             )
             all_attempts.append(attempt)
 
-    _check_no_stray_patch_files(session, entries, seen_attempt_paths)
+    for path in entries:
+        if path.startswith(_PATCHES_PREFIX) and path not in referenced:
+            raise ContractError(f"{path}: patches/ 下的文件未被任何已登记尝试引用")
     return all_attempts
 
 
@@ -666,19 +681,18 @@ def _validate_attempt(
     recipe_hash: str,
     calibration_id: str | None,
     device_hash: str,
-    expected_sequence: list[str],
+    cycle: list[str],
+    repeats: int,
     stream_w: int,
     stream_h: int,
+    *,
+    referenced: set[str],
     diagnostic: bool,
 ) -> None:
-    aj_path = attempt_json_path(patch_id, attempt_id)
-    where = aj_path
-    if not isinstance(attempt, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
+    where = attempt["_path"]
     check_schema_version(attempt.get("schema_version"), where)
     if attempt.get("patch_id") != patch_id or attempt.get("attempt_id") != attempt_id:
         raise ContractError(f"{where}: patch_id/attempt_id 与所在路径不一致")
-    check_enum(attempt.get("capture_status"), CAPTURE_STATUSES, "capture_status", where)
 
     # 绑定校验：recipe_hash / calibration_id / device_config_hash（标定与配置不匹配在此报错）
     if attempt.get("recipe_hash") != recipe_hash:
@@ -697,10 +711,13 @@ def _validate_attempt(
             f"{where}: attempt 绑定的 device_config_hash 与设备配置不一致（标定/配置不匹配）"
         )
 
-    expected_field = attempt.get("expected_frames")
-    if not isinstance(expected_field, list) or not expected_field:
+    expected_sequence = attempt.get("expected_frames")
+    if not isinstance(expected_sequence, list) or not expected_sequence:
         raise ContractError(f"{where}: expected_frames 必须是非空数组")
-    if list(expected_field) != expected_sequence:
+    # 先核对实际记录数，避免仅根据配方声明的次数成倍分配内存。
+    if len(expected_sequence) != len(cycle) * repeats or any(
+        pid != cycle[i % len(cycle)] for i, pid in enumerate(expected_sequence)
+    ):
         raise ContractError(
             f"{where}: expected_frames 与配方图案序列不一致（配置不匹配）；"
             "expected_frames 必须按 display_order 排列并乘以 repeats"
@@ -710,11 +727,18 @@ def _validate_attempt(
     if not isinstance(frames, list) or not frames:
         raise ContractError(f"{where}: frames 必须是非空数组")
 
-    actual = [f.get("pattern_id") for f in frames if isinstance(f, dict)]
+    actual = []
+    for i, frame in enumerate(frames):
+        if not isinstance(frame, dict) or not is_pattern_id(frame.get("pattern_id")):
+            raise ContractError(f"{where}: frames[{i}]: 缺少合法的 pattern_id")
+        actual.append(frame["pattern_id"])
     if actual != expected_sequence:
-        missing = [pid for pid in expected_sequence if pid not in actual]
-        extra = [pid for pid in actual if pid not in expected_sequence]
-        duplicates = sorted({pid for pid in actual if actual.count(pid) > 1})
+        counts: dict[str, int] = {}
+        for pid in actual:
+            counts[pid] = counts.get(pid, 0) + 1
+        missing = [pid for pid in cycle if counts.get(pid, 0) < repeats]
+        extra = sorted(counts.keys() - set(cycle))
+        duplicates = [pid for pid in cycle if counts.get(pid, 0) > repeats]
         details = []
         if missing:
             details.append(f"缺少图案帧 {missing[:3]}{' 等' if len(missing) > 3 else ''}")
@@ -728,18 +752,15 @@ def _validate_attempt(
         )
 
     base_dir = f"patches/{patch_id}/attempts/{attempt_id}"
+    previous = ""
     for i, frame in enumerate(frames):
         frame_where = f"{where}: frames[{i}]"
-        if not isinstance(frame, dict):
-            raise ContractError(f"{frame_where}: 必须是对象")
-        if frame.get("frame_index") != i:
+        if type(frame.get("frame_index")) is not int or frame["frame_index"] != i:
             raise ContractError(
                 f"{frame_where}: frame_index={frame.get('frame_index')!r} 与数组下标 {i} 不一致（帧序号必须连续）"
             )
-        if not is_pattern_id(frame.get("pattern_id")):
-            raise ContractError(f"{frame_where}: pattern_id 不是合法图案 ID")
         rel = frame.get("file")
-        if not isinstance(rel, str) or not _FRAME_FILE_PATTERN.match(rel):
+        if not isinstance(rel, str) or not _FRAME_FILE_PATTERN.fullmatch(rel):
             raise ContractError(f"{frame_where}: file={rel!r} 必须形如 'frames/<名称>'（位于本 attempt 目录内）")
         fmt = check_enum(frame.get("format"), FRAME_FORMATS, "format", frame_where)
         w = check_positive_int(frame.get("width_px"), "width_px", frame_where)
@@ -749,6 +770,9 @@ def _validate_attempt(
                 f"{frame_where}: 帧尺寸 {w}x{h} 与设备流配置 {stream_w}x{stream_h} 不一致（配置不匹配）"
             )
         frame_path = f"{base_dir}/{rel}"
+        if frame_path in referenced:
+            raise ContractError(f"{frame_where}: 重复引用原始文件 {rel!r}")
+        referenced.add(frame_path)
         if frame_path not in entries:
             raise ContractError(f"{frame_where}: 帧文件 {frame_path} 不在包内（缺帧）")
         data = entries[frame_path]
@@ -756,7 +780,11 @@ def _validate_attempt(
             raise ContractError(
                 f"{frame_path}: raw8 帧数据字节数 {len(data)} 与 {w}x{h}={w * h} 不一致"
             )
-        check_ns_timestamp(frame.get("sensor_timestamp_ns"), "sensor_timestamp_ns", frame_where)
+        timestamp = check_ns_timestamp(frame.get("sensor_timestamp_ns"), "sensor_timestamp_ns", frame_where)
+        # 无前导零的十进制字符串可按位数、字典序精确比较，时钟只在本次尝试内比较。
+        if (len(timestamp), timestamp) <= (len(previous), previous):
+            raise ContractError(f"{frame_where}: sensor_timestamp_ns 必须严格递增（本次尝试内）")
+        previous = timestamp
         if not (diagnostic and "exposure_time_ns" in frame and frame["exposure_time_ns"] is None):
             check_ns_timestamp(frame.get("exposure_time_ns"), "exposure_time_ns", frame_where)
         check_timestamp_source(frame.get("timestamp_source"), "timestamp_source", frame_where)
@@ -765,6 +793,7 @@ def _validate_attempt(
     if not isinstance(obs_ref, dict) or obs_ref.get("path") != "observations.json":
         raise ContractError(f"{where}: observations.path 必须是 'observations.json'（本 attempt 目录内）")
     obs_path = observations_json_path(patch_id, attempt_id)
+    referenced.add(obs_path)
     observations = _load_json(_require_entry(entries, obs_path), obs_path)
     _validate_observations(observations, obs_path)
 
@@ -814,35 +843,6 @@ def _validate_observations(observations: dict[str, Any], where: str) -> None:
                 raise ContractError(
                     f"{where}: preliminary_pose.T_L_C 的 from_frame/to_frame 必须分别是 'L'/'C'"
                 )
-
-
-def _validate_session_completion(session: dict[str, Any], attempts: list[dict[str, Any]]) -> None:
-    if session.get("capture_status") != "complete":
-        return
-    for attempt in attempts:
-        status = attempt.get("capture_status")
-        if status != "complete":
-            raise ContractError(
-                f"{attempt['_path']}: 会话标记 complete，但该尝试状态为 {status!r}；"
-                "未完整落盘的组不得标为 complete（实施方案 §8.3）"
-            )
-
-
-def _check_no_stray_patch_files(
-    session: dict[str, Any], entries: dict[str, bytes], known_attempt_paths: set[str]
-) -> None:
-    for entry in session["files"]:
-        path = entry["path"]
-        if not path.startswith(_PATCHES_PREFIX):
-            continue
-        if not _ATTEMPT_FILE_PATTERN.match(path):
-            raise ContractError(
-                f"{path}: patches/ 下的路径必须是 attempt.json、observations.json 或 frames/<文件>；"
-                "存在无法归属任何 attempt 的文件"
-            )
-    for aj_path in known_attempt_paths:
-        if aj_path not in entries:
-            raise ContractError(f"{aj_path}: 会话登记的 attempt 缺少 attempt.json（缺帧/缺文件）")
 
 
 def _check_vector3(value: object, where: str) -> None:

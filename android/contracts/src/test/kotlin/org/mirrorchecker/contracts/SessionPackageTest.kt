@@ -1,11 +1,13 @@
 package org.mirrorchecker.contracts
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -48,20 +50,14 @@ class SessionPackageTest {
         }
         if (fixManifest && entries.containsKey("session.json")) {
             val session = Json.parseToJsonElement(entries.getValue("session.json").decodeToString()) as JsonObject
-            val kept = session["files"]!!.let { files ->
-                val list = (files as kotlinx.serialization.json.JsonArray).mapNotNull { element ->
-                    val entry = element as JsonObject
-                    val path = (entry["path"] as JsonPrimitive).content
-                    val content = entries[path] ?: return@mapNotNull null
-                    buildJsonObject {
-                        put("path", path)
-                        put("sha256", JsonUtil.sha256Hex(content))
-                        put("size_bytes", content.size)
-                    }
+            val files = entries.filterKeys { it != "session.json" }.map { (path, content) ->
+                buildJsonObject {
+                    put("path", path)
+                    put("sha256", JsonUtil.sha256Hex(content))
+                    put("size_bytes", content.size)
                 }
-                kotlinx.serialization.json.JsonArray(list)
             }
-            val updated = JsonObject((session.toMutableMap()).apply { put("files", kept) })
+            val updated = withObject(session, "files", JsonArray(files))
             entries["session.json"] = prettyJson(updated).encodeToByteArray()
         }
         val temp = File.createTempFile("tampered", ".zip").apply { deleteOnExit() }
@@ -114,6 +110,187 @@ class SessionPackageTest {
         assertEquals(1, pkg.attemptCount)
         assertEquals(18, pkg.totalFrames)
         assertTrue(pkg.manifestFileCount > 0)
+    }
+
+    private val attemptDir = "patches/P0001/attempts/A001"
+    private val attemptPath = "$attemptDir/attempt.json"
+
+    private fun editIndex(
+        sessionStatus: String = "complete",
+        refs: (JsonObject) -> List<JsonObject>,
+    ) = editSessionJson { session ->
+        val patch = (session["patches"] as JsonArray).single() as JsonObject
+        val ref = (patch["attempts"] as JsonArray).single() as JsonObject
+        val changed = withObject(patch, "attempts", JsonArray(refs(ref)))
+        val updated = withObject(session, "patches", JsonArray(listOf(changed)))
+        withObject(updated, "capture_status", JsonPrimitive(sessionStatus))
+    }
+
+    private fun editFrames(change: (Int, JsonObject) -> JsonObject) = editJson(attemptPath) { attempt ->
+        val frames = attempt["frames"] as JsonArray
+        withObject(attempt, "frames", JsonArray(frames.mapIndexed { i, frame -> change(i, frame as JsonObject) }))
+    }
+
+    private fun rejects(changes: Map<String, ByteArray?>, vararg details: String) {
+        rewritten(changes) { file ->
+            val error = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+            for (detail in details) assertTrue(error.message, error.message!!.contains(detail))
+        }
+    }
+
+    @Test
+    fun `校验帧与期望图案时不得将数字强转成字符串`() {
+        val label = JsonPrimitive("1")
+        val number = JsonPrimitive(1)
+        fun first(array: JsonArray, value: JsonPrimitive): JsonArray {
+            val item = withObject(array.first() as JsonObject, "pattern_id", value)
+            return JsonArray(listOf(item) + array.drop(1))
+        }
+        val data = readEntries(fixtureFile()).getValue("recipe.json")
+        val original = Json.parseToJsonElement(data.decodeToString()) as JsonObject
+        val recipe = withObject(original, "patterns", first(original["patterns"] as JsonArray, label))
+        val binding = JsonPrimitive(JsonUtil.canonicalSha256Excluding(recipe, "recipe_hash"))
+        fun capture(expected: JsonPrimitive, actual: JsonPrimitive) = mapOf(
+            "recipe.json" to withObject(recipe, "recipe_hash", binding).toString().encodeToByteArray(),
+            "session.json" to editSessionJson {
+                withObject(it, "recipe", withObject(it["recipe"] as JsonObject, "recipe_hash", binding))
+            },
+            attemptPath to editJson(attemptPath) {
+                val frames = first(it["frames"] as JsonArray, actual)
+                val ids = JsonArray(listOf(expected) + (it["expected_frames"] as JsonArray).drop(1))
+                JsonObject(it + mapOf("recipe_hash" to binding, "frames" to frames, "expected_frames" to ids))
+            },
+        )
+        rewritten(capture(label, label)) { assertEquals(18, SessionPackage.open(it).totalFrames) }
+        rejects(capture(number, label), "expected_frames")
+        rejects(capture(label, number), "frames[0]", "pattern_id")
+    }
+
+    @Test
+    fun `原始帧字节数按准确宽高乘积核验`() {
+        // 67,108,912 × 64 比实际样例多 2^32 字节，32 位相乘会误收。
+        fun resize(obj: JsonObject) = JsonObject(obj + mapOf(
+            "width_px" to JsonPrimitive(67_108_912), "height_px" to JsonPrimitive(64),
+        ))
+        val device = editJson("device.json") {
+            val camera = it["camera"] as JsonObject
+            withObject(it, "camera", withObject(camera, "stream", resize(camera["stream"] as JsonObject)))
+        }
+        rejects(mapOf("device.json" to device, attemptPath to editFrames { _, f -> resize(f) }),
+            "frames/0000.bin", "4294970368")
+    }
+
+    @Test
+    fun `空会话仅允许未完成且无残留文件`() {
+        val removed = readEntries(fixtureFile()).keys.filter { it.startsWith("patches/") }.associateWith { null }
+        fun empty(status: String) = editSessionJson { session ->
+            val updated = withObject(session, "capture_status", JsonPrimitive(status))
+            withObject(updated, "patches", JsonArray(emptyList()))
+        }
+        rejects(removed + ("session.json" to empty("complete")), "session.json", "patches", "complete")
+        rejects(mapOf("session.json" to empty("aborted")), "patches/P0001/", "未被")
+        rewritten(removed + ("session.json" to empty("aborted"))) { file ->
+            val session = SessionPackage.open(file)
+            assertEquals("aborted", session.captureStatus)
+            assertEquals(0, session.attemptCount)
+            assertEquals(0, session.totalFrames)
+        }
+    }
+
+    @Test
+    fun `拒绝空尝试列表和重复登记`() {
+        rejects(mapOf("session.json" to editIndex("collecting") { emptyList() }), "patches[0]", "attempts", "非空")
+        rejects(mapOf("session.json" to editIndex { listOf(it, it) }), "attempts[1]", attemptPath, "重复")
+    }
+
+    @Test
+    fun `索引与正文均须声明合法采集状态`() {
+        val missing = editIndex { listOf(JsonObject(it - "capture_status")) }
+        rejects(mapOf("session.json" to missing), "attempts[0]", "capture_status")
+        for (invalid in listOf(JsonPrimitive("invalid"), JsonArray(emptyList()))) {
+            val index = editIndex { listOf(withObject(it, "capture_status", invalid)) }
+            rejects(mapOf("session.json" to index), "attempts[0]", "capture_status")
+            val body = editJson(attemptPath) { withObject(it, "capture_status", invalid) }
+            rejects(mapOf(attemptPath to body), attemptPath, "capture_status")
+        }
+    }
+
+    @Test
+    fun `状态冲突给出位置与恢复步骤，完整会话仍需完整尝试`() {
+        val index = editIndex { listOf(withObject(it, "capture_status", JsonPrimitive("aborted"))) }
+        rejects(
+            mapOf("session.json" to index), "attempts[0]", attemptPath, "capture_status", "aborted", "complete",
+            "保留原包", "重新导出", "整组重采", "拼帧",
+        )
+        val body = editJson(attemptPath) { withObject(it, "capture_status", JsonPrimitive("aborted")) }
+        rejects(mapOf(attemptPath to body), attemptPath, "会话标记 complete", "aborted")
+        rejects(mapOf("session.json" to index, attemptPath to body), attemptPath, "会话标记 complete", "aborted")
+    }
+
+    @Test
+    fun `中断与采集中记录仍可读取`() {
+        for (status in listOf("aborted", "collecting")) {
+            val index = editIndex(status) { listOf(withObject(it, "capture_status", JsonPrimitive(status))) }
+            val body = editJson(attemptPath) { withObject(it, "capture_status", JsonPrimitive(status)) }
+            rewritten(mapOf("session.json" to index, attemptPath to body)) { file ->
+                assertEquals(status, SessionPackage.open(file).captureStatus)
+            }
+        }
+    }
+
+    @Test
+    fun `拒绝伪路径和清单内未引用的尝试文件`() {
+        val alias = editIndex { listOf(withObject(it, "attempt_id", JsonPrimitive("../A001"))) }
+        rejects(mapOf("session.json" to alias), "attempts[0]", "attempt_id")
+        for (path in listOf("./patches/extra", "patches\\extra", "$attemptDir/frames/../extra")) {
+            rejects(mapOf(path to byteArrayOf(0)), "session.json", "files", path)
+        }
+        val orphan = "$attemptDir/frames/extra.bin"
+        rejects(mapOf(orphan to byteArrayOf(0)), orphan, "未被")
+    }
+
+    @Test
+    fun `帧号须为整数且不同帧不得复用同一文件`() {
+        val invalid = editFrames { i, frame -> if (i == 1) withObject(frame, "frame_index", JsonPrimitive(true)) else frame }
+        rejects(mapOf(attemptPath to invalid), "frames[1]", "frame_index")
+        val duplicate = editFrames { i, frame ->
+            if (i == 1) withObject(frame, "file", JsonPrimitive("frames/0000.bin")) else frame
+        }
+        rejects(mapOf(attemptPath to duplicate), attemptPath, "frames[1]", "frames/0000.bin", "重复")
+    }
+
+    @Test
+    fun `传感器时间戳不得相同或倒退`() {
+        for (next in listOf("10", "9")) {
+            val body = editFrames { i, frame ->
+                if (i < 2) withObject(frame, "sensor_timestamp_ns", JsonPrimitive(if (i == 0) "10" else next)) else frame
+            }
+            rejects(mapOf(attemptPath to body), attemptPath, "frames[1]", "sensor_timestamp_ns", "严格递增")
+        }
+    }
+
+    @Test
+    fun `独立尝试允许时间重置，UNKNOWN 超长时间戳与相同字节的独立帧`() {
+        val secondDir = "patches/P0001/attempts/A.002"
+        val entries = readEntries(fixtureFile())
+        val changes = entries.filterKeys { it.startsWith("$attemptDir/") }
+            .mapKeys { (path, _) -> path.replace(attemptDir, secondDir) }.toMutableMap()
+        changes["$secondDir/attempt.json"] = editJson(attemptPath) { withObject(it, "attempt_id", JsonPrimitive("A.002")) }
+        changes["session.json"] = editIndex { first ->
+            val second = withObject(first, "attempt_id", JsonPrimitive("A.002"))
+            listOf(first, withObject(second, "path", JsonPrimitive("$secondDir/attempt.json")))
+        }
+        changes["$attemptDir/frames/0001.bin"] = entries.getValue("$attemptDir/frames/0000.bin")
+        changes[attemptPath] = editFrames { i, frame ->
+            val timestamp = if (i == 0) "9".repeat(5000) else "1" + (i - 1).toString().padStart(5000, '0')
+            val updated = withObject(frame, "sensor_timestamp_ns", JsonPrimitive(timestamp))
+            withObject(updated, "timestamp_source", JsonPrimitive("UNKNOWN"))
+        }
+        rewritten(changes) { file ->
+            val session = SessionPackage.open(file)
+            assertEquals(2, session.attemptCount)
+            assertEquals(36, session.totalFrames)
+        }
     }
 
     @Test
