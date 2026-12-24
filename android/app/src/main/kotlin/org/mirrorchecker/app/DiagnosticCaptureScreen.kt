@@ -3,10 +3,8 @@ package org.mirrorchecker.app
 import android.Manifest
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraManager
-import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
-import android.provider.DocumentsContract
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -27,8 +25,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -46,7 +42,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -89,53 +84,18 @@ internal fun platformJson() = buildJsonObject {
 
 @Composable
 fun DiagnosticCaptureScreen(activity: MainActivity, onExit: () -> Unit) {
-    val scope = rememberCoroutineScope()
     val store = activity.diagnosticSessions
     var granted by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
     var cameras by remember { mutableStateOf<List<CaptureSelection>>(emptyList()) }
-    var completed by remember { mutableStateOf<List<DiagnosticSessionStore.Completed>>(emptyList()) }
+    val history = rememberSessionHistory(activity)
     var selection by remember { mutableStateOf<CaptureSelection?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
-    var exportId by rememberSaveable { mutableStateOf<String?>(null) }
-    var exporting by remember { mutableStateOf(false) }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         granted = it
         if (!it) message = "未授予相机权限，已完成组仍可导出。"
-    }
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        val id = exportId
-        exportId = null
-        if (uri != null && id != null) {
-            exporting = true
-            scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        val session = store.completed().single { it.id == id }
-                        exportSession(activity, store, session, uri)
-                    }
-                    message = "会话 ZIP 已保存。"
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    message = "导出失败：${error.message}。可重试，设备上的完整会话仍可用。"
-                } finally {
-                    exporting = false
-                }
-            }
-        }
-    }
-
-    LaunchedEffect(store) {
-        try {
-            completed = withContext(Dispatchers.IO) { store.completed() }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            message = "读取本地会话失败：${error.message}"
-        }
     }
     LaunchedEffect(granted) {
         if (granted) {
@@ -153,14 +113,14 @@ fun DiagnosticCaptureScreen(activity: MainActivity, onExit: () -> Unit) {
     val active = selection
     if (active != null) {
         FullscreenCapture(activity, store, active) { result, status ->
-            if (result != null) completed = listOf(result) + completed.filterNot { it.id == result.id }
+            if (result != null) history.refresh()
             message = status
             selection = null
         }
         return
     }
 
-    BackHandler(enabled = !exporting, onBack = onExit)
+    BackHandler { if (!history.busy) onExit() }
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -168,7 +128,7 @@ fun DiagnosticCaptureScreen(activity: MainActivity, onExit: () -> Unit) {
         item {
             Text("离线诊断采集", style = MaterialTheme.typography.titleLarge)
             Text("未标定 · 仅保存原始数据。固定设备后选择前摄开始。采集时按返回键或点按屏幕可取消。")
-            OutlinedButton(onClick = onExit, enabled = !exporting) { Text("返回探测") }
+            OutlinedButton(onClick = onExit, enabled = !history.busy) { Text("返回探测") }
         }
         message?.let { item { Text(it) } }
         if (!granted) {
@@ -177,40 +137,13 @@ fun DiagnosticCaptureScreen(activity: MainActivity, onExit: () -> Unit) {
             items(cameras, key = { it.camera.cameraId }) { camera ->
                 Button(
                     onClick = { selection = camera },
-                    enabled = !exporting && exportId == null,
+                    enabled = !history.busy,
                 ) {
                     Text("前摄 ${camera.camera.cameraId} · ${camera.stream.size.widthPx} × ${camera.stream.size.heightPx} · 开始采集")
                 }
             }
         }
-        item { Text("已完成的本地采集", style = MaterialTheme.typography.titleMedium) }
-        if (completed.isEmpty()) item { Text("暂无完成的采集组。") }
-        items(completed, key = { it.id }) { session ->
-            Text(session.createdUtc)
-            OutlinedButton(
-                onClick = {
-                    exportId = session.id
-                    export.launch(session.fileName)
-                },
-                enabled = !exporting && exportId == null,
-            ) { Text("导出 ZIP") }
-        }
-    }
-}
-
-internal fun exportSession(
-    activity: MainActivity,
-    store: DiagnosticSessionStore,
-    session: DiagnosticSessionStore.Completed,
-    destination: Uri,
-) {
-    val resolver = activity.contentResolver
-    try {
-        val output = resolver.openOutputStream(destination, "wt") ?: error("系统文件提供方无法打开目标")
-        output.use { store.writeZip(session, it) }
-    } catch (error: Exception) {
-        runCatching { DocumentsContract.deleteDocument(resolver, destination) }
-        throw error
+        sessionHistory(history)
     }
 }
 
