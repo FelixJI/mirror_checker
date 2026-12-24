@@ -442,11 +442,14 @@ class GeometryImportTests(TempCase):
 
 class FailurePathTests(TempCase):
     def test_complete_session_and_indexed_attempt_required(self):
-        for change in (
-            lambda s: s.update(capture_status="aborted"),
-            lambda s: s["patches"][0]["attempts"][0].update(capture_status="collecting"),
-        ):
-            self.assertIn("完整会话", self.build_expect(_rewrite_full(fixture_bytes(), {}, session_patch=change)))
+        self.assertIn("完整会话", self.build_expect(
+            _rewrite_full(fixture_bytes(), {}, session_patch=lambda s: s.update(capture_status="aborted"))
+        ))
+        # 读包也会拦截索引冲突。独立覆盖已打开后的内存改动，确保标定前置检查不退化。
+        package = SessionPackage.open(FIXTURE)
+        package.session["patches"][0]["attempts"][0]["capture_status"] = "collecting"
+        with self.assertRaisesRegex(ContractError, "完整会话"):
+            cal.build_profile(package, measurement_doc())
 
     def test_calibration_rejects_reused_raw_path_or_non_increasing_sensor_time(self):
         session = gray_session([0, 128, 255])
@@ -460,7 +463,13 @@ class FailurePathTests(TempCase):
                 else:
                     second["sensor_timestamp_ns"] = str(int(first["sensor_timestamp_ns"]) - (fault == "reverse"))
                 data = _rewrite_full(session, {name: _dumps(attempt)})
-                self.assertIn(message, self.build_expect(data))
+                path = _write(data, self.tmp / "conflict.zip")
+                with self.assertRaisesRegex(ContractError, message):
+                    SessionPackage.open(path)
+                package = SessionPackage.open(_write(session, self.tmp / "source.zip"))
+                package.attempts[0]["frames"] = attempt["frames"]
+                with self.assertRaisesRegex(ContractError, message):
+                    cal.build_profile(package, measurement_doc())
 
     def test_gamma_uses_recorded_device_and_camera_results(self):
         levels = [0, 32, 64, 128, 192, 255]

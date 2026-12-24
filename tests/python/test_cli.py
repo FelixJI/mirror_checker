@@ -1,5 +1,6 @@
 """mirror_cli 命令行行为测试（通过子进程调用真实入口）。"""
 
+import json
 import os
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from .util import FIXTURE, fixture_bytes, rewrite
+from .util import FIXTURE, fixture_bytes, read_entries, rewrite
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -44,6 +45,19 @@ class CliTests(unittest.TestCase):
             result = _run(["validate", str(bad)])
         self.assertEqual(result.returncode, 1)
         self.assertIn("契约校验失败", result.stderr)
+
+    def test_conflicting_capture_cannot_export_success_and_suggests_recovery(self):
+        data = fixture_bytes()
+        session = json.loads(read_entries(data)["session.json"])
+        session["patches"][0]["attempts"][0]["capture_status"] = "aborted"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "conflict.zip"
+            path.write_bytes(rewrite(data, {"session.json": json.dumps(session).encode()}))
+            for command in (["validate", str(path)], ["solve", str(path), "--output", tmp]):
+                result = _run(command)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertRegex(result.stderr, r"attempts\[0\].*capture_status.*重新导出.*整组重采")
+            self.assertFalse(list(Path(tmp).glob("*/report.zip")))
 
     def test_validate_missing_file_fails(self):
         result = _run(["validate", str(REPO_ROOT / "no" / "such.zip")])

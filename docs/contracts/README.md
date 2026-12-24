@@ -23,7 +23,8 @@ experiment.json                                人工操作记录
 - `session.json` 的 `files` 数组登记**除自身外**的每一个文件：相对路径、
   SHA-256、字节数。清单与 ZIP 条目必须精确一致：清单里的文件不存在（缺文件/缺帧）、
   包内存在未登记文件、大小或哈希不一致，都是明确报错。
-- 包内路径一律 POSIX 分隔、无 `..`、无目录条目。
+- 包内路径只用 ASCII 字母、数字、下划线、点、连字符和 POSIX 分隔符 `/`，首字符为字母、数字或下划线。禁止空段、`.`、`..` 和目录条目。补丁号、尝试号和标定索引中的 `file` 各占一个路径段。首字符限制适用于完整包路径，`calibration/-camera.json` 和 `calibration/.camera.json` 等单文件名仍可使用。
+- 清单和文件内容一致仍不足以证明整组完整。`patches/` 下每个文件都要能追溯到已登记的尝试，每条原始帧文件路径只能由一帧引用。两份文件的像素相同本身不能证明混帧。
 - `provenance` 字段区分 `synthetic`（合成数据，仅用于契约与回归）与
   `device`（真机采集）。合成包必须在各文件内显式标注。
 
@@ -95,9 +96,19 @@ experiment.json                                人工操作记录
 | 求解状态 | `queued` / `running` / `succeeded` / `failed` / `cancelled` |
 | 结果支持状态 | `diagnostic` / `local_validated` / `global_validated` |
 
-- 会话标记 `complete` 时，所有尝试必须 `complete` 且帧序列完整；
-  未完整落盘的组不得标为 `complete`。
-- 中止后重采创建新 `attempt_id`；不得从两次尝试拼凑相移序列。
+- 会话标记 `complete` 时至少有一次尝试，所有尝试也必须 `complete` 且帧序列完整。每个补丁的尝试数组非空，同一路径只登记一次。`session.json` 中的尝试状态必须与对应 `attempt.json` 相同。
+- `collecting`、`aborted` 的记录仍可检查。未登记任何尝试时，`patches` 应为空，包内不能留有未引用的尝试文件。已登记的尝试仍需符合原有帧序列约束。未完成会话不能用于标定。
+- 同一次尝试的 `sensor_timestamp_ns` 按帧序严格递增。即使配方要求重复某个图案，也应有独立文件和新的时间戳。尝试之间不比较时间。`UNKNOWN` 允许核对同一传感器的组内顺序，不能据此推断与屏幕、IMU 的时钟已同步。
+
+### 收到异常包怎么办
+
+在仓库根目录设置 `PYTHONPATH=python` 后运行 `python -m mirror_cli validate 会话.zip`。记录报错中的尝试路径与帧下标，`frames[1]` 表示该组的第二帧。
+
+| 看到的结果 | 接下来做什么 |
+| --- | --- |
+| 缺文件、索引与正文冲突、文件重复或时间顺序异常 | 保留原 ZIP，先从原设备重新导出同一次记录，再传到电脑检查。若源记录仍冲突，新建尝试并整组重采。不要手改清单或从两次采集中拼帧。 |
+| `collecting` 或 `aborted` | 查找同一位置已完整保存的尝试。仍在采集时等待保存完成，中止且没有完整副本时整组重采。 |
+| `complete` 且校验通过 | 仅证明文件、引用和记录顺序满足契约。继续[检查诊断帧](../human/h03-diagnostic-apk.md)，尤其是亮暗、混帧和稳定性。不能据此认定画面合格或镜面达到定量资格。 |
 
 显式标记为 `support_status=diagnostic` 的会话可独立登记下列缺项：
 
@@ -120,6 +131,7 @@ experiment.json                                人工操作记录
 - `recipe_hash` = `recipe.json` 中除 `recipe_hash` 外全部内容的规范 JSON SHA-256；
 - attempt 的绑定值必须与会话级引用一致，配方声明的适用标定/设备配置也必须
   与本次一致。任何不一致都归类为**标定/配置不匹配**并明确报错。
+- 图案 ID 必须是完整的合法字符串，如 `"1"`，不能用数字 `1` 代替。
 - `expected_frames` 必须等于配方图案按 `display_order` 排列并乘以 `repeats`
   的序列；实际 `frames` 与之逐项一致（缺帧、多余、重复、乱序都报错）。
 - `raw8` 帧数据字节数必须等于 `width_px * height_px`，且帧尺寸与设备流

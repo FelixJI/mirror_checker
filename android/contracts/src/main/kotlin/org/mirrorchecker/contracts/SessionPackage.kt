@@ -31,6 +31,9 @@ class SessionPackage private constructor(
     val manifestFileCount: Int = session.requireArray("files", Contracts.SESSION_MANIFEST_NAME).size
 
     companion object {
+        private const val RECOVERY = "请保留原包，重新导出同次记录。若源记录仍冲突，请新建尝试整组重采，不要拼帧。"
+        private val pathSegment = Regex("[A-Za-z0-9._-]+")
+
         fun open(file: File): SessionPackage {
             val entries = readZipEntries(file)
             val sessionBytes = entries[Contracts.SESSION_MANIFEST_NAME]
@@ -85,20 +88,22 @@ class SessionPackage private constructor(
             validateLayout(session, entries)
             validateExperiment(entries)
 
-            val expectedSequence = expectedPatternSequence(recipe)
             val stream = device.requireObject("camera", Contracts.DEVICE_PATH)
                 .requireObject("stream", "device.json: camera")
             val streamW = stream.requirePositiveInt("width_px", "device.json: camera.stream")
             val streamH = stream.requirePositiveInt("height_px", "device.json: camera.stream")
-            val attempts = validatePatches(
-                session, entries, recipe, calibrationId, device,
-                expectedSequence, streamW, streamH,
-            )
-            validateCompletion(session, attempts)
-
-            val totalFrames = attempts.sumOf { it.second.requireArray("frames", it.first).size }
-            return ValidationResult(attempts.size, totalFrames)
+            return try {
+                validatePatches(
+                    session, entries, recipe, calibrationId, device,
+                    streamW, streamH,
+                )
+            } catch (error: ContractException) {
+                throw ContractException("${error.message}。$RECOVERY").apply { initCause(error) }
+            }
         }
+
+        private fun captureStatus(obj: JsonObject, where: String): String =
+            Contracts.checkEnum(obj.requireString("capture_status", where), Contracts.CAPTURE_STATUSES, "capture_status", where)
 
         private fun validateHeader(session: JsonObject) {
             val where = Contracts.SESSION_MANIFEST_NAME
@@ -109,7 +114,7 @@ class SessionPackage private constructor(
                 )
             }
             Contracts.checkEnum(session["provenance"]?.jsonPrimitive?.contentOrNull, Contracts.PROVENANCES, "provenance", where)
-            Contracts.checkEnum(session["capture_status"]?.jsonPrimitive?.contentOrNull, Contracts.CAPTURE_STATUSES, "capture_status", where)
+            captureStatus(session, where)
             Contracts.checkEnum(session["transfer_status"]?.jsonPrimitive?.contentOrNull, Contracts.TRANSFER_STATUSES, "transfer_status", where)
 
             if (session.containsKey("support_status")) {
@@ -143,6 +148,17 @@ class SessionPackage private constructor(
             }
         }
 
+        private fun validSegment(value: String): Boolean =
+            value != "." && value != ".." && pathSegment.matches(value)
+
+        private fun requireSegment(obj: JsonObject, key: String, where: String): String {
+            val value = obj.requireString(key, where)
+            if (!validSegment(value)) {
+                throw ContractException("$where: $key=$value 必须是合法的单个路径段")
+            }
+            return value
+        }
+
         private fun validateManifest(session: JsonObject, entries: Map<String, ByteArray>) {
             val where = "${Contracts.SESSION_MANIFEST_NAME}: files"
             val files = session.requireArray("files", Contracts.SESSION_MANIFEST_NAME)
@@ -152,6 +168,9 @@ class SessionPackage private constructor(
                 val entry = element as? JsonObject
                     ?: throw ContractException("$entryWhere: 必须是对象")
                 val path = entry.requireString("path", entryWhere)
+                if (path.first() == '.' || path.first() == '-' || !path.split('/').all(::validSegment)) {
+                    throw ContractException("$entryWhere: path=$path 必须是规范的包内相对路径。$RECOVERY")
+                }
                 if (path == Contracts.SESSION_MANIFEST_NAME) {
                     throw ContractException("$entryWhere: 清单不得登记 ${Contracts.SESSION_MANIFEST_NAME} 自身")
                 }
@@ -333,13 +352,12 @@ class SessionPackage private constructor(
             return recipe
         }
 
-        private fun expectedPatternSequence(recipe: JsonObject): List<String> {
+        private fun patternCycle(recipe: JsonObject): List<String> {
             val patterns = recipe.requireArray("patterns", Contracts.RECIPE_PATH)
             val ordered = patterns
                 .map { it as JsonObject }
                 .sortedBy { it.requireInt("display_order", Contracts.RECIPE_PATH) }
-            val repeats = recipe.requireInt("repeats", Contracts.RECIPE_PATH)
-            return List(repeats) { ordered.map { it.requireString("pattern_id", Contracts.RECIPE_PATH) } }.flatten()
+            return ordered.map { it.requireString("pattern_id", Contracts.RECIPE_PATH) }
         }
 
         private fun validateCalibration(
@@ -368,7 +386,7 @@ class SessionPackage private constructor(
                 val itemWhere = "${Contracts.CALIBRATION_INDEX_PATH}: items[$i]"
                 val item = element as? JsonObject
                     ?: throw ContractException("$itemWhere: 必须是对象")
-                val file = item.requireString("file", itemWhere)
+                val file = requireSegment(item, "file", itemWhere)
                 val itemPath = "calibration/$file"
                 if (itemPath !in entries) {
                     throw ContractException("$itemWhere: 标定条目文件 $itemPath 不在包内")
@@ -445,75 +463,98 @@ class SessionPackage private constructor(
             experiment.requireArray("entries", Contracts.EXPERIMENT_PATH)
         }
 
-        /** 返回 (attempt 路径, attempt 对象) 列表。 */
         private fun validatePatches(
             session: JsonObject,
             entries: Map<String, ByteArray>,
             recipe: JsonObject,
             calibrationId: String?,
             device: JsonObject,
-            expectedSequence: List<String>,
             streamW: Int,
             streamH: Int,
-        ): List<Pair<String, JsonObject>> {
+        ): ValidationResult {
+            val cycle = patternCycle(recipe)
+            val repeats = recipe.requireInt("repeats", Contracts.RECIPE_PATH)
             val recipeHash = recipe.requireString("recipe_hash", Contracts.RECIPE_PATH)
             val deviceHash = device.requireString("device_config_hash", Contracts.DEVICE_PATH)
             val patches = session.requireArray("patches", Contracts.SESSION_MANIFEST_NAME)
-            val attempts = ArrayList<Pair<String, JsonObject>>()
+            val complete = session["capture_status"] == JsonPrimitive("complete")
+            if (complete && patches.isEmpty()) {
+                throw ContractException("session.json: patches 为空，标记 complete 的会话至少需要一次尝试")
+            }
+            val referenced = HashSet<String>()
+            var attemptCount = 0
+            var totalFrames = 0
             for ((p, element) in patches.withIndex()) {
                 val patchWhere = "${Contracts.SESSION_MANIFEST_NAME}: patches[$p]"
                 val patch = element as? JsonObject
                     ?: throw ContractException("$patchWhere: 必须是对象")
-                val patchId = patch.requireString("patch_id", patchWhere)
+                val patchId = requireSegment(patch, "patch_id", patchWhere)
                 val attRefs = patch.requireArray("attempts", patchWhere)
+                if (attRefs.isEmpty()) {
+                    throw ContractException("$patchWhere: attempts 必须是非空数组")
+                }
                 for ((a, attElement) in attRefs.withIndex()) {
                     val attWhere = "$patchWhere: attempts[$a]"
                     val attRef = attElement as? JsonObject
                         ?: throw ContractException("$attWhere: 必须是对象")
-                    val attemptId = attRef.requireString("attempt_id", attWhere)
+                    val attemptId = requireSegment(attRef, "attempt_id", attWhere)
                     val ajPath = "patches/$patchId/attempts/$attemptId/attempt.json"
                     if (attRef.requireString("path", attWhere) != ajPath) {
                         throw ContractException("$attWhere: path 必须是 '$ajPath'")
                     }
+                    if (!referenced.add(ajPath)) {
+                        throw ContractException("$attWhere: 重复登记尝试 $ajPath")
+                    }
+                    val indexedStatus = captureStatus(attRef, attWhere)
                     val attempt = parseJson(requireEntry(entries, ajPath), ajPath)
-                    validateAttempt(
-                        attempt, ajPath, entries, patchId, attemptId,
-                        recipeHash, calibrationId, deviceHash, expectedSequence, streamW, streamH,
+                    val status = captureStatus(attempt, ajPath)
+                    if (complete && status != "complete") {
+                        throw ContractException(
+                            "$ajPath: 会话标记 complete，但该尝试状态为 $status；未完整落盘的组不得标为 complete"
+                        )
+                    }
+                    if (indexedStatus != status) {
+                        throw ContractException(
+                            "$attWhere: capture_status=$indexedStatus 与 $ajPath 的 capture_status=$status 不一致"
+                        )
+                    }
+                    totalFrames += validateAttempt(
+                        attempt, ajPath, entries, referenced, patchId, attemptId,
+                        recipeHash, calibrationId, deviceHash, cycle, repeats, streamW, streamH,
                         diagnostic = session["support_status"] == JsonPrimitive("diagnostic"),
                     )
-                    attempts.add(ajPath to attempt)
+                    attemptCount++
                 }
             }
-            return attempts
+            val orphan = entries.keys.firstOrNull { it.startsWith("patches/") && it !in referenced }
+            if (orphan != null) {
+                throw ContractException("$orphan: patches/ 下的文件未被任何已登记尝试引用")
+            }
+            return ValidationResult(attemptCount, totalFrames)
         }
 
         private fun validateAttempt(
             attempt: JsonObject,
             ajPath: String,
             entries: Map<String, ByteArray>,
+            referenced: MutableSet<String>,
             patchId: String,
             attemptId: String,
             recipeHash: String,
             calibrationId: String?,
             deviceHash: String,
-            expectedSequence: List<String>,
+            cycle: List<String>,
+            repeats: Int,
             streamW: Int,
             streamH: Int,
             diagnostic: Boolean,
-        ) {
+        ): Int {
             Contracts.checkSchemaVersion(attempt, ajPath)
             if (attempt.requireString("patch_id", ajPath) != patchId ||
                 attempt.requireString("attempt_id", ajPath) != attemptId
             ) {
                 throw ContractException("$ajPath: patch_id/attempt_id 与所在路径不一致")
             }
-            Contracts.checkEnum(
-                attempt["capture_status"]?.jsonPrimitive?.contentOrNull,
-                Contracts.CAPTURE_STATUSES,
-                "capture_status",
-                ajPath,
-            )
-
             if (attempt.requireString("recipe_hash", ajPath) != recipeHash) {
                 throw ContractException("$ajPath: attempt 绑定的 recipe_hash 与会话配方不一致（标定/配置不匹配）")
             }
@@ -529,10 +570,14 @@ class SessionPackage private constructor(
                 throw ContractException("$ajPath: attempt 绑定的 device_config_hash 与设备配置不一致（标定/配置不匹配）")
             }
 
-            val expected = attempt.requireArray("expected_frames", ajPath).map {
-                (it as? JsonPrimitive)?.content ?: throw ContractException("$ajPath: expected_frames 项必须是字符串")
+            val expected = attempt.requireArray("expected_frames", ajPath).mapIndexed { i, id ->
+                (id as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    ?: throw ContractException("$ajPath: expected_frames[$i] 必须是字符串")
             }
-            if (expected != expectedSequence) {
+            // 仅按实际记录核对图案，不按外部声明的重复次数分配数组。
+            if (expected.size.toLong() != cycle.size.toLong() * repeats ||
+                expected.indices.any { expected[it] != cycle[it % cycle.size] }
+            ) {
                 throw ContractException("$ajPath: expected_frames 与配方图案序列不一致（配置不匹配）")
             }
 
@@ -540,21 +585,28 @@ class SessionPackage private constructor(
             if (frames.isEmpty()) {
                 throw ContractException("$ajPath: frames 必须是非空数组")
             }
-            val actual = frames.map { (it as? JsonObject)?.get("pattern_id")?.jsonPrimitive?.contentOrNull }
-            if (actual != expectedSequence) {
-                val missing = expectedSequence.filter { it !in actual }
-                val extra = actual.filterNotNull().filter { it !in expectedSequence }
+            val actual = frames.mapIndexed { i, element ->
+                val frame = element as? JsonObject ?: throw ContractException("$ajPath: frames[$i] 必须是对象")
+                frame.requireString("pattern_id", "$ajPath: frames[$i]")
+            }
+            if (actual != expected) {
+                val counts = actual.groupingBy { it }.eachCount()
+                val missing = cycle.filter { (counts[it] ?: 0) < repeats }
+                val extra = counts.keys - cycle.toSet()
+                val duplicates = cycle.filter { (counts[it] ?: 0) > repeats }
                 val details = buildList {
                     if (missing.isNotEmpty()) add("缺少图案帧 ${missing.take(3)}")
                     if (extra.isNotEmpty()) add("多余图案帧 ${extra.take(3)}")
+                    if (duplicates.isNotEmpty()) add("重复图案帧 ${duplicates.take(3)}")
                 }
                 throw ContractException(
                     "$ajPath: 帧序列与配方不一致（缺帧/乱序/重复）：${details.joinToString("；").ifEmpty { "顺序不匹配" }}；" +
-                        "期望 ${expectedSequence.size} 帧，实际 ${frames.size} 帧"
+                        "期望 ${expected.size} 帧，实际 ${frames.size} 帧"
                 )
             }
 
             val baseDir = "patches/$patchId/attempts/$attemptId"
+            var previousTimestamp: String? = null
             for ((i, element) in frames.withIndex()) {
                 val frameWhere = "$ajPath: frames[$i]"
                 val frame = element as? JsonObject
@@ -576,17 +628,25 @@ class SessionPackage private constructor(
                     throw ContractException("$frameWhere: 帧尺寸 ${w}x${h} 与设备流配置 ${streamW}x${streamH} 不一致（配置不匹配）")
                 }
                 val framePath = "$baseDir/$file"
+                if (!referenced.add(framePath)) {
+                    throw ContractException("$frameWhere: file=$file 重复引用同一原始帧文件")
+                }
                 val data = entries[framePath]
                     ?: throw ContractException("$frameWhere: 帧文件 $framePath 不在包内（缺帧）")
-                if (format == "raw8" && data.size != w * h) {
-                    throw ContractException("$framePath: raw8 帧数据字节数 ${data.size} 与 ${w}x${h}=${w * h} 不一致")
+                val pixels = w.toLong() * h
+                if (format == "raw8" && data.size.toLong() != pixels) {
+                    throw ContractException("$framePath: raw8 帧数据字节数 ${data.size} 与 ${w}x${h}=$pixels 不一致")
                 }
-                Contracts.checkNsTimestamp(frame["sensor_timestamp_ns"], "sensor_timestamp_ns", frameWhere)
+                val timestamp = Contracts.checkNsTimestamp(frame["sensor_timestamp_ns"], "sensor_timestamp_ns", frameWhere)
+                if (previousTimestamp != null && !isLater(timestamp, previousTimestamp)) {
+                    throw ContractException("$frameWhere: sensor_timestamp_ns 必须在本次尝试内严格递增")
+                }
+                previousTimestamp = timestamp
                 if (!diagnostic || frame["exposure_time_ns"] != JsonNull) {
                     Contracts.checkNsTimestamp(frame["exposure_time_ns"], "exposure_time_ns", frameWhere)
                 }
                 Contracts.checkEnum(
-                    frame["timestamp_source"]?.jsonPrimitive?.contentOrNull,
+                    frame.requireString("timestamp_source", frameWhere),
                     Contracts.TIMESTAMP_SOURCES,
                     "timestamp_source",
                     frameWhere,
@@ -597,9 +657,15 @@ class SessionPackage private constructor(
             if (obsRef.requireString("path", "$ajPath: observations") != "observations.json") {
                 throw ContractException("$ajPath: observations.path 必须是 'observations.json'（本 attempt 目录内）")
             }
-            val obsPath = "patches/$patchId/attempts/$attemptId/observations.json"
+            val obsPath = "$baseDir/observations.json"
+            referenced.add(obsPath)
             validateObservations(parseJson(requireEntry(entries, obsPath), obsPath), obsPath)
+            return frames.size
         }
+
+        // checkNsTimestamp 已排除前导零。先比位数，再按字典序比较，不限制时间戳精度。
+        private fun isLater(current: String, previous: String): Boolean =
+            if (current.length == previous.length) current > previous else current.length > previous.length
 
         private fun validateObservations(observations: JsonObject, where: String) {
             Contracts.checkSchemaVersion(observations, where)
@@ -636,18 +702,6 @@ class SessionPackage private constructor(
                     if (parsed.fromFrame != "L" || parsed.toFrame != "C") {
                         throw ContractException("$where: preliminary_pose.T_L_C 的 from_frame/to_frame 必须分别是 'L'/'C'")
                     }
-                }
-            }
-        }
-
-        private fun validateCompletion(session: JsonObject, attempts: List<Pair<String, JsonObject>>) {
-            if (session.requireString("capture_status", Contracts.SESSION_MANIFEST_NAME) != "complete") return
-            for ((path, attempt) in attempts) {
-                val status = attempt["capture_status"]?.jsonPrimitive?.contentOrNull
-                if (status != "complete") {
-                    throw ContractException(
-                        "$path: 会话标记 complete，但该尝试状态为 $status；未完整落盘的组不得标为 complete"
-                    )
                 }
             }
         }
