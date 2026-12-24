@@ -48,10 +48,17 @@ def report_summary(job, data):
                     and report["parameters"] == job["parameters"]):
                 kind, label = _result(report)
                 label.encode("utf-8")
-                return kind, label
+                # 列表只显示登记信息，不从尚未核对原包的报告中摘取判断或建议。
+                hint = None
+                if kind == "inspection_only":
+                    src = report["source"]
+                    if (src.get("capture_status") in ("collecting", "aborted", "complete")
+                            and all(type(src.get(k)) is int and 0 <= src[k] <= 4096 for k in ("attempts", "frames"))):
+                        hint = {k: src[k] for k in ("capture_status", "attempts", "frames")}
+                return kind, label, hint
         except (KeyError, TypeError, ValueError, RecursionError):
             pass
-    return None, None
+    return None, None, None
 
 
 def _angular_matrix(image, eye):
@@ -146,12 +153,18 @@ def archived_report(job_id, inputs, parameters, created, data):
         kind, _ = _result(report)
         if kind == "inspection_only":
             _text(report["reason"])
+            if "capture_review" not in report and any(
+                key in report["source"] for key in ("device_config_hash", "recipe_id", "device_id", "layout_id")
+            ):
+                raise ValueError("缺少原帧复核记录")
             source = report["source"]
             if any(source[key] != inputs[key] for key in ("recipe_hash", "calibration_id")):
                 raise ValueError("会话来源与任务不符")
             if any(type(source[key]) is not int or source[key] < 0 for key in ("patches", "attempts", "frames")):
                 raise ValueError("会话记录数无效")
         else:
+            if "capture_review" in report:
+                raise ValueError("模拟结果混入原帧复核")
             _check_observation(report["observation"], params, report["quality"])
         return report
     except (KeyError, TypeError, ValueError, ArithmeticError, RecursionError) as exc:
@@ -207,7 +220,11 @@ def _conditions(report):
         "fit": report.get("fit"), "quality": report.get("quality"), "coverage": obs.get("coverage"),
         **{key: report["input"][key] for key in ("session_sha256", "recipe_hash", "calibration_id",
                                                   "code_commit", "dependency_lock_sha256")},
-        **report["parameters"],
+        "capture_version": report.get("capture_review", {}).get("version"),
+        **{key: report["source"].get(key) for key in (
+            "capture_status", "transfer_status", "device_config_hash", "provenance", "device_id", "layout_id", "recipe_id"
+        )},
+        **{key: value if kind != "inspection_only" else None for key, value in report["parameters"].items()},
         **{key: obs.get(key) for key in ("metric_version", "reference_plane", "T_M_P", "bounds_m",
                                          "target_axes", "angular_metric", "interval_method")},
         # 两个 z 距离已在 parameters 中单列，允许单独改变它们。
@@ -230,7 +247,7 @@ def compare_reports(baseline, current):
         # 保留可核实的条件差异，但不把单独读取时会拒绝的数字再放回并列表。
         return dict(baseline=None, current=None, changes=changes, delta=None, reason=str(exc))
     if "inspection_only" in kinds:
-        reason = "会话仅检查采集契约，没有成像指标。请选择同一模拟原包的两次有效回放。"
+        reason = "会话仅检查采集记录，没有成像倍率或差值。请按各自的配方和原帧复核。"
     elif "unavailable" in kinds:
         reason = "观察不可用，无法计算差值。请查看观察原因并调整距离，或换选有效的模拟回放。"
     elif "session_sha256" in changes:

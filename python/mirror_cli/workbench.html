@@ -70,6 +70,16 @@ td{font-family:Consolas,system-ui,monospace}
 #comparison h3{border-top:1px solid var(--line);padding-top:16px}
 .empty{padding:12px 0;display:grid;gap:16px}
 .empty p{max-width:38em}
+.capture{border-top:1px solid var(--line);padding-top:16px;gap:12px}
+.capture select{max-width:100%}
+.capture .actions{gap:8px 15px}
+.capture canvas{border:1px solid var(--line);max-height:460px;object-fit:contain}
+.capture .note{margin-top:8px}
+.facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 14px;margin:0 0 8px;font-size:14px}
+.facts dt{color:var(--muted)}
+.facts dd{margin:0;font-weight:600}
+.evidence{margin:6px 0 0;padding-left:20px}
+.evidence li+li{margin-top:6px}
 @media(max-width:1000px){.layout{grid-template-columns:292px minmax(0,1fr);gap:14px}section,form{padding:16px}.metrics div{padding:9px}}
 @media(max-width:830px){
   .layout,aside{display:contents}
@@ -110,7 +120,7 @@ td{font-family:Consolas,system-ui,monospace}
 </div>
 <div id="uploadPanel" hidden>
 <label>选择本地采集或模拟 ZIP<input type="file" id="file" accept=".zip"></label>
-<small>使用原始 ZIP，无需解压。采集会话只检查记录，不计算倍率。文件和展开内容各限 128 MiB。</small>
+<small>使用原始 ZIP，无需解压。采集会话可查原帧，不计算倍率。文件和展开内容各限 128 MiB。</small>
 </div>
 <div id="archivePanel" hidden>
 <strong id="sourceName"></strong>
@@ -210,7 +220,7 @@ function syncForm() {
   if (!archived) return;
   $('sourceName').textContent=(j.source_label?label(j):'任务')+' · '+short(active);
   if (checkOnly) {
-    $('sourceHint').textContent='只检查会话记录。观察距离不参与检查。';
+    $('sourceHint').textContent='检查记录和原帧，观察距离不参与判断。';
   } else {
     const p=j.parameters;
     const changed=Number($('eye').value)!==p.eye_distance_m || Number($('target').value)!==p.target_distance_m;
@@ -244,6 +254,10 @@ function renderRows() {
     if (id===active) row.setAttribute('aria-current','true');
     add(row,'span',(id===baseline?'基准 · ':'')+kind(j)+' · '+short(id));
     if (j.source_label) add(row,'small',label(j));
+    if (j.capture_hint) {
+      const hint=j.capture_hint;
+      add(row,'small','登记 · '+captureState[hint.capture_status]+' · '+hint.attempts+' 次尝试 · '+hint.frames+' 帧');
+    }
     if (!inspection(j)) add(row,'small',distances(j.parameters));
     add(row,'small',new Date(j.created_utc).toLocaleString());
   }
@@ -251,6 +265,8 @@ function renderRows() {
 function choose(id) {
   ++selection;
   active=id;
+  // 明确选择和提交后都要重读存档，即使复用了原来的任务编号。
+  shown='';
   setMode('archive');
   render();
 }
@@ -258,18 +274,32 @@ function pin(id) {
   baseline=id;
   render();
 }
+function clearDetails(key='') {
+  shown=key;
+  ++revision;
+  captureRequest?.abort();
+  const panel=$('summary');
+  panel.replaceChildren();
+  $('comparison').replaceChildren();
+  $('supplement').replaceChildren();
+  return panel;
+}
+function pauseCapture(id,error) {
+  const panel=clearDetails();
+  add(panel,'h2','暂停复核 · '+short(id));
+  add(panel,'output',error.message);
+  add(panel,'p','暂时无法核对原帧。请先确认完整原包和任务目录，不要据此重采。','note');
+  button(panel,'重新核对原包',render);
+  if (baseline) button(panel,'取消基准 '+short(baseline),()=>pin(null));
+}
 function render() {
   renderRows();
   syncForm();
   const j=selected(active);
   const key=[active,j?.status,baseline,selected(baseline)?.status].join(':');
   if (shown===key) return;
-  shown=key;
-  const turn=++revision;
-  const panel=$('summary');
-  panel.replaceChildren();
-  $('comparison').replaceChildren();
-  $('supplement').replaceChildren();
+  const panel=clearDetails(key);
+  const turn=revision;
   if (active) history.replaceState(null,'','#'+active+(baseline?'/'+baseline:''));
   if (!j) {
     const guide=add(panel,'div','','empty');
@@ -282,7 +312,7 @@ function render() {
     add(guide,'h2','先用平面镜试一次');
     add(guide,'p','用默认的理想平面镜开始模拟，横向和纵向倍率应接近 1。把结果设为基准，再用同一原包调整观察距离。');
     add(guide,'h3','已有采集记录？');
-    add(guide,'p','选择「导入 ZIP」，导入安卓导出的完整会话。检查通过只说明记录符合契约，不能判断镜面成像。');
+    add(guide,'p','选择「导入 ZIP」，导入安卓导出的完整会话。可按尝试切换图案，检查亮暗、条带和原帧登记。不能据此判断镜面成像。');
     return;
   }
   const id=j.job_id;
@@ -294,7 +324,8 @@ function render() {
     if (!baseReady) {
       add(panel,'p','基准未完成或不在当前任务库中，暂不比较。请核对启动目录并刷新列表，或取消基准后重新选择。','note');
     } else if (baseline===id) {
-      add(panel,'p','已设为基准。可改距离后用此包重算，或从本地任务中选择另一条记录。','focus');
+      add(panel,'p',inspection(j)?'已设为基准。选择另一次采集，可并排核对记录和复核提示。':
+        '已设为基准。可改距离后用此包重算，或从本地任务中选择另一条记录。','focus');
     }
   } else if (j.status==='succeeded') {
     button(heading,'设为对照基准',()=>pin(id),'');
@@ -324,6 +355,7 @@ function render() {
     showDetails(report,comparing?data:null);
   }).catch(error=>{
     if (revision!==turn) return;
+    if (inspection(j)) return pauseCapture(id,error);
     loading.remove();
     shown='';
     add(panel,'output',error.message);
@@ -374,6 +406,8 @@ async function submit() {
   const {eye_distance_m:eye,target_distance_m:target}=original && inspection(j)?j.parameters:
       {eye_distance_m:Number($('eye').value),target_distance_m:Number($('target').value)};
   const start=selection;
+  const rechecking=original && inspection(j);
+  if (rechecking) add(clearDetails(),'p','正在重新核对原包与报告…');
   ++listRequest;
   clearTimeout(timer);
   busy=true;
@@ -386,7 +420,10 @@ async function submit() {
     const id=(await response.json()).job_id;
     await refresh({submitted:id, turn:start});
   } catch(e) {
-    if (selection===start) fail(e);
+    if (selection===start) {
+      if (rechecking) pauseCapture(j.job_id,e);
+      else fail(e);
+    }
     if (jobs.some(j=>['queued','running'].includes(j.status))) refresh().catch(fail);
   }
   finally {busy=false;syncForm()}
@@ -394,9 +431,25 @@ async function submit() {
 function showSummary(panel,r) {
   const src=r.source;
   if (r.status==='inspection_only') {
-    add(panel,'strong',(src.provenance==='synthetic'?'合成会话 ':'设备会话 ')+sourceName(r));
-    add(panel,'p',src.patches+' 个区域 · '+src.attempts+' 次尝试 · '+src.frames+' 帧');
-    add(panel,'p',r.reason+'。没有计算成像倍率。请对照安卓端的采集记录核实完整性与画面质量。','note');
+    const review=r.capture_review;
+    add(panel,'strong',(src.provenance==='synthetic'?'合成会话 · 仅供回归 · ':'设备来源记录 · ')+sourceName(r));
+    add(panel,'p',(captureState[src.capture_status]??'采集状态未知')+' · '+(transferState[src.transfer_status]??'传输状态未知')+' · '+src.patches+' 个区域 · '+src.attempts+' 次尝试 · '+src.frames+' 帧');
+    if (!review) {
+      add(panel,'p','旧报告仅检查会话契约，没有原帧复核或成像倍率。请用当前版本重新检查原包。','note');
+      return;
+    }
+    const notice=add(panel,'div','',review.action==='review'?'focus':'note');
+    add(notice,'strong',review.title);
+    add(notice,'div',review.next_step);
+    if (review.lower_white_pairs) {
+      add(notice,'div',review.lower_white_pairs+' 对白帧均值低于黑帧。请核对图案与曝光时序，不能仅据此判断重采。');
+    }
+    const notes=add(panel,'details');
+    add(notes,'summary','判断依据 · 黑白相同 '+review.unchanged_pairs+' / '+review.pairs+' 对 · 登记冲突 '+
+      review.conflict_frames+' 帧');
+    const items=add(notes,'ul','','evidence');
+    for (const fact of review.evidence) add(items,'li',fact);
+    add(panel,'small',review.limits+' 规则 '+review.version+'。');
     return;
   }
   const o=r.observation;
@@ -437,6 +490,8 @@ function table(parent,headings,rows,css='') {
   }
 }
 const fieldNames={
+  device_id:'设备编号',layout_id:'布局编号',recipe_id:'配方编号',
+  capture_status:'采集状态',transfer_status:'传输登记',provenance:'来源类型',device_config_hash:'设备配置',capture_version:'复核版本',
   fit:'面形拟合',quality:'回放质量',coverage:'光路覆盖',
   session_sha256:'原包',recipe_hash:'配方',calibration_id:'标定档',eye_distance_m:'眼点距离',target_distance_m:'目标距离',
   code_commit:'代码提交',dependency_lock_sha256:'依赖锁',metric_version:'指标版本',reference_plane:'参考面',
@@ -452,13 +507,21 @@ function showComparison({baseline:a,current:b,changes,delta,reason}) {
   add(panel,'p',describeChanges(changes));
   add(panel,'p',reason,delta?'focus':'note');
   const both=[a,b];
-  const rows=[
-    ['来源',both.map(sourceName)],
-    ['眼点',both.map(r=>r.observation?r.parameters.eye_distance_m+' m':'不适用')],
-    ['目标',both.map(r=>r.observation?r.parameters.target_distance_m+' m':'不适用')]
-  ];
+  const sessions=both.every(r=>r.status==='inspection_only');
+  const rows=[['来源',both.map(sourceName)]];
+  if (sessions) {
+    rows.push(['采集状态',both.map(r=>captureState[r.source.capture_status])],
+      ['尝试 / 帧',both.map(r=>r.source.attempts+' / '+r.source.frames)],
+      ['复核提示',both.map(r=>r.capture_review?.title??'仅检查记录')],
+      ['相同 / 黑白对',both.map(r=>r.capture_review?r.capture_review.unchanged_pairs+' / '+r.capture_review.pairs:'—')],
+      ['白帧均值较低的对数',both.map(r=>r.capture_review?.lower_white_pairs??'—')],
+      ['冲突帧数',both.map(r=>r.capture_review?.conflict_frames??'—')]);
+  } else {
+    rows.push(['眼点',both.map(r=>r.observation?r.parameters.eye_distance_m+' m':'不适用')],
+      ['目标',both.map(r=>r.observation?r.parameters.target_distance_m+' m':'不适用')]);
+  }
   const metrics=both.map(r=>r.observation?.metrics);
-  for (const [title,key] of [['Mx','Mx'],['My','My'],['宽高比变化','ratio_change']]) {
+  if (!sessions) for (const [title,key] of [['Mx','Mx'],['My','My'],['宽高比变化','ratio_change']]) {
     const values=metrics.map(m=>m?(key==='ratio_change'?pct(m[key]):fmt(m[key])):'—');
     if (delta) values.push(key==='ratio_change'?signed(delta.ratio_change_pp,4)+' 个百分点':signed(delta[key]));
     rows.push([title,values]);
@@ -469,7 +532,8 @@ function showComparison({baseline:a,current:b,changes,delta,reason}) {
     for (const row of rows.slice(0,3)) row[1].push('—');
   }
   table(panel,headings,rows,'values');
-  if (!delta) add(panel,'small','— 表示未求解或无法判断。对照仅供查阅，不计算差值。');
+  if (sessions) add(panel,'small','— 表示旧报告未复核。互换后可查看基准原帧。计数差异不能说明画质变化，编号相同不能证明实物和安装状态一致。');
+  else if (!delta) add(panel,'small','— 表示未求解或无法判断。对照仅供查阅，不计算差值。');
   else if (rows.slice(3).some(([,values])=>values[2].includes('e-'))) {
     add(panel,'small','极小的差值用科学计数法标出方向，可能来自浮点运算或数值近似。');
   }
@@ -480,6 +544,7 @@ function showComparison({baseline:a,current:b,changes,delta,reason}) {
 function showDetails(r,comparison) {
   const area=$('supplement');
   const path='/'+r.job_id+'/';
+  if (r.capture_review?.frames) captureViewer(area,r,path);
   const links=add(area,'div','','actions');
   link(links,'下载报告',path+'report.zip');
   link(links,'原始包',path+'source.zip');
@@ -494,6 +559,12 @@ function showDetails(r,comparison) {
     ['代码提交',x=>x.input.code_commit],['依赖锁',x=>x.input.dependency_lock_sha256],
     ['指标版本',x=>x.observation?.metric_version??'未求解']
   ];
+  if (reports.some(x=>x.status==='inspection_only')) {
+    fields.push(['来源类型',x=>x.source.provenance],['设备编号',x=>x.source.device_id],
+      ['布局编号',x=>x.source.layout_id??(x.capture_review?'未绑定':'未登记')],
+      ['配方编号',x=>x.source.recipe_id??'未登记'],
+      ['设备配置',x=>x.source.device_config_hash],['复核规则',x=>x.capture_review?.version]);
+  }
   table(trace,comparison?['项目','基准','当前']:['项目','当前'],fields.map(([name,get])=>{
     const values=reports.map(get);
     return [name,values,comparison && values[0]!==values[1]];
@@ -518,6 +589,154 @@ function showDetails(r,comparison) {
     }
   };
 }
+// 原帧以原始顺序和固定灰度预览。大图只缩小显示，统计与逐字节比较始终来自全幅。
+let captureRequest;
+const captureState={complete:'已保存',collecting:'采集中',aborted:'已中止'};
+const transferState={local_only:'本地保存',transferring:'传输中',verified:'传输已核对'};
+const patternName={black:'黑',white:'白',gray:'灰阶',fringe:'条纹',mask:'掩模'};
+function drawRaw(parent,bytes,row) {
+  const w=row.width_px,h=row.height_px;
+  if (bytes.length!==w*h) throw Error('原帧尺寸不符，请重新核对原包。');
+  const factor=Math.max(1,w/2048,h/2048,Math.sqrt(w*h/1600000));
+  const canvas=add(parent,'canvas','灰度原帧');
+  canvas.setAttribute('aria-label',row.pattern_id+' 原始灰度画面');
+  canvas.width=Math.max(1,Math.round(w/factor));
+  canvas.height=Math.max(1,Math.round(h/factor));
+  const ctx=canvas.getContext('2d');
+  const frame=ctx.createImageData(canvas.width,canvas.height);
+  let offset=0;
+  for (let y=0;y<canvas.height;y++) {
+    const start=Math.floor((y+.5)*h/canvas.height)*w;
+    for (let x=0;x<canvas.width;x++) {
+      const v=bytes[start+Math.floor((x+.5)*w/canvas.width)];
+      frame.data[offset++]=v;
+      frame.data[offset++]=v;
+      frame.data[offset++]=v;
+      frame.data[offset++]=255;
+    }
+  }
+  ctx.putImageData(frame,0,0);
+  add(parent,'small',w+' × '+h+' · Y 0–255 · 原始行列，不拉伸亮度'+
+    (factor>1?'。预览缩小取样，细条带请核对原文件。':''));
+}
+function showRawFacts(parent,row,pair) {
+  const facts=add(parent,'dl','','facts');
+  for (const [title,value] of [
+    ['亮度范围',row.y_min+' – '+row.y_max+' ／ 均值 '+fmt(row.mean_y,2)],
+    ['Y = 0',row.y_zero_pixels+' 像素'],['Y = 255',row.y_full_scale_pixels+' 像素'],
+    ['实际曝光',row.exposure_time_ns===null?'未记录':row.exposure_time_ns+' ns'],
+    ['时钟来源',row.timestamp_source==='UNKNOWN'?'未知':row.timestamp_source],
+    ['时间戳',row.sensor_timestamp_ns+' ns']]) {
+    add(facts,'dt',title);
+    add(facts,'dd',value);
+  }
+  const names={y_min:'最小值',y_max:'最大值',y_zero_pixels:'零值计数',y_full_scale_pixels:'满值计数'};
+  for (const [key,v] of Object.entries(row.conflicts)) {
+    const original=typeof v.registered==='number'?v.registered:'无效';
+    add(parent,'p',names[key]+'登记为 '+original+'，从原帧读到 '+v.actual+'。请核对导出。','note');
+  }
+  if (pair) {
+    const lower=pair.white_mean_y<pair.black_mean_y;
+    const relation=pair.unchanged?'逐像素相同':lower?'白帧均值低于黑帧，请核对顺序与曝光':'内容不同，仍需核对顺序';
+    add(parent,'p','本轮黑帧 #'+pair.black_frame_index+' 与白帧 #'+pair.white_frame_index+' '+relation+'。',
+      pair.unchanged || lower?'note':'hint');
+  } else add(parent,'p','本轮没有可唯一配对的黑白帧。','hint');
+}
+async function captureViewer(area,report,path) {
+  const review=report.capture_review;
+  const version=revision;
+  const reader=new AbortController();
+  captureRequest=reader;
+  const box=add(area,'div','','stack capture');
+  add(box,'h3','原帧复核');
+  const loading=add(box,'p','正在读取原包…');
+  try {
+    const rows=await (await request(path+'capture',{signal:reader.signal})).json();
+    if (version!==revision) return;
+    if (!Array.isArray(rows) || rows.length!==review.frames) throw Error('原帧列表不完整，请核对原包。');
+    loading.remove();
+    const selectors=add(box,'div','','pair viewer');
+    const attempt=add(add(selectors,'label','区域与尝试'),'select');
+    const frame=add(add(selectors,'label','图案与帧号（从 0 起）'),'select');
+    const groups=[];
+    rows.forEach((row,index)=>{
+      if (!groups[row.attempt_index]) {
+        groups.push([]);
+        add(attempt,'option',(row.attempt_index+1)+' · '+row.patch_id+' / '+row.attempt_id+
+          ' · '+captureState[row.capture_status]).value=row.attempt_index;
+      }
+      groups[row.attempt_index].push(index);
+    });
+    const controls=add(box,'div','','actions');
+    const prev=button(controls,'上一帧',()=>move(-1),'');
+    const next=button(controls,'下一帧',()=>move(1),'');
+    const black=button(controls,'本轮黑帧',()=>jump('black_frame_index'));
+    const white=button(controls,'本轮白帧',()=>jump('white_frame_index'));
+    const first=review.first_conflict || review.first_unchanged_pair || review.first_lower_white_pair;
+    for (const [label,point] of [['首处登记冲突',review.first_conflict],['首对相同画面',review.first_unchanged_pair],
+        ['首对白帧较暗',review.first_lower_white_pair]]) {
+      if (point) button(controls,label,()=>select(point));
+    }
+    const content=add(box,'div','','stack');
+    content.setAttribute('aria-live','polite');
+    let pair;
+    function select(point) {
+      attempt.value=point?.attempt_index??0;
+      frame.replaceChildren();
+      for (const index of groups[attempt.value]) {
+        const r=rows[index];
+        let label='#'+r.frame_index+' · 第 '+(r.cycle_index+1)+' 轮 · '+patternName[r.kind]+' · '+r.pattern_id;
+        if (Object.keys(r.conflicts).length) label+=' · 登记冲突';
+        if (r.pair?.unchanged) label+=' · 黑白相同';
+        if (r.pair && r.pair.white_mean_y<r.pair.black_mean_y) label+=' · 白帧均值较低';
+        add(frame,'option',label).value=index;
+      }
+      frame.selectedIndex=point?.frame_index??point?.black_frame_index??0;
+      display();
+    }
+    function move(by) {frame.selectedIndex+=by;display()}
+    function jump(key) {frame.selectedIndex=pair[key];display()}
+    async function display() {
+      if (version!==revision) return;
+      const index=frame.value;
+      const row=rows[index];
+      const group=groups[row.attempt_index];
+      pair=rows[group.find(i=>rows[i].cycle_index===row.cycle_index && rows[i].pair)]?.pair;
+      prev.disabled=frame.selectedIndex===0;
+      next.disabled=frame.selectedIndex===group.length-1;
+      black.disabled=!pair || row.frame_index===pair.black_frame_index;
+      white.disabled=!pair || row.frame_index===pair.white_frame_index;
+      captureRequest.abort();
+      const current=new AbortController();
+      captureRequest=current;
+      content.replaceChildren();
+      const title='第 '+(row.attempt_index+1)+' 次尝试 · #'+row.frame_index+' '+patternName[row.kind]+' · '+row.pattern_id;
+      const pending=add(content,'p','正在读取 '+title+'…');
+      try {
+        const res=await request(path+'capture/'+index+'.raw8',{signal:current.signal});
+        if (res.headers.get('Content-Type')!=='application/octet-stream') throw Error('没有收到原帧，请重新核对原包。');
+        const pixels=new Uint8Array(await res.arrayBuffer());
+        if (version!==revision || current.signal.aborted) return;
+        pending.remove();
+        const split=add(content,'div','','pair viewer');
+        const image=add(split,'div');
+        add(image,'strong',title);
+        drawRaw(image,pixels,row);
+        showRawFacts(add(split,'div'),row,pair);
+        add(content,'small','原文件 · '+row.path);
+      } catch(error) {
+        if (version===revision && !current.signal.aborted) pauseCapture(report.job_id,error);
+      }
+    }
+    attempt.onchange=()=>select({attempt_index:attempt.value});
+    frame.onchange=display;
+    select(first || review.first_pair);
+    add(box,'p','统计取自全幅。黑白反向、条带或图案混叠时，先对照原组和配方，核对反射位置及曝光时序。','hint');
+  } catch(error) {
+    if (version===revision && !reader.signal.aborted) pauseCapture(report.job_id,error);
+  }
+}
+
 function preview(parent, pixels) {
   const canvas = add(parent,'canvas','法线水平分量');
   canvas.width = 48;
@@ -561,7 +780,13 @@ $('refresh').onclick=()=>{
   if (!ready) return initialize();
   shown='';
   $('error').textContent='';
-  refresh().catch(fail);
+  const id=active;
+  const turn=selection;
+  refresh().catch(error=>{
+    if (turn!==selection) return;
+    if (id && selected(id) && inspection(selected(id))) pauseCapture(id,error);
+    else fail(error);
+  });
 };
 $('scene').onchange=()=>{$('download').href='/example/'+$('scene').value+'.zip'};
 async function initialize() {

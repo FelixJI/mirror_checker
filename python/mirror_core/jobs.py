@@ -13,9 +13,11 @@ import tempfile
 import uuid
 import zipfile
 from contextlib import closing
+from copy import deepcopy
 from functools import cached_property
 
 from .canonical import canonical_json_bytes, canonical_sha256, sha256_hex
+from .capture_report import capture_report, guidance
 from .comparison import archived_report, check_report_paths, compare_reports, report_summary
 from .contracts import ContractError
 from .session import SessionPackage
@@ -38,6 +40,11 @@ def example(name):
 
 
 def inspect_input(data):
+    doc, summary, _, _ = _inspect(data)
+    return doc, summary
+
+
+def _inspect(data, *, review=False):
     if len(data) > LIMIT:
         raise ContractError("输入超过 128 MiB")
     try:
@@ -54,22 +61,32 @@ def inspect_input(data):
                 frames = doc.get("frames")
                 if not isinstance(frames, list) or not all(isinstance(f, dict) and isinstance(f.get("pattern"), str) for f in frames):
                     raise ContractError("模拟配方缺少帧或图案")
-                return doc, {"kind": "simulation", "station_id": doc.get("station_id")}
+                return doc, {"kind": "simulation", "station_id": doc.get("station_id")}, None, []
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.zip"
             path.write_bytes(data)
             session = SessionPackage.open(path)
-            return None, dict(session.summary(), kind="session", recipe_hash=session.recipe["recipe_hash"],
-                              calibration_id=session.calibration_id)
+            summary = dict(session.summary(), kind="session", recipe_hash=session.recipe["recipe_hash"],
+                           recipe_id=session.session["recipe"].get("recipe_id"),
+                           device_id=session.device["device_id"], layout_id=session.layout.get("layout_id"),
+                           device_config_hash=session.device["device_config_hash"], calibration_id=session.calibration_id)
+            if not review:
+                return None, summary, None, []
+            with zipfile.ZipFile(path) as archive:
+                facts, rows = capture_report(session, archive.read)
+            return None, summary, facts, rows
     except (zipfile.BadZipFile, RuntimeError, ValueError, KeyError, TypeError, RecursionError) as exc:
         raise ContractError(f"输入包无效：{exc}") from exc
 
 
+_INSPECTION_REASON = "仅完成会话契约检查与原帧复核提示，没有计算成像倍率。"
+
+
 def analyze(data, parameters):
-    doc, summary = inspect_input(data)
+    doc, summary, facts, _ = _inspect(data, review=True)
     report = dict(source=summary, support_status="diagnostic", quantitative=False, parameters=parameters)
     if doc is None:
-        report.update(status="inspection_only", reason="仅完成会话契约检查，实测光学求解待 G0")
+        report.update(status="inspection_only", reason=_INSPECTION_REASON, capture_review=facts)
         return report, None
     from .station import replay_station
     from .observation import observe_station
@@ -81,18 +98,25 @@ def analyze(data, parameters):
 
 def report_zip(report):
     body = html.escape(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    overview = ""
+    if "capture_review" in report:
+        title, *lines = guidance(report)
+        overview = "<h2>" + html.escape(title) + "</h2>" + "".join(f"<p>{html.escape(s)}</p>" for s in lines)
+        overview += ("<p>报告不含图像。请在电脑工作台选择对应任务，按区域、尝试和帧号对照原包。"
+                     "单独的报告无法核实原帧。</p><h2>任务记录</h2>")
     page = ('<!doctype html><html lang="zh"><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>镜面诊断报告</title><style>body{max-width:850px;margin:5% auto;padding:16px;'
-            'font:16px system-ui;color:#143335}pre{white-space:pre-wrap;overflow-wrap:anywhere;'
+            'font:16px/1.6 system-ui;color:#143335;overflow-wrap:anywhere}pre{white-space:pre-wrap;'
             'background:#edf4f2;padding:20px}</style><h1>镜面诊断报告</h1>'
-            '<p>仅供诊断 · 未授予定量资格</p><pre>' + body + '</pre></html>')
+            '<p>仅供诊断 · 未授予定量资格</p>' + overview + '<pre>' + body + '</pre></html>')
     return pack({"report.json": canonical_json_bytes(report), "report.html": page.encode()})
 
 
 class Jobs:
     def __init__(self, directory):
         self.directory = Path(directory)
+        self._last_capture = None
         self.commit = subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
         self.lock = sha256_hex((ROOT / "python/requirements-lock.txt").read_bytes())
@@ -140,7 +164,9 @@ class Jobs:
                 job = dict(schema_version="1.0.0", job_id=i, input=json.loads(k), parameters=json.loads(p),
                            created_utc=t, status=s, support_status="diagnostic", error=e or "")
                 if summaries:
-                    job["result_kind"], job["source_label"] = report_summary(job, report)
+                    job["result_kind"], job["source_label"], hint = report_summary(job, report)
+                    if hint is not None:
+                        job["capture_hint"] = hint
                 jobs.append(job)
             return jobs
 
@@ -154,6 +180,12 @@ class Jobs:
         return compare_reports(self._bound_report(baseline), self._bound_report(current))
 
     def _bound_report(self, job_id):
+        report = self._record(job_id)
+        if "capture_review" in report:
+            self._capture(report)
+        return report
+
+    def _record(self, job_id):
         with closing(sqlite3.connect(self.db)) as db:
             row = db.execute("SELECT status,inputs,params,created,report FROM jobs WHERE id=?", (job_id,)).fetchone()
         if not row:
@@ -164,13 +196,48 @@ class Jobs:
             raise ContractError("任务失败或已取消，请检查原包并重试，或换选已完成的任务。")
         return archived_report(job_id, *row[1:])
 
-    def read(self, job_id, kind):
+    def _capture(self, report):
+        if report["status"] != "inspection_only" or "capture_review" not in report:
+            raise ContractError("此记录没有原帧复核，请选择用当前版本检查过的采集会话。")
+        data = self.read(report["job_id"], "source", expected_source=report["input"]["session_sha256"])
+        # 每次读回都按入队时登记的原包核对。只保留最近一包的复核结果和定位，不缓存影像。
+        digest = report["input"]["session_sha256"]
+        cached = self._last_capture
+        if cached is None or cached[0] != digest:
+            _, summary, facts, rows = _inspect(data, review=True)
+            if facts is None:
+                raise ContractError("报告与原包类型不一致，请核对任务目录并重新导入。")
+            cached = self._last_capture = (digest, canonical_json_bytes([summary, facts]), rows)
+        if (report["reason"] != _INSPECTION_REASON or
+                canonical_json_bytes([report["source"], report["capture_review"]]) != cached[1]):
+            raise ContractError("原帧复核记录、版本或来源与原包不符，请用原版本核对，或在新任务目录中重新导入。")
+        return data, cached[2]
+
+    def capture_frames(self, job_id):
+        _, rows = self._capture(self._record(job_id))
+        return deepcopy(rows)
+
+    def capture_frame(self, job_id, index):
+        data, rows = self._capture(self._record(job_id))
+        if type(index) is not int or not 0 <= index < len(rows):
+            raise ContractError("该帧不存在，请重新选择尝试与图案。")
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return archive.read(rows[index]["path"])
+
+    def read(self, job_id, kind, *, expected_source=None):
         columns = {"report": "report", "result": "result", "source": "data"}
         with closing(sqlite3.connect(self.db)) as db:
-            row = db.execute(f"""SELECT {columns[kind]} FROM jobs JOIN sources
+            row = db.execute(f"""SELECT {columns[kind]},sources.digest FROM jobs JOIN sources
                 ON sources.digest=json_extract(inputs,'$.session_sha256') WHERE id=?""", (job_id,)).fetchone()
             if not row or row[0] is None:
+                if kind == "source":
+                    raise ContractError("找不到原包，请用原任务目录重开或从原组重新导入。")
                 raise ContractError("任务或结果不可用")
+            if kind == "source" and (
+                not isinstance(row[0], bytes) or sha256_hex(row[0]) != row[1]
+                or (expected_source is not None and row[1] != expected_source)
+            ):
+                raise ContractError("原包与任务登记不符，请从同一完整记录重新导出，在新任务目录中复核。")
             return row[0]
 
     def process(self, job_id):
@@ -193,9 +260,9 @@ class Jobs:
                     return
             try:
                 job = next(j for j in self.list() if j["job_id"] == job_id)
-                data = self.read(job_id, "source")
                 inputs = job["input"]
-                if (sha256_hex(data) != inputs["session_sha256"] or self.commit != inputs["code_commit"]
+                data = self.read(job_id, "source", expected_source=inputs["session_sha256"])
+                if (self.commit != inputs["code_commit"]
                         or self.lock != inputs["dependency_lock_sha256"]
                         or canonical_sha256(job["parameters"]) != inputs["parameter_hash"]):
                     raise ContractError("原包、代码或参数已改变，请重新提交")

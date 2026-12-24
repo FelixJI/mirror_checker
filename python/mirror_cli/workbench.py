@@ -55,6 +55,18 @@ class Handler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/example/([a-z_]+)\.zip", self.path)
         if match and match[1] in CASES:
             return self._reply(example(match[1]), "application/zip")
+        capture = re.fullmatch(r"/([0-9a-f]{32})/capture(?:/(0|[1-9][0-9]{0,3})\.raw8)?", self.path)
+        if capture:
+            try:
+                if capture[2] is None:
+                    return self._reply(jobs.capture_frames(capture[1]))
+                data = jobs.capture_frame(capture[1], int(capture[2]))
+                return self._reply(data, "application/octet-stream")
+            except ValueError as exc:
+                return self._reply({"error": str(exc)}, status=400)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # 切换任务或翻帧时浏览器主动取消旧请求。
+                return
         frames = re.fullmatch(r"/([0-9a-f]{32})/frames", self.path)
         if frames:
             try:
