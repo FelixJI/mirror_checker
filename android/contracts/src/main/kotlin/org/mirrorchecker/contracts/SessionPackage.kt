@@ -56,6 +56,9 @@ class SessionPackage private constructor(
     companion object {
         private const val RECOVERY = "请保留原包，重新导出同次记录。若源记录仍冲突，请新建尝试整组重采，不要拼帧。"
         private val pathSegment = Regex("[A-Za-z0-9._-]+")
+        // 1.0 清单的 patches/attempts 和正文的 frames 等结构只需数层。保留扩展余量，
+        // 在建树前限制容器深度，以免解析、比较清单和导出时递归耗尽线程栈。
+        private const val MAX_JSON_DEPTH = 64
         private const val TOKEN_BOUNDARIES = " \t\r\n{}[]:,\""
         private val jsonLiteral = Regex("""true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
 
@@ -115,8 +118,9 @@ class SessionPackage private constructor(
         fun parseSessionManifest(data: ByteArray): JsonObject = parseJson(data, Contracts.SESSION_MANIFEST_NAME)
 
         // kotlinx 的树解析会保留未加引号的任意字面值，并接受字符串中的原始控制符。
-        // 这里只检查这两类词法问题。结构和转义仍由原解析器处理，数字不转成浮点数。
+        // 扫描时仅统计字符串外的容器。结构和转义仍由原解析器处理，数字不转成浮点数。
         private fun checkJsonTokens(text: String) {
+            var depth = 0
             var quoted = false
             var escaped = false
             var i = 0
@@ -127,6 +131,14 @@ class SessionPackage private constructor(
                     escaped -> escaped = false
                     quoted && ch == '\\' -> escaped = true
                     ch == '"' -> quoted = !quoted
+                    !quoted && (ch == '{' || ch == '[') -> {
+                        depth++
+                        require(depth <= MAX_JSON_DEPTH) { "位置 ${i - 1} 的 JSON 嵌套超过 $MAX_JSON_DEPTH 层上限" }
+                    }
+                    !quoted && (ch == '}' || ch == ']') -> {
+                        require(depth > 0) { "位置 ${i - 1} 的 JSON 容器结束符多余" }
+                        depth--
+                    }
                     !quoted && ch !in TOKEN_BOUNDARIES -> {
                         val start = i - 1
                         while (i < text.length && text[i] !in TOKEN_BOUNDARIES) i++
@@ -348,7 +360,12 @@ class SessionPackage private constructor(
             }
             val recipe = entries.json(Contracts.RECIPE_PATH)
             Contracts.checkSchemaVersion(recipe, Contracts.RECIPE_PATH)
-            recipe.requireString("recipe_id", Contracts.RECIPE_PATH)
+            val recipeId = recipe.requireString("recipe_id", Contracts.RECIPE_PATH)
+            if (recipeId.isBlank()) throw ContractException("${Contracts.RECIPE_PATH}: recipe_id 不能全为空白")
+            // 旧清单可能不含 recipe_id。只要键存在，就必须明确登记正文中的同一编号。
+            if ("recipe_id" in ref && ref.requireString("recipe_id", "session.json: recipe") != recipeId) {
+                throw ContractException("session.json: recipe.recipe_id 与 ${Contracts.RECIPE_PATH} 的 recipe_id 不一致")
+            }
 
             val registered = recipe.requireString("recipe_hash", Contracts.RECIPE_PATH)
             if (!Contracts.isSha256(registered)) {

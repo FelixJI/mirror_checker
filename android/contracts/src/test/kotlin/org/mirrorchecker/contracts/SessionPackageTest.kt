@@ -156,6 +156,32 @@ class SessionPackageTest {
         }
     }
 
+    @Test
+    fun `元数据同样限制容器深度并给出超限位置`() {
+        val original = readEntries(fixtureFile()).getValue("experiment.json").decodeToString()
+        val extra = "{\"nested\":".repeat(64) + "null" + "}".repeat(64)
+        val changed = original.replaceFirst("{", "{\"extra\":$extra,")
+        rejects(mapOf("experiment.json" to changed.encodeToByteArray()), "experiment.json", "嵌套", "64")
+    }
+
+    @Test
+    fun `旧清单可以省略配方编号，显式登记时必须为与正文相同的非空白字符串`() {
+        fun changed(value: JsonPrimitive?): ByteArray = editSessionJson { session ->
+            val ref = session.getValue("recipe") as JsonObject
+            val recipe = if (value == null) JsonObject(ref - "recipe_id") else withObject(ref, "recipe_id", value)
+            withObject(session, "recipe", recipe)
+        }
+        rewritten(mapOf("session.json" to changed(null)), fixManifest = false) { file ->
+            assertEquals(18, SessionPackage.open(file).totalFrames)
+        }
+        for (bad in listOf(JsonPrimitive(" "), JsonPrimitive("unrelated"), JsonPrimitive(false))) {
+            rewritten(mapOf("session.json" to changed(bad)), fixManifest = false) { file ->
+                val error = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+                assertTrue(error.message, error.message!!.contains("recipe_id"))
+            }
+        }
+    }
+
     private val attemptDir = "patches/P0001/attempts/A001"
     private val attemptPath = "$attemptDir/attempt.json"
 

@@ -546,6 +546,60 @@ class DiagnosticCaptureTest {
         }
     }
 
+    @Test
+    fun `过深的截断或完整扩展均不影响相邻会话，边界内可重新选择并导出`() {
+        val root = directory.newFolder()
+        val store = DiagnosticSessionStore(root)
+        val neighbor = prepared(store).publish()
+        val truncated = root.newSessionDirectory()
+        truncated.resolve("session.json").writeText("{\"x\":" + "[".repeat(8000))
+        val saved = prepared(store).publish()
+        val manifest = root.resolve("session-${saved.id}/session.json")
+        val original = manifest.readText()
+        fun nested(count: Int, value: String) =
+            original.replaceFirst("{", "{\"x\":" + "[".repeat(count) + value + "]".repeat(count) + ",")
+
+        manifest.writeText(nested(5000, "0"))
+        val listing = store.listing()
+        assertEquals(listOf(neighbor), listing.completed)
+        assertEquals(setOf(truncated.name.removePrefix("session-"), saved.id), listing.problems.map { it.id }.toSet())
+        assertThrows(IllegalStateException::class.java) { store.selected(saved.id) }
+        val output = ByteArrayOutputStream()
+        assertThrows(IllegalStateException::class.java) { store.writeZip(saved, output) }
+        assertEquals(0, output.size())
+        checkExport(store, neighbor, DiagnosticCaptureRecipe)
+
+        // 根对象加 63 层数组。字符串中有转义的反斜杠、双引号和任意多的括号。
+        val text = JsonPrimitive("\\\"" + "[{".repeat(100) + "}]".repeat(100))
+        manifest.writeText(nested(63, text.toString()))
+        checkExport(store, store.selected(saved.id), DiagnosticCaptureRecipe)
+    }
+
+    @Test
+    fun `显式无效的配方编号不能回退为旧清单或作为最新配置`() {
+        val root = directory.newFolder()
+        val store = DiagnosticSessionStore(root)
+        val neighbor = prepared(store).publish()
+        val saved = prepared(store).publish()
+        val manifest = root.resolve("session-${saved.id}/session.json")
+        val original = Json.parseToJsonElement(manifest.readText()).jsonObject
+        val ref = original.getValue("recipe").jsonObject
+        for (value in listOf(
+            JsonNull, JsonObject(emptyMap()), JsonArray(emptyList()), JsonPrimitive(false), JsonPrimitive(0),
+            JsonPrimitive(""), JsonPrimitive(" \t"), JsonPrimitive("other"),
+        )) {
+            val changed = JsonObject(ref + ("recipe_id" to value))
+            manifest.writeText(JsonObject(original + ("recipe" to changed)).toString())
+            val listing = store.listing()
+            assertEquals(listOf(neighbor), listing.completed)
+            assertEquals(saved.id, listing.problems.single().id)
+            assertNull(store.configHashOf(saved))
+            assertThrows(IllegalStateException::class.java) { store.selected(saved.id) }
+            assertThrows(IllegalStateException::class.java) { store.writeZip(saved, ByteArrayOutputStream()) }
+        }
+        checkExport(store, neighbor, DiagnosticCaptureRecipe)
+    }
+
     private fun unpackSyntheticSession(root: File): File =
         ZipFile(File("../../tests/fixtures/synthetic_session_v1.zip")).use { zip ->
             val text = zip.getInputStream(zip.getEntry("session.json")).bufferedReader().use { it.readText() }

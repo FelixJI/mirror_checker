@@ -198,22 +198,19 @@ class DiagnosticSessionStore(root: File) {
         val declared = calibration["calibration_id"] ?: JsonNull
         check(declared == JsonPrimitive(metadata.calibrationId)) { "会话标定编号与档案不一致" }
         val ref = manifest.requireObject("recipe", Contracts.SESSION_MANIFEST_NAME)
-        // 旧清单未登记编号时保留未知，不按绑定档案或帧数推测。
-        val recipeId = (ref["recipe_id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
-        check(recipeId == null || recipeId == metadata.recipeId) { "清单与配方文件的配方编号不一致" }
         val completed = Completed(
             id = id,
             createdUtc = manifest.requireString("created_utc", Contracts.SESSION_MANIFEST_NAME),
             calibrationId = metadata.calibrationId,
             bindingNote = bindingNoteOf(metadata.experiment),
-            recipeId = recipeId,
+            recipeId = metadata.recipeId.takeIf { "recipe_id" in ref },
             attemptId = metadata.singleAttemptId,
             configHash = metadata.deviceConfigHash,
             manifestSnapshot = manifest,
         )
         Session(directory, manifest, completed, metadata.files, verified)
     } catch (_: ContractException) {
-        error("会话清单或关联记录缺失、损坏或不一致")
+        error("会话清单或关联记录缺失、损坏、不一致或超出读取上限")
     } catch (_: DateTimeParseException) {
         error("会话创建时间无效")
     } catch (_: IllegalArgumentException) {
