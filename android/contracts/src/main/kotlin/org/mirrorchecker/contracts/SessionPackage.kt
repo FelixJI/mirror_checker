@@ -1,6 +1,5 @@
 package org.mirrorchecker.contracts
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -57,13 +56,6 @@ class SessionPackage private constructor(
     companion object {
         private const val RECOVERY = "请保留原包，重新导出同次记录。若源记录仍冲突，请新建尝试整组重采，不要拼帧。"
         private val pathSegment = Regex("[A-Za-z0-9._-]+")
-        private val signedDecimal = Regex("[+-]?[0-9]+")
-        // 1.0 清单的 patches/attempts 和正文的 frames 等结构只需数层。保留扩展余量，
-        // 在建树前限制容器深度，以免解析、比较清单和导出时递归耗尽线程栈。
-        private const val MAX_JSON_DEPTH = 64
-        private const val TOKEN_BOUNDARIES = " \t\r\n{}[]:,\""
-        private val jsonLiteral = Regex("""true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
-
         private inline fun <T> withRecovery(validate: () -> T): T = try {
             validate()
         } catch (error: ContractException) {
@@ -99,7 +91,7 @@ class SessionPackage private constructor(
 
             fun json(path: String): JsonObject = metadata.getOrPut(path) {
                 val file = files[path] ?: throw ContractException("$path: 契约要求的文件不在包内")
-                parseJson(read(file), path)
+                ContractMetadata.parseObject(read(file), path)
             }
         }
 
@@ -123,50 +115,7 @@ class SessionPackage private constructor(
         }
 
         /** ZIP 与本地目录的 session.json 都走与关联元数据相同的严格 JSON 入口。 */
-        fun parseSessionManifest(data: ByteArray): JsonObject = parseJson(data, Contracts.SESSION_MANIFEST_NAME)
-
-        // kotlinx 的树解析会保留未加引号的任意字面值，并接受字符串中的原始控制符。
-        // 扫描时仅统计字符串外的容器。结构和转义仍由原解析器处理，数字不转成浮点数。
-        private fun checkJsonTokens(text: String) {
-            var depth = 0
-            var quoted = false
-            var escaped = false
-            var i = 0
-            while (i < text.length) {
-                val ch = text[i++]
-                when {
-                    quoted && ch < ' ' -> throw IllegalArgumentException("字符串中有未转义的控制符")
-                    escaped -> escaped = false
-                    quoted && ch == '\\' -> escaped = true
-                    ch == '"' -> quoted = !quoted
-                    !quoted && (ch == '{' || ch == '[') -> {
-                        depth++
-                        require(depth <= MAX_JSON_DEPTH) { "位置 ${i - 1} 的 JSON 嵌套超过 $MAX_JSON_DEPTH 层上限" }
-                    }
-                    !quoted && (ch == '}' || ch == ']') -> {
-                        require(depth > 0) { "位置 ${i - 1} 的 JSON 容器结束符多余" }
-                        depth--
-                    }
-                    !quoted && ch !in TOKEN_BOUNDARIES -> {
-                        val start = i - 1
-                        while (i < text.length && text[i] !in TOKEN_BOUNDARIES) i++
-                        require(jsonLiteral.matches(text.substring(start, i))) { "位置 $start 的 JSON 字面值无效" }
-                    }
-                }
-            }
-        }
-
-        private fun parseJson(data: ByteArray, where: String): JsonObject {
-            val element = try {
-                val text = data.decodeToString(throwOnInvalidSequence = true)
-                checkJsonTokens(text)
-                Json.parseToJsonElement(text)
-            } catch (exc: Exception) {
-                throw ContractException("$where: JSON 解析失败（${exc.message}）")
-            }
-            return element as? JsonObject
-                ?: throw ContractException("$where: 根节点必须是对象")
-        }
+        fun parseSessionManifest(data: ByteArray): JsonObject = ContractMetadata.parseObject(data, Contracts.SESSION_MANIFEST_NAME)
 
         private fun validate(session: JsonObject, entries: Contents): Metadata {
             val device = validateDevice(session, entries)
@@ -541,7 +490,7 @@ class SessionPackage private constructor(
                 )
             }
             checkSourceDevice(conditions["source_device"], device)
-            validateCalibrationItems(index, configHash, entries)
+            validateCalibrationItems(index, entries)
             return calibrationId
         }
 
@@ -555,7 +504,7 @@ class SessionPackage private constructor(
             }
         }
 
-        private fun validateCalibrationItems(index: JsonObject, configHash: String, entries: Contents) {
+        private fun validateCalibrationItems(index: JsonObject, entries: Contents) {
             val where = Contracts.CALIBRATION_INDEX_PATH
             val items = index.requireArray("items", where)
             if (items.isEmpty()) throw ContractException("$where: items 必须是非空数组")
@@ -578,21 +527,7 @@ class SessionPackage private constructor(
                 if (itemPath !in entries.files) {
                     throw ContractException("$itemWhere: 标定条目文件 $itemPath 不在包内")
                 }
-                val body = entries.json(itemPath)
-                // 旧条目正文可以省略绑定字段。一旦显式登记，索引中的条目和正文都须与所属档案相符。
-                val bindings = mapOf(
-                    "kind" to JsonPrimitive(kind), "status" to JsonPrimitive(status),
-                    "provenance" to JsonPrimitive(provenance), "device_config_hash" to JsonPrimitive(configHash),
-                    "schema_version" to index.getValue("schema_version"), "calibration_id" to index.getValue("calibration_id"),
-                )
-                val records = listOf(item to itemWhere, body to itemPath)
-                for ((key, expected) in bindings) {
-                    for ((doc, path) in records) {
-                        if (key in doc && doc[key] != expected) {
-                            throw ContractException("$path: $key=${shown(doc[key])} 与索引登记的 $expected 不一致")
-                        }
-                    }
-                }
+                ContractMetadata.checkCalibrationItem(index, item, itemWhere, entries.json(itemPath), itemPath)
             }
             val extra = entries.files.keys.firstOrNull { it.startsWith("calibration/") && it !in listed }
             if (extra != null) throw ContractException("$where: items 有未登记条目 $extra")
@@ -610,13 +545,6 @@ class SessionPackage private constructor(
 
             fun text(obj: JsonObject?, key: String): String? =
                 (obj?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeUnless { it.isBlank() }
-            fun sdk(android: JsonObject?): String? {
-                val value = android?.get("sdk_int") as? JsonPrimitive ?: return null
-                if (!signedDecimal.matches(value.content)) return null
-                // 兼容旧档的十进制 Int 字符串。JSON 整数即使超出 Int 也不能当作缺失跳过。
-                if (value.isString) return value.content.toIntOrNull()?.toString()
-                return if (value.content == "-0") "0" else value.content
-            }
             fun fingerprint(obj: JsonObject): String? =
                 text(obj, "build_fingerprint") ?: text(obj.optObject("android"), "build_fingerprint")
             fun compare(key: String, expected: String?, actual: String?) {
@@ -629,7 +557,7 @@ class SessionPackage private constructor(
             val from = source.optObject("android")
             val current = device.optObject("android")
             compare("android.version_release", text(from, "version_release"), text(current, "version_release"))
-            compare("android.sdk_int", sdk(from), sdk(current))
+            compare("android.sdk_int", ContractMetadata.recordedSdk(from), ContractMetadata.recordedSdk(current))
             val expected = fingerprint(source)
             val actual = fingerprint(device)
             if (expected != null && actual != null && expected != actual) {

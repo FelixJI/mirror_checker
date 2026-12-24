@@ -374,6 +374,134 @@ class CalibrationProfileTest {
         assertEquals(2, withDigest.items.size)
     }
 
+    private fun sourceWithSdk(sdk: JsonElement, id: String? = deviceId) = sourceDevice(
+        id = id, fingerprint = "test-firmware-private",
+        extra = buildJsonObject { put("android", JsonObject(platform + ("sdk_int" to sdk))) },
+    )
+
+    @Test
+    fun `导入先核对索引条目自身的标定绑定，不写入冲突档案`() {
+        val root = directory.newFolder()
+        val store = CalibrationProfileStore(root)
+        val entry = "screen_mapping.json" to entryBody("screen_mapping")
+        for ((field, bad) in mapOf(
+            "calibration_id" to "cal-other", "provenance" to "synthetic",
+            "device_config_hash" to "d".repeat(64), "schema_version" to "1.0.1",
+        )) {
+            val item = buildJsonObject {
+                put("kind", "screen_mapping")
+                put("file", entry.first)
+                put("status", "preliminary")
+                put(field, bad)
+            }
+            val bytes = zip(index(listOf(entry), itemOverrides = listOf(item)), entry)
+            val error = assertThrows(ContractException::class.java) { store.import(read(bytes)) }
+            for (part in listOf("index.json", "items[0]", field)) assertTrue(error.message, error.message!!.contains(part))
+            assertTrue(root.listFiles()!!.isEmpty())
+        }
+    }
+
+    @Test
+    fun `导入拒绝索引与正文中的非法 JSON 或无效 UTF8，最大嵌套深度与会话相同`() {
+        val entry = "screen_mapping.json" to entryBody("screen_mapping")
+        val index = index(listOf(entry))
+        fun extra(doc: ByteArray, value: String) = doc.decodeToString()
+            .replaceFirst("{", "{\"extra\":$value,").encodeToByteArray()
+        fun nested(n: Int) = "[".repeat(n) + "null" + "]".repeat(n)
+        fun invalidUtf8(doc: ByteArray) = "{\"extra\":\"".encodeToByteArray() + byteArrayOf(-1) +
+            "\",".encodeToByteArray() + doc.copyOfRange(1, doc.size)
+        for ((path, data) in listOf("index.json" to index, entry)) {
+            fun archive(bytes: ByteArray) = if (path == "index.json") zip(bytes, entry) else zip(index, path to bytes)
+            assertEquals(ID, read(archive(extra(data, nested(63)))).calibrationId)
+            for (invalid in listOf(extra(data, "NaN"), extra(data, "\"a\tb\""), invalidUtf8(data), extra(data, nested(64)))) {
+                val error = assertThrows(ContractException::class.java) { read(archive(invalid)) }
+                assertTrue(error.message, error.message!!.contains(path))
+                assertTrue(error.message, error.message!!.contains("JSON 解析失败"))
+            }
+        }
+    }
+
+    @Test
+    fun `档案来源与配置必须为字符串并返回可定位的契约错误`() {
+        val entry = "screen_mapping.json" to entryBody("screen_mapping")
+        val index = index(listOf(entry)).decodeToString()
+        for ((field, bad) in mapOf(
+            "provenance" to "{}", "status" to "[]", "device_config_hash" to "1".repeat(64),
+            "calibration_id" to "\" \"", "schema_version" to "\"1.0.1\"",
+        )) {
+            val value = when (field) {
+                "provenance" -> "device"
+                "status" -> "preliminary"
+                "device_config_hash" -> configHash
+                "calibration_id" -> ID
+                else -> "1.0.0"
+            }
+            val bytes = index.replaceFirst("\"$field\":\"$value\"", "\"$field\":$bad").encodeToByteArray()
+            val error = assertThrows(ContractException::class.java) { read(zip(bytes, entry)) }
+            assertTrue(error.message, error.message!!.contains(field))
+        }
+    }
+
+    @Test
+    fun `源设备已知时拒绝超出 Int 的 SDK 整数，保留未知旧档及十进制字符串核对`() {
+        val root = directory.newFolder()
+        val store = CalibrationProfileStore(root)
+        for (sdk in listOf(2_147_483_648L, -2_147_483_649L)) {
+            val error = assertThrows(ContractException::class.java) {
+                store.import(read(profileZip(sourceDevice = sourceWithSdk(JsonPrimitive(sdk)))))
+            }
+            for (part in listOf("sdk_int", "核对", "档案", "源设备")) assertTrue(error.message, error.message!!.contains(part))
+            assertFalse(error.message!!.contains("test-firmware-private"))
+            assertTrue(root.listFiles()!!.isEmpty())
+        }
+        val old = read(profileZip(sourceDevice = sourceWithSdk(JsonPrimitive(2_147_483_648L), id = " ")))
+        assertFalse(old.sourceDevice!!.usable)
+        val mismatch = read(profileZip(sourceDevice = sourceWithSdk(JsonPrimitive("34"))))
+        val sessions = directory.newFolder()
+        val error = assertThrows(IllegalStateException::class.java) {
+            capture(DiagnosticSessionStore(sessions), calibration = mismatch, confirmed = true)
+        }
+        assertTrue(error.message, error.message!!.contains("SDK"))
+        assertTrue(sessions.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun `重开时隔离旧坏档，合法档案仍可绑定采集并导出`() {
+        val root = directory.newFolder()
+        val good = read(profileZip(sourceDevice = sourceWithSdk(JsonPrimitive("+033"))))
+        val store = CalibrationProfileStore(root)
+        store.import(good)
+        val other = read(profileZip(id = "cal-other"))
+        store.import(other)
+        val indexFile = File(root, "profile-cal-other/index.json")
+        val initial = other.indexBytes.decodeToString()
+        for ((value, field) in listOf(
+            initial.replaceFirst("\"items\":[{", "\"items\":[{\"calibration_id\":\"$ID\",") to "calibration_id",
+            initial.replaceFirst("{", "{\"extra\":" + "[".repeat(64) + "0" + "]".repeat(64) + ",") to "64",
+        )) {
+            indexFile.writeText(value)
+            val reopened = CalibrationProfileStore(root)
+            val listing = reopened.list()
+            assertEquals(listOf(ID), listing.profiles.map { it.calibrationId })
+            assertTrue(listing.problems.single().contains(field))
+            assertNull(reopened.find("cal-other"))
+            assertEquals(value, indexFile.readText())
+        }
+
+        val profile = CalibrationProfileStore(root).find(ID)!!
+        assertEquals(33, profile.sourceDevice!!.sdkInt)
+        assertArrayEquals(good.indexBytes, profile.indexBytes)
+        val sessions = DiagnosticSessionStore(directory.newFolder())
+        val saved = capture(sessions, calibration = profile, confirmed = true).publish()
+        assertEquals(ID, saved.calibrationId)
+        val listing = sessions.listing()
+        assertTrue(listing.problems.isEmpty())
+        assertEquals(saved, listing.completed.single())
+        val archive = directory.newFile()
+        archive.outputStream().use { sessions.writeZip(saved, it) }
+        assertEquals(5, SessionPackage.open(archive).totalFrames)
+    }
+
     @Test
     fun `observed_camera 按 PC 真实形状解析，结构损坏被拒绝`() {
         val all = read(profileZip(observed = observed(fixedFocus, fixedMode, fixedCrop)))!!.observedCamera!!

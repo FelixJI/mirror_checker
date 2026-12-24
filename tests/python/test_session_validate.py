@@ -123,6 +123,13 @@ class CaptureRecordTests(unittest.TestCase):
                     with self.assertRaisesRegex(contracts.ContractError, name + ".*provenance.*重新导出"):
                         self.open_package()
 
+    def test_camera_rate_outside_floating_point_range_is_a_recoverable_contract_error(self):
+        device = json.loads(self.entries["device.json"])
+        device["camera"]["stream"]["fps"] = 10 ** 399
+        self.changes["device.json"] = canonical_json_bytes(device)
+        with self.assertRaisesRegex(contracts.ContractError, "device.json.*camera.stream.fps.*重新导出"):
+            self.open_package()
+
     def test_calibration_index_and_embedded_items_must_agree(self):
         name = "calibration/index.json"
         index = json.loads(self.entries[name])

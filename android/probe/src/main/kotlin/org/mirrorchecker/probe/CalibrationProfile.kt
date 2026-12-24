@@ -1,6 +1,5 @@
 package org.mirrorchecker.probe
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -9,8 +8,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import org.mirrorchecker.contracts.ContractException
+import org.mirrorchecker.contracts.ContractMetadata
 import org.mirrorchecker.contracts.Contracts
 import org.mirrorchecker.contracts.JsonUtil
 import org.mirrorchecker.contracts.requireArray
@@ -294,7 +293,7 @@ class SourceDevice(
         fun parse(element: JsonElement?, where: String): SourceDevice? {
             if (element == null || element is JsonNull) return null
             val obj = element as? JsonObject
-                ?: throw ContractException("$where: source_device 必须是对象（源会话 device.json 的设备标识），实际为 $element")
+                ?: throw ContractException("$where: source_device 必须是对象（源会话 device.json 的设备标识）")
             fun string(vararg keys: String): String? {
                 keys.forEach { key ->
                     val value = (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
@@ -304,14 +303,21 @@ class SourceDevice(
             }
             val deviceIdRaw = obj["device_id"]
             if (deviceIdRaw != null && deviceIdRaw !is JsonNull && (deviceIdRaw as? JsonPrimitive)?.isString != true) {
-                throw ContractException("$where: source_device.device_id 必须是字符串，实际为 $deviceIdRaw")
+                throw ContractException("$where: source_device.device_id 必须是字符串")
             }
             val android = obj["android"] as? JsonObject
             val release = (android?.get("version_release") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-            val sdkInt = (android?.get("sdk_int") as? JsonPrimitive)?.intOrNull
+            val deviceId = (deviceIdRaw as? JsonPrimitive)?.contentOrNull
+            val sdk = ContractMetadata.recordedSdk(android)
+            val sdkInt = sdk?.toIntOrNull()
+            if (!deviceId.isNullOrBlank() && sdk != null && sdkInt == null) {
+                throw ContractException(
+                    "$where: android.sdk_int 超出 Android 支持的整数范围，无法核对。请核对档案与源设备后重新导出"
+                )
+            }
             val fingerprint = string("build_fingerprint") ?: (android?.get("build_fingerprint") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
             return SourceDevice(
-                deviceId = (deviceIdRaw as? JsonPrimitive)?.contentOrNull,
+                deviceId = deviceId,
                 model = string("model"),
                 release = release,
                 sdkInt = sdkInt,
@@ -331,7 +337,7 @@ class SourceDevice(
  * - 只接受 provenance=device 且条目 status=preliminary 的档案。合成档案不能套到真机；
  *   validated 也不由本应用版本授予——设备资格只能经 PR-12 的实测流程产生。
  * - 档案绑定 device_config_hash；与本次采集配置不一致时明确报告，不得静默套用。
- * - 条目体若自带 provenance/status/calibration_id/device_config_hash，必须与索引一致；缺失则容忍（兼容 1.0 旧包）。
+ * - 索引条目及正文显式声明的绑定字段须与整份档案一致，兼容缺少扩展字段的 1.0 旧包。
  * - 档案的 observed_camera.fixed 条件在绑定采集时逐帧核对；不一致或无法核对即不套用（改为无档诊断采集并提示重新采集）。
  * - 档案的 source_device（源会话 device_id/model/Android 版本）在开始采集前与本机比较：系统更新或更换设备后不一致即拒绝；
  *   同型号同固件的多台设备标识相同，选用 preliminary 档案须由操作者实际确认「同一实物设备」，旧档缺证据明确提示。
@@ -430,16 +436,10 @@ class CalibrationProfile private constructor(
             val indexName = CalibrationProfileArchive.INDEX_NAME
             val index = entries[indexName]
                 ?: throw ContractException("$where: 根目录缺少 $indexName")
-            val element = try {
-                Json.parseToJsonElement(index.decodeToString())
-            } catch (exc: Exception) {
-                throw ContractException("$where: $indexName JSON 解析失败（${exc.message}）")
-            }
-            val obj = element as? JsonObject
-                ?: throw ContractException("$where: $indexName 根节点必须是对象")
+            val obj = ContractMetadata.parseObject(index, "$where: $indexName")
             Contracts.checkSchemaVersion(obj, "$where: $indexName")
 
-            val provenance = obj["provenance"]?.jsonPrimitive?.contentOrNull
+            val provenance = obj.requireString("provenance", "$where: $indexName")
             if (provenance != "device") {
                 throw ContractException(
                     "$where: $indexName provenance=$provenance 不被接受；只有 provenance=device 的档案可以套用到本机，" +
@@ -458,7 +458,7 @@ class CalibrationProfile private constructor(
             if (items.isEmpty()) throw ContractException("$where: $indexName items 必须是非空数组")
 
             val conditions = obj.requireObject("applicable_conditions", "$where: $indexName")
-            val hash = conditions["device_config_hash"]?.jsonPrimitive?.contentOrNull
+            val hash = conditions.requireString("device_config_hash", "$where: $indexName applicable_conditions")
             if (!Contracts.isSha256(hash)) {
                 throw ContractException(
                     "$where: applicable_conditions.device_config_hash 必须是 64 位小写十六进制 SHA-256 字符串，实际为 $hash"
@@ -467,7 +467,7 @@ class CalibrationProfile private constructor(
             val observedCamera = ObservedCamera.parse(conditions["observed_camera"], "$where: $indexName applicable_conditions")
             val sourceDevice = SourceDevice.parse(conditions["source_device"], "$where: $indexName applicable_conditions.source_device")
             val notes = (obj["notes"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                ?: conditions["notes"]?.jsonPrimitive?.contentOrNull
+                ?: (conditions["notes"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
             val parsed = ArrayList<Item>(items.size)
             val kinds = mutableSetOf<String>()
@@ -477,7 +477,7 @@ class CalibrationProfile private constructor(
                 val item = entry as? JsonObject ?: throw ContractException("$itemWhere: 必须是对象")
                 val kind = item.requireString("kind", itemWhere)
                 if (!kinds.add(kind)) throw ContractException("$itemWhere: kind=$kind 重复")
-                val status = item["status"]?.jsonPrimitive?.contentOrNull
+                val status = item.requireString("status", itemWhere)
                 when (status) {
                     "preliminary" -> Unit
                     "synthetic" -> throw ContractException("$itemWhere: status=synthetic 的条目不能套用到真机")
@@ -496,35 +496,16 @@ class CalibrationProfile private constructor(
                 val bytes = entries[file]
                     ?: throw ContractException("$itemWhere: 条目文件 $file 不在包内")
                 // 完整性由既有会话清单负责；标定档不新增条目级或整包摘要（items[] 若带 sha256 仅忽略，不核对、不生成）。
-                val body = try {
-                    Json.parseToJsonElement(bytes.decodeToString())
-                } catch (exc: Exception) {
-                    throw ContractException("$where: $file JSON 解析失败（${exc.message}）")
-                }
-                val bodyObj = body as? JsonObject
-                    ?: throw ContractException("$where: $file 根节点必须是对象")
-                // 条目体自带的绑定/来源字段（存在时）必须与索引一致；缺失容忍以兼容 1.0 旧包（如 sample.py 合成条目）。
-                if (bodyObj.containsKey("schema_version")) Contracts.checkSchemaVersion(bodyObj, "$where: $file")
-                fun consistent(field: String, expected: String?) {
-                    val actual = bodyObj[field] ?: return
-                    if (actual !is JsonPrimitive || !actual.isString || actual.content != expected) {
-                        val shown = (actual as? JsonPrimitive)?.content ?: actual.toString()
-                        throw ContractException("$where: $file $field=$shown 与索引登记的 $expected 不一致")
-                    }
-                }
-                consistent("kind", kind)
-                consistent("status", status)
-                consistent("provenance", provenance)
-                consistent("calibration_id", calibrationId)
-                consistent("device_config_hash", hash)
-                parsed.add(Item(kind, status!!, file, bytes))
+                val body = ContractMetadata.parseObject(bytes, "$where: $file")
+                ContractMetadata.checkCalibrationItem(obj, item, itemWhere, body, "$where: $file")
+                parsed.add(Item(kind, status, file, bytes))
             }
 
             val extra = entries.keys - files
             if (extra.isNotEmpty()) {
                 throw ContractException("$where: 包内存在未登记条目: ${extra.sorted().take(3)}")
             }
-            return CalibrationProfile(calibrationId, createdUtc, hash!!, notes, parsed, index, observedCamera, sourceDevice)
+            return CalibrationProfile(calibrationId, createdUtc, hash, notes, parsed, index, observedCamera, sourceDevice)
         }
     }
 }

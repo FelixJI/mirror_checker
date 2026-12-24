@@ -196,10 +196,9 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     measurement = cal.load_json_document(args.measurement, f"--measurement {args.measurement}")
     geometry = {kind: cal.read_geometry_file(path) for kind, path in sources.items() if path}
     index, files = cal.build_profile(package, measurement, geometry, roi_override=cal.parse_roi_cli(args.roi) if args.roi else None)
-    output = cal.write_profile_zip(args.output, index, files)
-    # 回读校验：写出的 ZIP 必须能被同一套索引规则打开，且绑定到源会话的 device_config_hash
-    profile = cal.open_profile(output, device_config_hash=package.device["device_config_hash"])
-    lines = cal.summarize(profile)
+    output, lines = cal.write_profile_with_summary(
+        args.output, index, files, device_config_hash=package.device["device_config_hash"]
+    )
     print(f"标定档已生成并通过回读校验: {output}")
     print(f"  源会话: {args.session}（{package.provenance}）")
     for line in lines:

@@ -308,7 +308,7 @@ def fit_gamma(points: list[dict]) -> dict:
     }
 
 
-def _gamma_conditions(package: SessionPackage, frames: list[dict]) -> tuple[dict | None, str]:
+def _gamma_conditions(package: SessionPackage, frames: list[tuple[str, dict]]) -> tuple[dict | None, str]:
     """只使用固定显示配置与 solid 帧的实际相机结果。"""
     config = package.device["device_config"]
     display = config.get("display", {})
@@ -332,11 +332,11 @@ def _gamma_conditions(package: SessionPackage, frames: list[dict]) -> tuple[dict
         if not isinstance(request, dict) or request.get("mode") != mode:
             return None, "设备相机请求模式与固定曝光配方不一致或缺失"
     actual = set()
-    for frame in frames:
+    for path, frame in frames:
         result = frame.get("capture_result")
         if not isinstance(result, dict):
             return None, "部分灰阶帧缺少 CaptureResult"
-        exposure = _ns(frame.get("exposure_time_ns"), f"灰阶帧 {frame['frame_index']}.exposure_time_ns")
+        exposure = _ns(frame.get("exposure_time_ns"), f"{path}: frames[{frame['frame_index']}].exposure_time_ns")
         iso = result.get("sensitivity_iso", result.get("sensor_sensitivity_iso"))
         if exposure is None or exposure <= 0 or type(iso) is not int or iso <= 0:
             return None, "部分灰阶帧缺少实际曝光或 ISO"
@@ -367,7 +367,7 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
                 level = _solid_level(patterns[frame["pattern_id"]])
                 if level is None:
                     continue
-                solid_frames.append(frame)
+                solid_frames.append((attempt["_path"], frame))
                 roi = resolve_roi(roi_spec, frame["width_px"], frame["height_px"])
                 rois.append(roi)
                 stats = roi_stats(zf.read(f"{base_dir}/{frame['file']}"), frame["width_px"], roi)
@@ -474,6 +474,14 @@ def _ns(value: Any, where: str) -> int | None:
         raise ContractError(f"{where}: 纳秒值超出本机标定计算范围。请核对采集时钟和单位，保留原包并重新导出。") from exc
 
 
+def _check_duration(value: int, where: str) -> None:
+    """标定摘要用浮点毫秒。只检查参与该换算的时长，绝对时间戳仍用整数比较。"""
+    try:
+        float(value)
+    except OverflowError as exc:
+        raise ContractError(f"{where}: 时长超出标定计算范围。请核对采集时钟和单位，保留原包并重新导出。") from exc
+
+
 def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
     """汇总逐帧曝光与时间戳证据，明示时钟域限制；不以回调时刻证明稳定窗口。"""
     recipe = package.recipe
@@ -501,11 +509,13 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
             if exposure is None:
                 exposures_known = False
             else:
+                _check_duration(exposure, f"{where}.exposure_time_ns")
                 exposures.append(exposure)
             post = _ns(frame.get("surface_buffer_post_elapsed_realtime_ns"), f"{where}.surface_buffer_post_elapsed_realtime_ns")
             submit = _ns(frame.get("request_submit_elapsed_realtime_ns"), f"{where}.request_submit_elapsed_realtime_ns")
             wait_ns = submit - post if post is not None and submit is not None else None
             if wait_ns is not None:
+                _check_duration(wait_ns, f"{where}.request_submit_elapsed_realtime_ns 与 surface_buffer_post_elapsed_realtime_ns")
                 waits.append(wait_ns)
                 all_waits.append(wait_ns)
             after = None
@@ -1191,6 +1201,13 @@ def geometry_summary(data: bytes) -> dict:
 
 
 def write_profile_zip(path: str | Path, index: dict, files: dict[str, bytes]) -> Path:
+    """写出经回读及摘要检查的标定 ZIP，保留原有只返回路径的调用方式。"""
+    return write_profile_with_summary(path, index, files)[0]
+
+
+def write_profile_with_summary(
+    path: str | Path, index: dict, files: dict[str, bytes], *, device_config_hash: str | None = None
+) -> tuple[Path, list[str]]:
     """写出自包含标定 ZIP（平铺 index.json + 条目；无目录条目，同输入字节级可复现）。
 
     先写同目录临时文件并回读自检，通过后才原子替换目标：任何异常都不会留下半写的目标文件，
@@ -1229,15 +1246,15 @@ def write_profile_zip(path: str | Path, index: dict, files: dict[str, bytes]) ->
                     zf.writestr(_info(name), data)
             fh.flush()
             os.fsync(fh.fileno())
-        # 回读自检：临时文件必须能按同一套归档规则打开，才允许替换既有输出
-        open_profile(tmp)
+        # 先从实际写出的临时 ZIP 核对绑定并生成摘要。无法解读分析结果时不得替换旧档。
+        lines = summarize(open_profile(tmp, device_config_hash=device_config_hash))
         os.replace(tmp, path)
     except OSError as exc:
         raise ContractError(f"{path}: 写出标定档失败（{exc}）；既有输出未改动") from exc
     finally:
         if tmp.exists():
             tmp.unlink()
-    return path
+    return path, lines
 
 
 def _read_bounded(stream, limit: int, where: str) -> bytes:
@@ -1348,6 +1365,11 @@ def android_importability(profile: dict) -> tuple[bool, str]:
         return False, (
             f"安卓不可导入：条目 {not_preliminary} 的 status 不是 preliminary（synthetic 不能套用真机；validated 由 PR-12 授予，不由导入授予）"
         )
+    source = profile["index"]["applicable_conditions"].get("source_device") or {}
+    android = source.get("android")
+    sdk = android.get("sdk_int") if isinstance(android, dict) else None
+    if (source.get("device_id") or "").strip() and type(sdk) is int and not -(2**31) <= sdk < 2**31:
+        return False, "安卓不可导入：source_device.android.sdk_int 超出整数范围，请核对源设备后重新导出"
     return True, "安卓可导入：provenance=device 且全部条目 preliminary（仅诊断与布局检查，不授予定量资格）"
 
 

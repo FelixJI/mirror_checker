@@ -147,7 +147,10 @@ def check_number(value: object, field: str, where: str, *, minimum: float | None
     """校验有限数值字段，返回 float。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ContractError(f"{where}: {field} 必须是数值，实际为 {type(value).__name__}")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ContractError(f"{where}: {field} 超出有限数值范围") from exc
     if number != number or number in (float("inf"), float("-inf")):
         raise ContractError(f"{where}: {field} 必须是有限数值，实际为 {number!r}")
     if minimum is not None and number <= minimum:

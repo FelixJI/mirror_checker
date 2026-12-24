@@ -808,6 +808,14 @@ class OpenProfileTests(TempCase):
             legacy[name] = _dumps(doc)
         profile = cal.open_profile(_write(_zip(legacy), self.tmp / "legacy_device.zip"))
         self.assertTrue(cal.android_importability(profile)[0])
+        out_of_range = json.loads(legacy["index.json"])
+        out_of_range["applicable_conditions"]["source_device"] = {
+            "device_id": "android-test", "android": {"sdk_int": 2147483648},
+        }
+        invalid = _zip({**legacy, "index.json": _dumps(out_of_range)})
+        tested = cal.open_profile(_write(invalid, self.tmp / "invalid_sdk.zip"))
+        self.assertFalse(cal.android_importability(tested)[0])
+        self.assertIn("sdk_int", cal.summarize(tested)[-1])
         old_index["items"][0]["status"] = "validated"
         legacy["index.json"] = _dumps(old_index)
         legacy["camera_intrinsics.json"] = _dumps({**json.loads(legacy["camera_intrinsics.json"]), "status": "validated"})
@@ -860,6 +868,62 @@ class OpenProfileTests(TempCase):
 
 
 class WriteSafetyTests(TempCase):
+    def test_unrepresentable_exposure_or_wait_never_publishes_a_profile(self):
+        data = device_provenance(fixture_bytes())
+        name = f"{BASE_DIR}/attempt.json"
+        session = _write(data, self.tmp / "capture.zip")
+        measure = _write(_dumps(measurement_doc("device")), self.tmp / "measurement.json")
+        existing = self.tmp / "saved.zip"
+        fresh = self.tmp / "new.zip"
+        report = self.tmp / "report.json"
+
+        def calibrate(path):
+            return run_cli("calibrate", str(session), "--measurement", str(measure),
+                           "--output", str(path), "--report", str(report))
+
+        self.assertEqual(calibrate(existing).returncode, 0)
+        previous, previous_report = existing.read_bytes(), report.read_bytes()
+        huge = "1" + "0" * 399
+        post = "surface_buffer_post_elapsed_realtime_ns"
+        submit = "request_submit_elapsed_realtime_ns"
+        for field, changes in (("exposure_time_ns", {"exposure_time_ns": huge}),
+                               (post, {post: huge, submit: "3"}), (submit, {post: "2", submit: huge})):
+            attempt = json.loads(read_entries(data)[name])
+            attempt["frames"][2].update(changes)
+            session.write_bytes(_rewrite_full(data, {name: _dumps(attempt)}))
+            self.assertEqual(SessionPackage.open(session).total_frames, 18)
+            for dest in (existing, fresh):
+                with self.subTest(field=field, output=dest.name):
+                    result = calibrate(dest)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(existing.read_bytes(), previous)
+                    self.assertEqual(report.read_bytes(), previous_report)
+                    self.assertFalse(fresh.exists())
+                    self.assertIn(name, result.stderr)
+                    self.assertIn("frames[2]", result.stderr)
+                    self.assertIn(field, result.stderr)
+                    self.assertIn("重新导出", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_solid_exposure_error_locates_the_attempt_and_frame(self):
+        data = gray_session([0, 32, 64, 128, 192, 255])
+        package = SessionPackage.open(_write(data, self.tmp / "gray.zip"))
+        package.attempts[0]["frames"][4]["exposure_time_ns"] = "1" + "0" * 5000
+        with self.assertRaisesRegex(ContractError, r"attempt.json.*frames\[4\].exposure_time_ns.*重新导出"):
+            cal.analyze_gray_response(package, None)
+
+    def test_unreadable_summary_is_rejected_before_replacing_a_valid_archive(self):
+        package = SessionPackage.open(FIXTURE)
+        index, files = cal.build_profile(package, measurement_doc())
+        path = cal.write_profile_zip(self.tmp / "saved.zip", index, files)
+        previous = path.read_bytes()
+        body = json.loads(files["screen_mapping.json"])
+        body["m_per_px_x"] = {}
+        with self.assertRaisesRegex(ContractError, "screen_mapping.json"):
+            cal.write_profile_zip(path, index, {**files, "screen_mapping.json": _dumps(body)})
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertFalse(list(self.tmp.glob("*.tmp")))
+
     def test_cli_preflights_all_input_and_output_aliases(self):
         session = _write(fixture_bytes(), self.tmp / "session.zip")
         measure = _write(_dumps(measurement_doc()), self.tmp / "measure.json")
