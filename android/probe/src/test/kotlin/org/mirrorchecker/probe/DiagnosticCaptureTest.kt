@@ -504,6 +504,48 @@ class DiagnosticCaptureTest {
         assertEquals(18, SessionPackage.open(archive).totalFrames)
     }
 
+    @Test
+    fun `本地目录隔离非法 JSON 和坐标说明，合法扩展字段按原数字精度导出`() {
+        val root = directory.newFolder()
+        val store = DiagnosticSessionStore(root)
+        val neighbor = prepared(store).publish()
+        val source = unpackSyntheticSession(root)
+        val manifest = source.resolve("session.json")
+        val original = Json.parseToJsonElement(manifest.readText()).jsonObject
+        val text = original.toString()
+        val saved = store.selected(source.name.removePrefix("session-"))
+        val coords = original.getValue("coordinate_conventions").jsonObject
+        for (changed in listOf(
+            text.replace("\"provenance\":\"synthetic\"", "\"provenance\":synthetic"),
+            text.replaceFirst("\"size_bytes\":", "\"size_bytes\":0"),
+            text.replaceFirst("{", "{\"x\":UNKNOWN,"),
+            text.replaceFirst("{", "{\"x\":\"a\tb\","),
+            JsonObject(original + ("coordinate_conventions" to JsonObject(coords + ("mirror_frame" to JsonPrimitive(0))))).toString(),
+        )) {
+            manifest.writeText(changed)
+            val listing = store.listing()
+            assertEquals(listOf(neighbor), listing.completed)
+            assertEquals(saved.id, listing.problems.single().id)
+            assertThrows(IllegalStateException::class.java) { store.selected(saved.id) }
+            assertNull(store.configHashOf(saved))
+            assertThrows(IllegalStateException::class.java) { store.writeZip(saved, ByteArrayOutputStream()) }
+        }
+        checkExport(store, neighbor, DiagnosticCaptureRecipe)
+
+        val numbers = "null,false,true,-0,1.2e+2,-3E-2,12345678901234567890123456789"
+        val escaped = """["a\"b","c\\d","\u0009","\t","\n","UNKNOWN"]"""
+        manifest.writeText(text.replaceFirst("{", "{\r\n\t\"x\" : [$numbers,$escaped], "))
+        val archive = directory.newFile()
+        archive.outputStream().use { store.writeZip(store.selected(saved.id), it) }
+        assertEquals(18, SessionPackage.open(archive).totalFrames)
+        ZipFile(archive).use { zip ->
+            val exported = zip.getInputStream(zip.getEntry("session.json")).bufferedReader().use { it.readText() }
+            assertTrue(exported.contains(numbers))
+            val values = Json.parseToJsonElement(exported).jsonObject.getValue("x").jsonArray.last().jsonArray
+            assertEquals(listOf("a\"b", "c\\d", "\t", "\t", "\n", "UNKNOWN"), values.map { it.jsonPrimitive.content })
+        }
+    }
+
     private fun unpackSyntheticSession(root: File): File =
         ZipFile(File("../../tests/fixtures/synthetic_session_v1.zip")).use { zip ->
             val text = zip.getInputStream(zip.getEntry("session.json")).bufferedReader().use { it.readText() }

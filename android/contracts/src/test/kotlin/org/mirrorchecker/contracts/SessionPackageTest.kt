@@ -112,6 +112,50 @@ class SessionPackageTest {
         assertTrue(pkg.manifestFileCount > 0)
     }
 
+    @Test
+    fun `会话和已登记的元数据都拒绝非 JSON 字面值与未转义控制符`() {
+        val entries = readEntries(fixtureFile())
+        fun extra(path: String, value: String): ByteArray {
+            val source = entries.getValue(path).decodeToString()
+            return source.replaceFirst("{", "{\"extra\":[$value],").encodeToByteArray()
+        }
+        for (invalid in listOf("UNKNOWN", "True", "01", "+1", "-.2", "1.", "3e-", "NaN", "\"a\tb\"", "\"a\u0000b\"")) {
+            rewritten(mapOf("session.json" to extra("session.json", invalid)), fixManifest = false) { file ->
+                val error = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+                assertTrue(error.message, error.message!!.contains("session.json"))
+            }
+        }
+        // 同步更新既有文件登记，以验证即便文件字节与清单一致也要检查正文。
+        rejects(mapOf("experiment.json" to extra("experiment.json", "3e-")), "experiment.json", "JSON")
+    }
+
+    @Test
+    fun `会话头及坐标说明必须是非空字符串`() {
+        fun reject(session: ByteArray, key: String) {
+            rewritten(mapOf("session.json" to session), fixManifest = false) { file ->
+                val error = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+                assertTrue(error.message, error.message!!.contains(key))
+            }
+        }
+        for (key in listOf("session_id", "created_utc", "provenance", "transfer_status")) {
+            reject(editSessionJson { JsonObject(it - key) }, key)
+        }
+        for (bad in listOf(null, JsonPrimitive("ms"), JsonPrimitive(1))) {
+            reject(editSessionJson { session ->
+                val units = session.getValue("units") as JsonObject
+                withObject(session, "units", if (bad == null) JsonObject(units - "time") else withObject(units, "time", bad))
+            }, "time")
+        }
+        for (key in listOf("image_coordinates", "screen_coordinates", "mirror_frame")) {
+            for (bad in listOf(JsonPrimitive(""), JsonPrimitive(0), JsonPrimitive(false))) {
+                reject(editSessionJson { session ->
+                    val conv = session.getValue("coordinate_conventions") as JsonObject
+                    withObject(session, "coordinate_conventions", withObject(conv, key, bad))
+                }, key)
+            }
+        }
+    }
+
     private val attemptDir = "patches/P0001/attempts/A001"
     private val attemptPath = "$attemptDir/attempt.json"
 

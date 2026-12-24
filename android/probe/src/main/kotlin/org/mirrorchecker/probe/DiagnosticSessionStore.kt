@@ -1,6 +1,5 @@
 package org.mirrorchecker.probe
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -181,8 +180,7 @@ class DiagnosticSessionStore(root: File) {
     private fun readSession(id: String, forExport: Boolean = false): Session = try {
         val directory = sessionDirectory(id)
         val bytes = readMetadataBytes(directory, Contracts.SESSION_MANIFEST_NAME)
-        val manifest = Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
-            ?: error("会话清单格式无效")
+        val manifest = SessionPackage.parseSessionManifest(bytes)
         check(manifest["session_id"] == JsonPrimitive(id)) { "清单编号与目录编号不符" }
         check(manifest["capture_status"] == JsonPrimitive("complete")) { "会话未完整提交" }
 

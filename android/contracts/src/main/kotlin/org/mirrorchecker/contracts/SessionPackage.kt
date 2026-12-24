@@ -6,7 +6,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.zip.ZipInputStream
 
@@ -57,12 +56,14 @@ class SessionPackage private constructor(
     companion object {
         private const val RECOVERY = "请保留原包，重新导出同次记录。若源记录仍冲突，请新建尝试整组重采，不要拼帧。"
         private val pathSegment = Regex("[A-Za-z0-9._-]+")
+        private const val TOKEN_BOUNDARIES = " \t\r\n{}[]:,\""
+        private val jsonLiteral = Regex("""true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
 
         fun open(file: File): SessionPackage {
             val entries = readZipEntries(file)
             val sessionBytes = entries[Contracts.SESSION_MANIFEST_NAME]
                 ?: throw ContractException("$file: 会话缺少 ${Contracts.SESSION_MANIFEST_NAME}")
-            val session = parseJson(sessionBytes, Contracts.SESSION_MANIFEST_NAME)
+            val session = parseSessionManifest(sessionBytes)
             validateHeader(session)
             val files = parseManifest(session)
             validateArchive(files, entries)
@@ -110,9 +111,36 @@ class SessionPackage private constructor(
             return entries
         }
 
+        /** ZIP 与本地目录的 session.json 都走与关联元数据相同的严格 JSON 入口。 */
+        fun parseSessionManifest(data: ByteArray): JsonObject = parseJson(data, Contracts.SESSION_MANIFEST_NAME)
+
+        // kotlinx 的树解析会保留未加引号的任意字面值，并接受字符串中的原始控制符。
+        // 这里只检查这两类词法问题。结构和转义仍由原解析器处理，数字不转成浮点数。
+        private fun checkJsonTokens(text: String) {
+            var quoted = false
+            var escaped = false
+            var i = 0
+            while (i < text.length) {
+                val ch = text[i++]
+                when {
+                    quoted && ch < ' ' -> throw IllegalArgumentException("字符串中有未转义的控制符")
+                    escaped -> escaped = false
+                    quoted && ch == '\\' -> escaped = true
+                    ch == '"' -> quoted = !quoted
+                    !quoted && ch !in TOKEN_BOUNDARIES -> {
+                        val start = i - 1
+                        while (i < text.length && text[i] !in TOKEN_BOUNDARIES) i++
+                        require(jsonLiteral.matches(text.substring(start, i))) { "位置 $start 的 JSON 字面值无效" }
+                    }
+                }
+            }
+        }
+
         private fun parseJson(data: ByteArray, where: String): JsonObject {
             val element = try {
-                Json.parseToJsonElement(data.decodeToString(throwOnInvalidSequence = true))
+                val text = data.decodeToString(throwOnInvalidSequence = true)
+                checkJsonTokens(text)
+                Json.parseToJsonElement(text)
             } catch (exc: Exception) {
                 throw ContractException("$where: JSON 解析失败（${exc.message}）")
             }
@@ -157,38 +185,42 @@ class SessionPackage private constructor(
                     "$where: package_kind 不被支持（本契约只描述 ${Contracts.PACKAGE_KIND_CAPTURE_SESSION}）"
                 )
             }
-            Contracts.checkEnum(session["provenance"]?.jsonPrimitive?.contentOrNull, Contracts.PROVENANCES, "provenance", where)
+            session.requireString("session_id", where)
+            session.requireString("created_utc", where)
+            Contracts.checkEnum(session.requireString("provenance", where), Contracts.PROVENANCES, "provenance", where)
             captureStatus(session, where)
-            Contracts.checkEnum(session["transfer_status"]?.jsonPrimitive?.contentOrNull, Contracts.TRANSFER_STATUSES, "transfer_status", where)
+            Contracts.checkEnum(session.requireString("transfer_status", where), Contracts.TRANSFER_STATUSES, "transfer_status", where)
 
             if (session.containsKey("support_status")) {
                 Contracts.checkEnum(
-                    (session["support_status"] as? JsonPrimitive)?.contentOrNull,
+                    session.requireString("support_status", where),
                     setOf("diagnostic"), "support_status", where,
                 )
             }
             val units = session.requireObject("units", where)
-            if (units["length"]?.jsonPrimitive?.contentOrNull != Contracts.UNIT_LENGTH) {
+            if (units["length"] != JsonPrimitive(Contracts.UNIT_LENGTH)) {
                 throw ContractException(
                     "$where: units.length: 未知长度单位 ${units["length"]}（契约只允许 '${Contracts.UNIT_LENGTH}'，米）"
                 )
             }
-            if (units["angle"]?.jsonPrimitive?.contentOrNull != Contracts.UNIT_ANGLE) {
+            if (units["angle"] != JsonPrimitive(Contracts.UNIT_ANGLE)) {
                 throw ContractException(
                     "$where: units.angle: 未知角度单位 ${units["angle"]}（契约只允许 '${Contracts.UNIT_ANGLE}'，弧度）"
                 )
             }
 
+            if (units["time"] != JsonPrimitive("s")) {
+                throw ContractException("$where: units.time: 时间单位必须是 's'（秒）")
+            }
             val conv = session.requireObject("coordinate_conventions", where)
-            if (conv["transform"]?.jsonPrimitive?.contentOrNull != Contracts.TRANSFORM_CONVENTION) {
+            if (conv["transform"] != JsonPrimitive(Contracts.TRANSFORM_CONVENTION)) {
                 throw ContractException(
                     "$where: coordinate_conventions.transform: 变换方向约定错误，必须声明为 '${Contracts.TRANSFORM_CONVENTION}'" +
                         "（from_frame 坐标变换到 to_frame）"
                 )
             }
             for (key in listOf("image_coordinates", "screen_coordinates", "mirror_frame")) {
-                conv[key]?.jsonPrimitive?.contentOrNull
-                    ?: throw ContractException("$where: coordinate_conventions.$key 必须是非空字符串说明")
+                conv.requireString(key, "$where: coordinate_conventions")
             }
         }
 
