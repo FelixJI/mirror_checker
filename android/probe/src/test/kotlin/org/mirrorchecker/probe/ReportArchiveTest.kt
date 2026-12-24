@@ -38,7 +38,40 @@ class ReportArchiveTest {
         val inspection = report.substringBefore("\"observation\"").trimEnd().removeSuffix(",")
             .replace("synthetic", "inspection_only").replace("simulation", "session")
             .replace("station_id", "session_id") + "}"
-        assertTrue(read(inspection).any { "会话检查" in it })
+        val legacy = read(inspection)
+        assertTrue(legacy.any { "会话检查" in it })
+        assertTrue(legacy.any { "仅校验数据结构" in it })
+        assertTrue(legacy.none { "距离" in it || "倍率" in it })
+    }
+
+    @Test
+    fun sessionSummaryUsesCountsAndLocalGuidanceOnly() {
+        val inspection = report.substringBefore("\"observation\"")
+            .replace("synthetic", "inspection_only").replace("simulation", "session")
+            .replace("\"station_id\":\"plane\"", """
+                "session_id":"group","provenance":"device","capture_status":"complete","attempts":2,"frames":10
+            """.trimIndent()) + """
+                "capture_review":{"version":"raw8-1","next_step":"点击打开外部附件","attempts":2,"frames":10,
+                "pairs":2,"unchanged_pairs":1,"lower_white_pairs":1,"conflict_frames":0}}
+            """.trimIndent()
+        val lines = read(inspection)
+        assertTrue(lines.any { "设备来源记录" in it && "10 帧" in it })
+        assertTrue(lines.any { "相同 1 对" in it })
+        assertTrue(lines.any { "未核对原包" in it && "曝光" in it })
+        assertTrue(lines.none { "距离" in it || "倍率" in it || "外部附件" in it })
+        val darker = read(inspection.replace("unchanged_pairs\":1", "unchanged_pairs\":0"))
+        assertTrue(darker.any { "白帧均值低于黑帧 1 对" in it })
+        assertTrue(darker.any { "不凭均值判定重采" in it })
+        assertThrows(Exception::class.java) { read(inspection.replace("lower_white_pairs\":1", "lower_white_pairs\":2")) }
+        val aborted = read(inspection.replace("complete", "aborted"))
+        assertTrue(aborted.any { "先找回" in it })
+        val unknown = read(inspection.replace("raw8-1", "later"))
+        assertTrue(unknown.any { "不支持此复核版本" in it })
+        assertTrue(unknown.none { "曝光" in it })
+        for (bad in listOf("\"1\"", "3", "-1", "null")) {
+            assertThrows(Exception::class.java) { read(inspection.replace("pairs\":1", "pairs\":$bad")) }
+        }
+        assertThrows(Exception::class.java) { read(inspection.replaceFirst("frames\":10", "frames\":11")) }
     }
 
     @Test

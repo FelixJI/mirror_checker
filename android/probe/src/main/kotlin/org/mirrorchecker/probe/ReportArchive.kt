@@ -43,11 +43,17 @@ object ReportArchive {
             when (report.requireString("status", "报告")) {
                 "inspection_only" -> {
                     require(source["kind"] == JsonPrimitive("session") && "observation" !in report)
-                    add("会话检查 · 仅校验数据结构")
+                    add("会话检查 · 不判断成像质量")
                     add("会话 " + source.label("session_id"))
+                    if ("capture_review" in report) {
+                        addAll(captureLines(source, report.requireObject("capture_review", "报告")))
+                    } else {
+                        add("此报告仅校验数据结构。需要原帧复核时，请在电脑上重新导入原包。")
+                    }
                 }
                 "synthetic" -> {
                     require(source["kind"] == JsonPrimitive("simulation"))
+                    require("capture_review" !in report) { "模拟报告不应含会话原帧复核" }
                     add("模拟单站 " + source.label("station_id"))
                     val observation = report.requireObject("observation", "报告")
                     require(observation["quantitative"] == JsonPrimitive(false) &&
@@ -66,16 +72,65 @@ object ReportArchive {
                         }
                         else -> error("不支持的观察状态")
                     }
+                    add("观察距离 ${params.positive("eye_distance_m")} m")
+                    add("目标距离 ${params.positive("target_distance_m")} m")
                 }
                 else -> error("不支持的报告状态")
             }
-            add("观察距离 ${params.positive("eye_distance_m")} m")
-            add("目标距离 ${params.positive("target_distance_m")} m")
             add("任务 " + report.label("job_id"))
             add("标定档 " + if (inputs["calibration_id"] == JsonNull) "无" else inputs.label("calibration_id"))
             add("计算版本 " + inputs.label("code_commit"))
             add("输入包 SHA-256  $digest")
         }
+    }
+
+    // 外部报告不含原帧。仅读取可核对的计数，不展示报告自带的任意操作指令。
+    private fun captureLines(source: JsonObject, review: JsonObject): List<String> {
+        if (review["version"] != JsonPrimitive("raw8-1")) {
+            return listOf("不支持此复核版本。请回到生成报告的电脑核对原包。")
+        }
+        val status = source.label("capture_status")
+        val attempts = source.count("attempts")
+        val frames = source.count("frames")
+        val pairs = review.count("pairs")
+        val unchanged = review.count("unchanged_pairs")
+        val lowerWhite = review.count("lower_white_pairs")
+        val conflicts = review.count("conflict_frames")
+        require(attempts == review.count("attempts") && frames == review.count("frames") &&
+            attempts <= frames && (attempts == 0) == (frames == 0) &&
+            unchanged <= pairs && lowerWhite <= pairs - unchanged &&
+            pairs <= frames / 2 && conflicts <= frames) { "原帧复核计数不一致" }
+        val origin = when (source.label("provenance")) {
+            "synthetic" -> "合成会话"
+            "device" -> "设备来源记录"
+            else -> error("未知会话来源")
+        }
+        val hint = when (status) {
+            "collecting" -> "仍在采集，等待保存后导出完整组"
+            "aborted" -> "采集中止，先找回同次完整记录"
+            "complete" -> {
+                require(attempts > 0) { "完整会话缺少原帧" }
+                when {
+                    conflicts > 0 -> "先核对原组和导出副本"
+                    source["transfer_status"] == JsonPrimitive("transferring") -> "先确认本次传输已结束"
+                    unchanged > 0 -> "先核对黑白原帧、顺序、遮挡和曝光"
+                    lowerWhite > 0 -> "核对图案顺序与曝光时序，不凭均值判定重采"
+                    else -> "逐帧核对亮暗、条带和图案顺序"
+                }
+            }
+            else -> error("未知采集状态")
+        }
+        return listOf(
+            "$origin · $attempts 次尝试 · $frames 帧 · raw8-1",
+            "黑白配对 $pairs 对，其中逐像素相同 $unchanged 对，白帧均值低于黑帧 $lowerWhite 对。亮度登记冲突 $conflicts 帧。",
+            "平板未核对原包。请在电脑工作台对照原帧。$hint。"
+        )
+    }
+
+    private fun JsonObject.count(key: String): Int {
+        val count = (get(key) as? JsonPrimitive)?.content?.toIntOrNull()
+        require(count != null && count >= 0 && get(key) == JsonPrimitive(count)) { "原帧复核计数无效" }
+        return count
     }
 
     private fun JsonObject.label(key: String): String = requireString(key, "报告").also { value ->

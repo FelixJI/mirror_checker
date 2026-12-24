@@ -139,6 +139,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         print("  合成样本仅供回归，请勿将档案用于真机。")
     else:
         print("  请核对同一台设备与配置，按 H03 检查原帧的亮暗、混帧和稳定性。")
+    print("  需要复核原帧时，请用电脑工作台导入此 ZIP，或运行 solve 生成诊断报告。")
     return 0
 
 
@@ -252,6 +253,7 @@ def _export(path, data):
 
 
 def _cmd_solve(args):
+    from mirror_core.capture_report import guidance
     from mirror_core.jobs import Jobs, report_zip
     import json
 
@@ -270,6 +272,11 @@ def _cmd_solve(args):
     if report["status"] == "synthetic":
         _export(folder / "result.json", jobs.read(ident, "result"))
     print(report.get("reason", "模拟回放完成"), folder)
+    if "capture_review" in report:
+        for line in guidance(report):
+            print(f"  {line}")
+        if report["source"]["frames"]:
+            print(f'  查看原帧请用 python -m mirror_cli workbench --directory "{output}"，选择任务 {ident}。')
     return 0
 
 
