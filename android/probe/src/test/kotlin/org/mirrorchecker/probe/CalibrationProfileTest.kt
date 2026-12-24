@@ -469,7 +469,7 @@ class CalibrationProfileTest {
     fun `指数表示的 SDK 在源档和本机均按实际版本核对，冲突先于采集拒绝`() {
         val root = directory.newFolder()
         val sessions = DiagnosticSessionStore(root)
-        for (literal in listOf("34e0", "340e-1", "\"34e0\"", "3.4e1")) {
+        for (literal in listOf("34e0", "340e-1", "\"34e0\"", "3.4e1", "\" 34e0 \"", "\"\\t340e-1\"", "\"34\\n\"")) {
             val otherSdk = Json.parseToJsonElement(literal)
             val profile = read(profileZip(sourceDevice = sourceWithSdk(otherSdk)))
             assertEquals(34, profile.sourceDevice!!.sdkInt)
@@ -478,7 +478,7 @@ class CalibrationProfileTest {
             }
             assertTrue(error.message, error.message!!.contains("SDK"))
         }
-        val same = read(profileZip(sourceDevice = sourceWithSdk(Json.parseToJsonElement("330E-1"))))
+        val same = read(profileZip(sourceDevice = sourceWithSdk(JsonPrimitive("\r 330E-1\n"))))
         assertEquals(33, same.sourceDevice!!.sdkInt)
         for (literal in listOf("3.4e1", "2147483648e0")) {
             val current = JsonObject(platform + ("sdk_int" to Json.parseToJsonElement(literal)))

@@ -425,7 +425,7 @@ class SessionPackageTest {
         val largeSdk = withObject(android, "sdk_int", JsonPrimitive(2_147_483_648L))
         rejects(source(withObject(same, "android", largeSdk)), "source_device.android.sdk_int")
         fun sdk(value: String) = source(withObject(same, "android", withObject(android, "sdk_int", JsonPrimitive(value))))
-        for (conflict in listOf("34", "+034", "-34", "34e0", "340E-1", "0034e+00")) {
+        for (conflict in listOf("34", "+034", "-34", "34e0", "340E-1", "0034e+00", " 34e0 ", "\t340e-1", "34\n")) {
             rejects(sdk(conflict), "source_device.android.sdk_int")
         }
         for (literal in listOf("34e0", "340E-1", "34.0", "3.4e1", "2147483648e0")) {
@@ -433,7 +433,7 @@ class SessionPackageTest {
             rejects(source(withObject(same, "android", other)), "source_device.android.sdk_int")
         }
         // 数字字符串兼容旧档。与本机相同，或无法作为十进制 Int 读取时，均无已知冲突。
-        for (sameOrUnknown in listOf("+033", "33e0", "330E-1", "34.0", "３４", "2147483648")) {
+        for (sameOrUnknown in listOf("+033", "33e0", "330E-1", " 33 ", "\r330e-1\n", "34.0", "３４", "2147483648")) {
             rewritten(sdk(sameOrUnknown)) { assertEquals(18, SessionPackage.open(it).totalFrames) }
         }
         for ((key, value) in mapOf(

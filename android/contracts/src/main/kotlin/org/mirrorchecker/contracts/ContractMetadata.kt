@@ -69,8 +69,10 @@ object ContractMetadata {
      */
     fun recordedSdk(android: JsonObject?): String? {
         val value = android?.get("sdk_int") as? JsonPrimitive ?: return null
-        if (value.isString && !legacySdk.matches(value.content)) return null
-        val number = value.content.toDoubleOrNull() ?: return null
+        // 旧档可在数值文本两端带 JSON 空白。只接受完整值，不截取前缀。
+        val text = value.content.trim(' ', '\t', '\r', '\n')
+        if (value.isString && !legacySdk.matches(text)) return null
+        val number = text.toDoubleOrNull() ?: return null
         val sdk = number.toInt()
         if (sdk.toDouble() == number) return sdk.toString()
         return if (value.isString) null else value.content

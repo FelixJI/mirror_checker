@@ -513,7 +513,10 @@ def _check_source_device(source: Any, device: dict, where: str) -> None:
         if type(value) in (int, float):
             return value
         # 安卓旧档还接受可还原为 Int 的十进制和指数形式字符串，如 "033"、"330e-1"。
-        if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+(?:[eE][+-]?[0-9]+)?", value):
+        if isinstance(value, str):
+            value = value.strip(" \t\r\n")
+            if not re.fullmatch(r"[+-]?[0-9]+(?:[eE][+-]?[0-9]+)?", value):
+                return None
             number = float(value)
             if -(2**31) <= number < 2**31 and number.is_integer():
                 return int(number)

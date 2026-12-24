@@ -171,11 +171,12 @@ class CaptureRecordTests(unittest.TestCase):
         index["applicable_conditions"]["source_device"] = {**source, "android": {"sdk_int": "033"}}
         self.changes[name] = canonical_json_bytes(index)
         self.assertEqual(self.open_package().total_frames, 18)
-        for raw in (b"33e0", b"330E-1", b'"33e0"', b'"+033"', b'"34.0"', b'"2147483648"'):
+        for raw in (b"33e0", b"330E-1", b'"33e0"', b'" 33e0 "', b'"\\r330E-1\\n"', b'"+033"', b'"34.0"', b'"2147483648"'):
             with self.subTest(sdk=raw):
                 self.changes[name] = canonical_json_bytes(index).replace(b'"033"', raw)
                 self.assertEqual(self.open_package().total_frames, 18)
-        for raw in (b"34e0", b"340E-1", b"3.4e1", b'"34e0"', b'"0034e+00"', b"2147483648e0"):
+        for raw in (b"34e0", b"340E-1", b"3.4e1", b'"34e0"', b'"0034e+00"', b"2147483648e0",
+                    b'" 34e0 "', b'" 34 "', b'"\\t340e-1"', b'"34\\n"'):
             with self.subTest(sdk=raw):
                 self.changes[name] = canonical_json_bytes(index).replace(b'"033"', raw)
                 with self.assertRaisesRegex(contracts.ContractError, "source_device.android.sdk_int.*重新导出"):
