@@ -7,9 +7,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import org.mirrorchecker.contracts.ContractException
+import org.mirrorchecker.contracts.ContractMetadata
 import org.mirrorchecker.contracts.Contracts
 import org.mirrorchecker.contracts.JsonUtil
 import org.mirrorchecker.contracts.SessionPackage
@@ -329,10 +329,15 @@ class DiagnosticSessionStore(root: File) {
                 DeviceEvidence("unusable", null, "档案源设备记录缺少 device_id，操作者确认同一实物设备，未经核验，仅诊断")
             }
         }
+        val sdk = ContractMetadata.recordedSdk(platform)
+        val currentSdk = sdk?.toIntOrNull()
+        check(sdk == null || currentSdk != null) {
+            "本机 android.sdk_int 不是有效的整数版本，无法核对。请检查设备信息后重新采集"
+        }
         val check = source.verify(
             deviceId, model, buildFingerprint,
             platform["version_release"]?.let { (it as? JsonPrimitive)?.contentOrNull },
-            platform["sdk_int"]?.let { (it as? JsonPrimitive)?.intOrNull },
+            currentSdk,
         )
         check(check.ok) {
             "标定档案 ${profile.calibrationId} 不能套用：${check.detail}；请在当前设备上重新采集并重新生成档案"

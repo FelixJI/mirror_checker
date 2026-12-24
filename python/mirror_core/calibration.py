@@ -1368,8 +1368,9 @@ def android_importability(profile: dict) -> tuple[bool, str]:
     source = profile["index"]["applicable_conditions"].get("source_device") or {}
     android = source.get("android")
     sdk = android.get("sdk_int") if isinstance(android, dict) else None
-    if (source.get("device_id") or "").strip() and type(sdk) is int and not -(2**31) <= sdk < 2**31:
-        return False, "安卓不可导入：source_device.android.sdk_int 超出整数范围，请核对源设备后重新导出"
+    if (source.get("device_id") or "").strip() and type(sdk) in (int, float):
+        if not -(2**31) <= sdk < 2**31 or int(sdk) != sdk:
+            return False, "安卓不可导入：source_device.android.sdk_int 不是有效的整数版本，请核对源设备后重新导出"
     return True, "安卓可导入：provenance=device 且全部条目 preliminary（仅诊断与布局检查，不授予定量资格）"
 
 

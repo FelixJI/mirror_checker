@@ -312,7 +312,7 @@ class SourceDevice(
             val sdkInt = sdk?.toIntOrNull()
             if (!deviceId.isNullOrBlank() && sdk != null && sdkInt == null) {
                 throw ContractException(
-                    "$where: android.sdk_int 超出 Android 支持的整数范围，无法核对。请核对档案与源设备后重新导出"
+                    "$where: android.sdk_int 不是 Android 支持的整数版本，无法核对。请核对档案与源设备后重新导出"
                 )
             }
             val fingerprint = string("build_fingerprint") ?: (android?.get("build_fingerprint") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull

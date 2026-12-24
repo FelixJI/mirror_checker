@@ -812,10 +812,12 @@ class OpenProfileTests(TempCase):
         out_of_range["applicable_conditions"]["source_device"] = {
             "device_id": "android-test", "android": {"sdk_int": 2147483648},
         }
-        invalid = _zip({**legacy, "index.json": _dumps(out_of_range)})
-        tested = cal.open_profile(_write(invalid, self.tmp / "invalid_sdk.zip"))
-        self.assertFalse(cal.android_importability(tested)[0])
-        self.assertIn("sdk_int", cal.summarize(tested)[-1])
+        for raw in (b"2147483648", b"2147483648e0"):
+            with self.subTest(sdk=raw):
+                invalid = _zip({**legacy, "index.json": _dumps(out_of_range).replace(b"2147483648", raw)})
+                tested = cal.open_profile(_write(invalid, self.tmp / "invalid_sdk.zip"))
+                self.assertFalse(cal.android_importability(tested)[0])
+                self.assertIn("sdk_int", cal.summarize(tested)[-1])
         old_index["items"][0]["status"] = "validated"
         legacy["index.json"] = _dumps(old_index)
         legacy["camera_intrinsics.json"] = _dumps({**json.loads(legacy["camera_intrinsics.json"]), "status": "validated"})

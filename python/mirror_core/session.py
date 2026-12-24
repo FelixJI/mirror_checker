@@ -510,15 +510,13 @@ def _check_source_device(source: Any, device: dict, where: str) -> None:
         return value if isinstance(value, str) and value.strip() else None
 
     def sdk_number(value):
-        if type(value) is int:
+        if type(value) in (int, float):
             return value
-        # 安卓旧档解析也会读取可转换为 Int 的数字字符串。跳过前导零后再转换。
-        if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
-            digits = value.lstrip("+-0") or "0"
-            if len(digits) <= 10:
-                number = int(digits) * (-1 if value.startswith("-") else 1)
-                if -(2 ** 31) <= number < 2 ** 31:
-                    return number
+        # 安卓旧档还接受可还原为 Int 的十进制和指数形式字符串，如 "033"、"330e-1"。
+        if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+(?:[eE][+-]?[0-9]+)?", value):
+            number = float(value)
+            if -(2**31) <= number < 2**31 and number.is_integer():
+                return int(number)
         return None
 
     def recorded(obj):

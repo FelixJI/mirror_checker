@@ -8,7 +8,7 @@ import java.nio.charset.CharacterCodingException
 
 /** 会话读取、标定档导入与重开共用的元数据检查。 */
 object ContractMetadata {
-    private val signedDecimal = Regex("[+-]?[0-9]+")
+    private val legacySdk = Regex("[+-]?[0-9]+(?:[eE][+-]?[0-9]+)?")
     // 1.0 清单的 patches/attempts 和正文的 frames 等结构只需数层。保留扩展余量，
     // 在建树前限制容器深度，以免解析、比较清单和导出时递归耗尽线程栈。
     private const val MAX_JSON_DEPTH = 64
@@ -63,12 +63,17 @@ object ContractMetadata {
         return element as? JsonObject ?: throw ContractException("$where: 根节点必须是对象")
     }
 
-    /** 兼容旧档的十进制 Int 字符串。JSON 整数即使超出 Int 也不能当作缺失跳过。 */
+    /**
+     * 与 PC 端保留相同的 JSON 数字含义。旧档既可能写 "033"，也可能写 "330e-1"。
+     * 不把非整数截断为版本号，也不把超出 Int 的 JSON 数字当成没有登记。
+     */
     fun recordedSdk(android: JsonObject?): String? {
         val value = android?.get("sdk_int") as? JsonPrimitive ?: return null
-        if (!signedDecimal.matches(value.content)) return null
-        if (value.isString) return value.content.toIntOrNull()?.toString()
-        return if (value.content == "-0") "0" else value.content
+        if (value.isString && !legacySdk.matches(value.content)) return null
+        val number = value.content.toDoubleOrNull() ?: return null
+        val sdk = number.toInt()
+        if (sdk.toDouble() == number) return sdk.toString()
+        return if (value.isString) null else value.content
     }
 
     /** 调用方先校验索引必需字段和允许的条目状态。旧档可省略扩展绑定，已声明的值必须一致。 */
