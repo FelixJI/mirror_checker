@@ -110,7 +110,40 @@ def is_analysis_item(kind, status, body, where):
     return generated
 
 
-def check_evidence(index, statuses, analysis, where):
+def _check_geometry(extrinsics, mapping):
+    if extrinsics is None:
+        return
+    path, doc = extrinsics
+    for axis in ("width_m", "height_m"):
+        if axis not in doc:
+            continue  # 旧外参可能没有尺寸记录，不能据此补写实测值。
+        value = check_number(doc[axis], axis, path, minimum=0)
+        reading = mapping["effective_luminous_" + axis]
+        expected, tolerance = float(reading["value"]), float(reading["error_estimate_m"])
+        if abs(value - expected) > tolerance:
+            raise ContractError(f"{path}: {axis}={value:g} m 与屏幕映射实测 {expected:g}±{tolerance:g} m 不符，"
+                                "请核对外参所用的屏幕尺寸和单位")
+
+
+def _check_camera_count(observed, total, where):
+    if observed is None:
+        return
+    path = f"{where}: applicable_conditions.observed_camera"
+    if not isinstance(observed, dict) or type(observed.get("frames_checked")) is not int or observed["frames_checked"] != total:
+        raise ContractError(f"{path}.frames_checked 与时序记录的 {total} 帧不一致")
+    fields = observed.get("fields")
+    if not isinstance(fields, dict):
+        raise ContractError(f"{path}.fields 必须是对象")
+    for name, record in fields.items():
+        if not isinstance(record, dict):
+            raise ContractError(f"{path}.fields.{name} 必须是对象")
+        missing = record.get("missing_frames", 0)
+        for key, limit in (("missing_frames", total), ("distinct_values", total - missing if type(missing) is int else 0)):
+            if key in record and (type(record[key]) is not int or not 0 <= record[key] <= limit):
+                raise ContractError(f"{path}.fields.{name}.{key} 与可用帧数不符")
+
+
+def check_evidence(index, statuses, analysis, where, extrinsics):
     conditions = index["applicable_conditions"]
     if (any(status != "validated" for status in statuses.values())
             and conditions.get("quantitative_ready", False) is not False):
@@ -138,6 +171,9 @@ def check_evidence(index, statuses, analysis, where):
     for i, field in enumerate(("source.session_id", "operator")):
         if len({pair[i] for pair in origins.values()}) != 1:
             raise ContractError(f"{where}: 屏幕映射、灰阶与时序的 {field} 不一致，请保留原件并用同一份记录重新生成")
-    check_readings(analysis["gray_response"], analysis["display_exposure_timing"])
+    _check_geometry(extrinsics, analysis["screen_mapping"][1])
+    timing = analysis["display_exposure_timing"]
+    check_readings(analysis["gray_response"], timing)
+    _check_camera_count(conditions.get("observed_camera"), timing[1]["frames_total"], where)
     session_id, operator = origins["screen_mapping"]
     return {"session_id": session_id, "operator": operator}

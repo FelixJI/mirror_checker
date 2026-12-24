@@ -5,13 +5,15 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import java.math.BigInteger
 import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
-private fun JsonElement.record(where: String): JsonObject =
+internal fun JsonElement.record(where: String): JsonObject =
     this as? JsonObject ?: throw ContractException("$where 必须是对象")
 
-private fun JsonObject.frames(where: String): JsonArray {
+internal fun JsonObject.frames(where: String): JsonArray {
     val frames = requireArray("frames", where)
     if (frames.isEmpty() || requireInt("n_frames", where) != frames.size) {
         throw ContractException("$where.n_frames 与非空 frames 数量不符")
@@ -21,86 +23,6 @@ private fun JsonObject.frames(where: String): JsonArray {
 
 private fun JsonObject.index(where: String): Int = requireInt("frame_index", where).also {
     if (it < 0) throw ContractException("$where.frame_index 必须为非负整数")
-}
-
-// 回调等待由两次回调的时刻相减，负值也是诊断证据。曝光时长只能非负。
-// 数值比较保留所有十进制位，浮点数只用于确认可以换算为毫秒。
-private val decimalNs = Regex("0|-?[1-9][0-9]*")
-private class DurationRange(private val key: String) {
-    private var min: BigInteger? = null
-    private var max: BigInteger? = null
-
-    fun add(frame: JsonObject, where: String) {
-        if (frame[key] == JsonNull) return
-        val raw = (frame[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        if (raw == null || !decimalNs.matches(raw) || (key == "exposure_time_ns" && raw.startsWith('-')) ||
-            raw.toDoubleOrNull()?.isFinite() != true
-        ) {
-            throw ContractException("$where.$key 必须是可换算为有限毫秒的十进制纳秒字符串或 null")
-        }
-        val ns = raw.toBigInteger()
-        min = min?.min(ns) ?: ns
-        max = max?.max(ns) ?: ns
-    }
-
-    fun check(timing: JsonObject, where: String) {
-        if (min == null) {
-            if (timing[key] != JsonNull) throw ContractException("$where: $key 全部未知，汇总必须为 null")
-            return
-        }
-        val summary = timing.requireObject(key, where)
-        if (summary["min"] != JsonPrimitive(min) || summary["max"] != JsonPrimitive(max)) {
-            throw ContractException("$where: $key 的 min/max 与逐帧时长不符")
-        }
-    }
-}
-
-private fun timingFrames(timing: JsonObject, where: String): MutableMap<Pair<String, Int>, String> {
-    val verified = when (timing["clock_domain_relation_verified"]) {
-        JsonPrimitive(true) -> true
-        JsonPrimitive(false) -> false
-        else -> throw ContractException("$where: clock_domain_relation_verified 必须是布尔值")
-    }
-    if (verified) timing.nonBlank("clock_domain_method", where)
-    val attempts = timing.requireArray("attempts", where)
-    if (attempts.isEmpty()) throw ContractException("$where: attempts 不能为空")
-    val ids = mutableSetOf<String>()
-    val patterns = mutableMapOf<Pair<String, Int>, String>()
-    val sources = mutableSetOf<JsonPrimitive>()
-    val exposures = DurationRange("exposure_time_ns")
-    val waits = DurationRange("callback_wait_ns")
-    for ((i, item) in attempts.withIndex()) {
-        val path = "$where: attempts[$i]"
-        val attempt = item.record(path)
-        val id = attempt.nonBlank("attempt", path)
-        if (!ids.add(id)) throw ContractException("$path.attempt 重复")
-        for ((j, value) in attempt.frames(path).withIndex()) {
-            val at = "$path.frames[$j]"
-            val frame = value.record(at)
-            val key = id to frame.index(at)
-            if (patterns.put(key, frame.nonBlank("pattern_id", at)) != null) {
-                throw ContractException("$at.frame_index 在本次 attempt 中重复")
-            }
-            val source = frame.requireString("timestamp_source", at)
-            Contracts.checkEnum(source, Contracts.TIMESTAMP_SOURCES, "timestamp_source", at)
-            if (verified && source != "REALTIME") {
-                throw ContractException("$at.timestamp_source 非 REALTIME，不能声明 clock_domain_relation_verified")
-            }
-            sources += JsonPrimitive(source)
-            exposures.add(frame, at)
-            waits.add(frame, at)
-        }
-    }
-    if (timing.requireInt("frames_total", where) != patterns.size) {
-        throw ContractException("$where: frames_total 与逐帧记录不符")
-    }
-    val listed = timing.requireArray("timestamp_sources", where)
-    if (listed.size != sources.size || listed.toSet() != sources) {
-        throw ContractException("$where: timestamp_sources 必须与逐帧来源一致且无重复")
-    }
-    exposures.check(timing, where)
-    waits.check(timing, where)
-    return patterns
 }
 
 private fun roiPixels(roi: JsonObject, where: String): Long {
@@ -125,18 +47,61 @@ private fun JsonObject.checkMean(key: String, where: String, expected: Double?) 
     }
 }
 
-/** 复算已记录的灰阶汇总。不重读图像、不重做拟合，也不把时钟域一致当作屏幕稳定。 */
+private fun JsonObject.fixedExposure(where: String): JsonPrimitive {
+    val conditions = requireObject("conditions", where)
+    val path = "$where.conditions"
+    if (conditions.requireNumber("brightness", path) <= 0) {
+        throw ContractException("$path.brightness 必须为正")
+    }
+    Contracts.checkEnum(conditions.requireString("camera_mode", path), setOf("manual", "ae_lock"), "camera_mode", path)
+    val iso = conditions["sensitivity_iso"] as? JsonPrimitive
+    if (iso == null || iso.isString || !iso.content.matches(Regex("[1-9][0-9]*"))) {
+        throw ContractException("$path.sensitivity_iso 必须为正整数")
+    }
+    val exposure = Contracts.checkNsTimestamp(conditions["exposure_time_ns"], "exposure_time_ns", path)
+    if (exposure == "0") throw ContractException("$path.exposure_time_ns 必须为正")
+    return JsonPrimitive(exposure)
+}
+
+/** 固定在档内给定的 γ，只核对线性系数和残差，不搜索最优 γ。 */
+private fun JsonObject.checkFit(means: Map<Int, Double>, where: String) {
+    val gamma = requireNumber("gamma", where)
+    if (gamma !in 0.3..3.0 || abs(gamma * 200 - (gamma * 200).roundToInt()) > 1e-9) {
+        throw ContractException("$where.gamma 必须在 0.3–3 内，步长为 0.005")
+    }
+    val xs = means.keys.map { (it / 255.0).pow(gamma) }
+    val ys = means.values.toList()
+    val mx = xs.average()
+    val my = ys.average()
+    // 黑白端点均存在，分母严格为正。
+    val b = xs.indices.sumOf { (xs[it] - mx) * (ys[it] - my) } / xs.sumOf { (it - mx).pow(2) }
+    val a = my - b * mx
+    val rms = sqrt(xs.indices.sumOf { (ys[it] - (a + b * xs[it])).pow(2) } / xs.size)
+    fun check(key: String, expected: Double) {
+        val value = requireNumber(key, where)
+        if (abs(value - expected) > 1e-8 || (key == "rms_residual_y" && value < 0)) {
+            throw ContractException("$where.$key 与 gamma 及灰阶均值不符")
+        }
+    }
+    check("a", a)
+    check("b", b)
+    check("rms_residual_y", rms)
+}
+
+/** 复算已记录的灰阶汇总。不重读图像，也不把时钟域一致当作屏幕稳定。 */
 internal fun checkCalibrationStatistics(gray: JsonObject, where: String, timing: JsonObject, timingPath: String) {
-    val patterns = timingFrames(timing, timingPath)
+    val records = timingFrames(timing, timingPath)
     val pixels = roiPixels(gray.requireObject("roi", where), "$where: roi")
     val levels = gray.requireArray("levels", where)
     val points = gray.requireArray("points", where)
     if (levels.isEmpty() || gray.requireInt("distinct_levels", where) != levels.size || points.size != levels.size) {
         throw ContractException("$where: distinct_levels、levels 与 points 须非空且数量一致")
     }
+    val fitPath = "$where: gamma_fit"
+    val fit = gray["gamma_fit"]?.takeUnless { it == JsonNull }?.record(fitPath)
+    val exposure = fit?.fixedExposure(fitPath)
+    val means = linkedMapOf<Int, Double>()
     var previous = -1
-    var black: Double? = null
-    var white: Double? = null
     for ((i, entry) in points.withIndex()) {
         val path = "$where: points[$i]"
         val point = entry.record(path)
@@ -152,8 +117,12 @@ internal fun checkCalibrationStatistics(gray: JsonObject, where: String, timing:
             val frame = raw.record(at)
             val key = frame.nonBlank("attempt", at) to frame.index(at)
             // 逐个消费时序记录，剩余帧可以是条纹等不参与灰阶统计的图案。
-            if (patterns.remove(key) != frame.nonBlank("pattern_id", at)) {
+            val reference = records.remove(key)
+            if (reference?.get("pattern_id") != JsonPrimitive(frame.nonBlank("pattern_id", at))) {
                 throw ContractException("$at: attempt、frame_index 和 pattern_id 在 $timingPath 中无匹配或重复引用")
+            }
+            if (exposure != null && reference["exposure_time_ns"] != exposure) {
+                throw ContractException("$at: $fitPath.conditions.exposure_time_ns 与 $timingPath 对应帧不一致")
             }
             if (frame["n_pixels"] != JsonPrimitive(pixels)) throw ContractException("$at.n_pixels 与 roi 面积不符")
             val mean = frame.requireNumber("mean_y", at)
@@ -162,21 +131,19 @@ internal fun checkCalibrationStatistics(gray: JsonObject, where: String, timing:
         }
         val mean = sum / frames.size
         point.checkMean("mean_y", path, mean)
-        if (level == 0) black = mean
-        if (level == 255) white = mean
+        means[level] = mean
     }
+    val black = means[0]
+    val white = means[255]
     val contrast = if (black != null && white != null) white - black else null
     gray.checkMean("black_level_y", where, black)
     gray.checkMean("white_level_y", where, white)
     gray.checkMean("contrast_y", where, contrast)
-    if ("gamma_fit" in gray && gray["gamma_fit"] != JsonNull) {
-        val fit = gray.requireObject("gamma_fit", where)
-        val path = "$where: gamma_fit"
+    if (fit != null) {
         if (levels.size < 6 || contrast == null || contrast <= 0.0) {
-            throw ContractException("$path 至少需要 6 个灰阶，且白端须高于黑端")
+            throw ContractException("$fitPath 至少需要 6 个灰阶，且白端须高于黑端")
         }
-        if (fit.requireNumber("gamma", path) !in 0.3..3.0) throw ContractException("$path.gamma 必须在 0.3–3 内")
-        if (fit.requireNumber("rms_residual_y", path) < 0.0) throw ContractException("$path.rms_residual_y 不能为负")
-        if (fit["levels_used"] != levels) throw ContractException("$path.levels_used 与 levels 不一致")
+        if (fit["levels_used"] != levels) throw ContractException("$fitPath.levels_used 与 levels 不一致")
+        fit.checkFit(means, fitPath)
     }
 }

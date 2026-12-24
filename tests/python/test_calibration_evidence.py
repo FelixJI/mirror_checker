@@ -8,7 +8,7 @@ from mirror_core.contracts import ContractError
 from mirror_core.session import SessionPackage
 
 from .test_calibration_profile import (
-    TempCase, _dumps, _rewrite_full, _write, _zip, geometry_bytes, measurement_doc, run_cli,
+    TempCase, _dumps, _rewrite_full, _write, _zip, geometry_bytes, gray_session, measurement_doc, run_cli,
 )
 from .util import FIXTURE, fixture_bytes, read_entries
 
@@ -125,12 +125,83 @@ class CalibrationEvidenceTests(TempCase):
         frame = timing["attempts"][0]["frames"][0]
         frame.update(exposure_time_ns=str(ns), callback_wait_ns="-2")
         timing["exposure_time_ns"]["max"] = ns
+        timing["callback_wait_meets_recipe_min_gap"] = False
         timing["callback_wait_ns"] = timing["attempts"][0]["callback_wait_ns"] = {"min": -2, "max": -2}
         files = {k: _dumps(v) for k, v in self.docs.items()}
         checked = cal.open_profile(_write(_zip(files), self.tmp / "exposure.zip"))
         self.assertIn("-2 ns", "\n".join(cal.summarize(checked)))
         self.check_rejected(self.variants("display_exposure_timing", "exposure_time_ns.max", ns + 1),
                             "exposure_time_ns")
+
+    def test_fit_matches_exposure_and_recorded_gray_points(self):
+        data = gray_session([0, 32, 64, 128, 192, 255], repeats=3, callbacks=True)
+        profile = self.build(data)
+        self.docs = {k: json.loads(v) for k, v in read_entries(profile.read_bytes()).items()}
+        for field, value in (
+            ("conditions", ...), ("conditions.camera_mode", "auto"), ("conditions.sensitivity_iso", -10),
+            ("conditions.brightness", 0), ("conditions.exposure_time_ns", "900000000"),
+            ("gamma", 1.8), ("a", 5), ("b", -10), ("rms_residual_y", 40),
+        ):
+            with self.subTest(field=field):
+                self.check_rejected(self.variants("gray_response", "gamma_fit." + field, value), "gamma_fit")
+        timing = self.docs["display_exposure_timing.json"]
+        timing["exposure_known"] = False
+        self.check_rejected(self.variants("display_exposure_timing", "attempts.0.frames.2.exposure_time_ns", None),
+                            "gamma_fit")
+        # 同一采集还包含未参与拟合、曝光未知的条纹帧。不能用全轮条件代替灰阶帧条件。
+        attempt = timing["attempts"][0]
+        last = attempt["frames"][-1]
+        attempt["frames"].append(dict(last, frame_index=len(attempt["frames"]), pattern_id="extra-stripe",
+                                      sensor_timestamp_ns=str(int(last["sensor_timestamp_ns"]) + 40000000),
+                                      exposure_time_ns=None))
+        attempt["n_frames"] += 1
+        timing["frames_total"] += 1
+        self.docs["index.json"]["applicable_conditions"].pop("observed_camera")
+        files = {k: _dumps(v) for k, v in self.docs.items()}
+        checked = cal.open_profile(_write(_zip(files), self.tmp / "extra.zip"))
+        self.assertIn("γ=2.", "\n".join(cal.summarize(checked)))
+
+    def test_attempt_and_session_time_claims_have_frame_evidence(self):
+        data = gray_session([0, 32, 64, 128, 192, 255], repeats=3, callbacks=True)
+        self.docs = {k: json.loads(v) for k, v in read_entries(self.build(data).read_bytes()).items()}
+        for field, value in (
+            ("attempts.0.timestamp_sources", ["UNKNOWN"]), ("attempts.0.callback_wait_ns.min", 999999999),
+            ("attempts.0.frames.1.sensor_timestamp_ns", "0"), ("attempts.0.frame_interval_ns.median", 1),
+            ("attempts.0.frames.0.frame_index", 100), ("attempts.0.frame_interval_ns.max", 5),
+            ("attempts.0.frames.1.exposure_after_request_submit", True),
+            ("exposure_after_request_submit", True), ("callback_wait_meets_recipe_min_gap", True),
+            ("exposure_known", False),
+        ):
+            with self.subTest(field=field):
+                self.check_rejected(self.variants("display_exposure_timing", field, value), "display_exposure_timing")
+        for key in ("frames_checked", "fields.focus_distance_diopters.missing_frames"):
+            self.check_rejected(self.variants("index", "applicable_conditions.observed_camera." + key, 999),
+                                "observed_camera")
+
+    def test_extrinsic_size_uses_the_original_measurement_tolerance(self):
+        extra = {"screen_extrinsics": geometry_bytes("screen_extrinsics", source={"session_id": "other"})}
+        index, files = cal.build_profile(self.package, measurement_doc(), extra)
+        self.docs = {k: json.loads(v) for k, v in files.items()}
+        self.docs["index.json"] = index
+        for field in ("width_m", "height_m"):
+            with self.subTest(field=field):
+                self.check_rejected(self.variants("screen_extrinsics", field, .9), field)
+        allowed = self.variants("screen_extrinsics", "width_m", .2005)
+        cal.open_profile(_write(_zip(allowed), self.tmp / "within.zip"))
+
+    def test_legacy_structure_does_not_imply_verified_analysis(self):
+        files = {k.removeprefix("calibration/"): v for k, v in read_entries(fixture_bytes()).items()
+                 if k.startswith("calibration/")}
+        legacy = json.loads(files["response.json"])
+        legacy.update(roi={}, distinct_levels=1, levels=[127], black_level_y=0, white_level_y=700,
+                      gamma_fit={"gamma": -5, "rms_residual_y": 0})
+        files["response.json"] = _dumps(legacy)
+        profile = cal.open_profile(_write(_zip(files), self.tmp / "legacy.zip"))
+        lines = "\n".join(cal.summarize(profile))
+        self.assertIn("来源未核对", lines)
+        self.assertNotIn("γ=", lines)
+        self.assertNotIn("白 700", lines)
+        self.assertNotIn("残差来自", lines)
 
     def test_check_both_length_and_uncertainty_per_pixel(self):
         mapping = self.docs["screen_mapping.json"]

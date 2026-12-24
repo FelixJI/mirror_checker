@@ -317,8 +317,11 @@ class CalibrationProfileTest {
             }
             if (geometry == both) assertTrue(note.contains("缺项为无"))
         }
-        // 旧式结构的 missing_kinds=[] 不可靠，仍按登记条目计算，不推断其分析来源。
-        val old = read(profileZip())
+        // 旧式结构的 missing_kinds=[] 不可靠，仍按登记条目计算，不推断其分析来源或展示未核对的拟合。
+        val oldGray = Json.parseToJsonElement(entryBody("gray_response").decodeToString()).jsonObject
+        val fit = buildJsonObject { put("gamma", 2.345) }
+        val old = read(profileZip(entryOverride = "gray_response.json" to canonical(JsonObject(oldGray + ("gamma_fit" to fit)))))
+        assertFalse((old.summary() + old.evidenceNote()).contains("2.345"))
         assertEquals(setOf(intrinsics, extrinsics, "display_exposure_timing"), old.evidence.missingKinds)
         assertTrue(old.evidenceNote().contains("来源会话未知"))
         assertTrue(old.evidenceNote().contains("display_exposure_timing"))
@@ -417,6 +420,23 @@ class CalibrationProfileTest {
     }
 
     @Test
+    fun `独立屏幕外参如有尺寸须落在对应实测误差内`() {
+        val kind = "screen_extrinsics"
+        fun archive(key: String, value: JsonElement) = pcZip(listOf(kind)) { name, body ->
+            if (name == kind) JsonObject(body + (key to value)) else body
+        }
+        assertEquals(ID, read(archive("width_m", JsonPrimitive(0.2005))).calibrationId)
+        assertEquals(ID, read(archive("height_m", JsonPrimitive(0.1345))).calibrationId)
+        for ((key, value) in listOf(
+            "width_m" to JsonPrimitive(0.202), "height_m" to JsonPrimitive(0.133),
+            "width_m" to JsonNull, "height_m" to JsonPrimitive("0.135"),
+        )) {
+            val error = assertThrows(ContractException::class.java) { read(archive(key, value)) }
+            assertTrue(error.message, error.message!!.contains("$kind.json") && error.message!!.contains(key))
+        }
+    }
+
+    @Test
     fun `PC 档曝光期间屏幕稳定性未知`() {
         for (bad in listOf(JsonPrimitive(true), JsonPrimitive(false), JsonPrimitive("stable"), JsonNull)) {
             rejectPc("display_exposure_timing", "display_stable_during_exposure") {
@@ -509,6 +529,131 @@ class CalibrationProfileTest {
     }
 
     @Test
+    fun `PC 时序每轮独立核对帧序、来源、等待范围与传感器时间戳`() {
+        val range = buildJsonObject { put("min", 0); put("max", 0) }
+        for ((path, wrong) in listOf(
+            "frames.2.frame_index" to JsonPrimitive(7),
+            "frames.1.sensor_timestamp_ns" to JsonPrimitive("10000000"),
+            "frames.0.sensor_timestamp_ns" to JsonPrimitive("-1"),
+            "frames.2.sensor_timestamp_ns" to JsonPrimitive(30000001),
+            "timestamp_sources" to JsonArray(listOf(JsonPrimitive("REALTIME"))),
+            "callback_wait_ns" to range, "frame_interval_ns" to range,
+        )) {
+            rejectPc("display_exposure_timing", path.substringAfterLast('.')) {
+                it.changed("attempts.0.$path", wrong)
+            }
+        }
+    }
+
+    @Test
+    fun `PC 时序不能把未知汇总改为通过，也不能未核对时钟就声明曝光先后`() {
+        for ((path, wrong) in listOf(
+            "callback_wait_meets_recipe_min_gap" to JsonPrimitive(true),
+            "recipe_wait_strategy.min_gap_ns" to JsonPrimitive(-1),
+            "exposure_after_request_submit" to JsonPrimitive(false),
+            "attempts.0.frames.0.exposure_after_request_submit" to JsonPrimitive(true),
+            "exposure_known" to JsonPrimitive(true), "clock_domain_method" to JsonPrimitive(" "),
+        )) {
+            rejectPc("display_exposure_timing", path.substringAfterLast('.')) { it.changed(path, wrong) }
+        }
+    }
+
+    private fun readTiming(timing: JsonObject) = read(pcZip { kind, doc ->
+        if (kind == "display_exposure_timing") JsonObject(doc + timing) else doc
+    })
+
+    private fun rejectTiming(timing: JsonObject, path: String, value: JsonElement) {
+        val error = assertThrows(ContractException::class.java) { readTiming(timing.changed(path, value)) }
+        assertTrue(error.message, error.message!!.contains(path.substringAfterLast('.')))
+    }
+
+    @Test
+    fun `已确认时钟映射时混合来源仍允许局部比较，任何反例优先于未知`() {
+        val waits = buildJsonObject { put("min", 9); put("max", 9) }
+        val timing = analyses.getValue("display_exposure_timing").jsonObject
+            .changed("clock_domain_method", JsonPrimitive("合成验证"))
+            .changed("attempts.0.frames.0.callback_wait_ns", JsonPrimitive("9"))
+            .changed("attempts.0.callback_wait_ns", waits).changed("callback_wait_ns", waits)
+            .changed("callback_wait_meets_recipe_min_gap", JsonPrimitive(false))
+            .changed("attempts.0.frames.0.exposure_after_request_submit", JsonPrimitive(true))
+            .changed("attempts.0.frames.1.exposure_after_request_submit", JsonPrimitive(false))
+            .changed("exposure_after_request_submit", JsonPrimitive(false))
+        assertEquals(ID, readTiming(timing).calibrationId)
+        rejectTiming(timing, "attempts.0.frames.0.exposure_after_request_submit", JsonNull)
+        rejectTiming(timing, "attempts.0.frames.2.exposure_after_request_submit", JsonPrimitive(true))
+        rejectTiming(timing, "exposure_after_request_submit", JsonNull)
+        rejectTiming(timing, "callback_wait_meets_recipe_min_gap", JsonNull)
+        val incomplete = timing.changed("recipe_wait_strategy.min_gap_ns", JsonPrimitive("9"))
+            .changed("callback_wait_meets_recipe_min_gap", JsonNull)
+        assertEquals(ID, readTiming(incomplete).calibrationId)
+        rejectTiming(incomplete, "callback_wait_meets_recipe_min_gap", JsonPrimitive(true))
+    }
+
+    @Test
+    fun `全帧同源且有等待时可通过，帧间隔中位数按 Python 偶数项舍入`() {
+        val realtime = JsonArray(listOf(JsonPrimitive("REALTIME")))
+        val waits = buildJsonObject { put("min", 10); put("max", 12) }
+        val intervals = buildJsonObject { put("min", 10000000); put("max", 10000001); put("median", 10000000.5) }
+        var timing = analyses.getValue("display_exposure_timing").jsonObject
+            .changed("clock_domain_method", JsonPrimitive("合成验证"))
+            .changed("clock_domain_relation_verified", JsonPrimitive(true))
+            .changed("attempts.0.frames.2.timestamp_source", JsonPrimitive("REALTIME"))
+            .changed("timestamp_sources", realtime).changed("attempts.0.timestamp_sources", realtime)
+            .changed("attempts.0.frame_interval_ns", intervals)
+            .changed("attempts.0.callback_wait_ns", waits).changed("callback_wait_ns", waits)
+            .changed("callback_wait_meets_recipe_min_gap", JsonPrimitive(true))
+            .changed("exposure_after_request_submit", JsonPrimitive(true))
+        for (i in 0..2) {
+            timing = timing.changed("attempts.0.frames.$i.callback_wait_ns", JsonPrimitive((10 + i).toString()))
+                .changed("attempts.0.frames.$i.exposure_after_request_submit", JsonPrimitive(true))
+        }
+        assertEquals(ID, readTiming(timing).calibrationId)
+        rejectTiming(timing, "clock_domain_relation_verified", JsonPrimitive(false))
+        rejectTiming(timing, "exposure_after_request_submit", JsonNull)
+        rejectTiming(timing, "attempts.0.callback_wait_ns", JsonNull)
+        rejectTiming(timing, "attempts.0.frame_interval_ns.median", JsonPrimitive(10000000))
+        val large = timing.changed("attempts.0.frames.0.sensor_timestamp_ns", JsonPrimitive("0"))
+            .changed("attempts.0.frames.1.sensor_timestamp_ns", JsonPrimitive("9007199254740992"))
+            .changed("attempts.0.frames.2.sensor_timestamp_ns", JsonPrimitive("18014398509481986"))
+            .changed("attempts.0.frame_interval_ns", buildJsonObject {
+                put("min", 9007199254740992L)
+                put("max", 9007199254740994L)
+                put("median", 9007199254740992.0)
+            })
+        assertEquals(ID, readTiming(large).calibrationId)
+        rejectTiming(large, "attempts.0.frame_interval_ns.median", JsonPrimitive(9007199254740993L))
+    }
+
+    @Test
+    fun `未记录观测时可显式为 null，未声明时钟方法及曝光完整性时保留未知`() {
+        val profile = read(pcZip { name, body ->
+            when (name) {
+                "conditions" -> JsonObject(body + ("observed_camera" to JsonNull))
+                "display_exposure_timing" -> JsonObject(body - "exposure_known" - "clock_domain_method")
+                else -> body
+            }
+        })
+        assertNull(profile.observedCamera)
+    }
+
+    @Test
+    fun `PC 相机观测计数应与标定档时序对应`() {
+        val observed = observed(frames = 3)
+        fun JsonObject.withObservation(value: JsonObject) = JsonObject(this + ("observed_camera" to value))
+        assertEquals(ID, read(pcZip { name, body ->
+            if (name == "conditions") body.withObservation(observed) else body
+        }).calibrationId)
+        for ((path, wrong) in listOf(
+            "frames_checked" to JsonPrimitive(4),
+            "fields.crop_region_px.missing_frames" to JsonPrimitive(4),
+            "fields.crop_region_px.distinct_values" to JsonPrimitive(1),
+            "fields.crop_region_px.distinct_values" to JsonPrimitive(-1),
+        )) {
+            rejectPc("conditions", path.substringAfterLast('.')) { it.withObservation(observed.changed(path, wrong)) }
+        }
+    }
+
+    @Test
     fun `PC 灰阶逐帧核对像素数、均值和时序引用`() {
         val first = "points.0.frames.0"
         for ((path, wrong) in listOf(
@@ -526,6 +671,8 @@ class CalibrationProfileTest {
     @Test
     fun `PC 灰阶允许合成六级拟合，时序允许异常负等待并精确比较超长时长`() {
         val values = listOf(0, 51, 102, 153, 204, 255)
+        // 六点恰好满足 Y = 3 + 225 × (level/255)^2。
+        val means = listOf(3, 12, 39, 84, 147, 228)
         val levels = JsonArray(values.map { JsonPrimitive(it) })
         val largest = "18446744073709551617"
         val other = "18446744073709551616"
@@ -533,17 +680,19 @@ class CalibrationProfileTest {
             put("attempt", "P1/A1")
             put("frame_index", i)
             put("pattern_id", "solid-$level")
-            put("mean_y", level)
+            put("mean_y", means[i])
             put("n_pixels", 128)
             put("timestamp_source", "REALTIME")
-            put("exposure_time_ns", JsonNull)
+            put("sensor_timestamp_ns", "1844674407370955162$i")
+            put("exposure_after_request_submit", true)
+            put("exposure_time_ns", "5000000")
             put("callback_wait_ns", when (i) { 0 -> "-2"; 1 -> largest; else -> other })
         }
         val frames = values.mapIndexed(::record)
         val points = values.mapIndexed { i, level ->
             buildJsonObject {
                 put("level", level)
-                put("mean_y", level)
+                put("mean_y", means[i])
                 put("n_frames", 1)
                 put("frames", JsonArray(listOf(frames[i])))
             }
@@ -552,20 +701,62 @@ class CalibrationProfileTest {
             put("levels", levels)
             put("points", JsonArray(points))
             put("distinct_levels", 6)
-            put("black_level_y", 0)
-            put("white_level_y", 255)
-            put("contrast_y", 255)
-            put("gamma_fit", buildJsonObject { put("gamma", 1); put("rms_residual_y", 0); put("levels_used", levels) })
+            put("black_level_y", 3)
+            put("white_level_y", 228)
+            put("contrast_y", 225)
+            put("gamma_fit", buildJsonObject {
+                put("gamma", 2)
+                put("a", 3)
+                put("b", 225)
+                put("rms_residual_y", 0)
+                put("levels_used", levels)
+                put("conditions", buildJsonObject {
+                    put("brightness", 0.7)
+                    put("camera_mode", "manual")
+                    put("sensitivity_iso", 100)
+                    put("exposure_time_ns", "5000000")
+                })
+            })
         }
+        val waits = buildJsonObject { put("min", -2); put("max", Json.parseToJsonElement(largest)) }
+        val realtime = JsonArray(listOf(JsonPrimitive("REALTIME")))
         val timing = buildJsonObject {
             put("clock_domain_relation_verified", true)
             put("clock_domain_method", "合成验证")
-            put("frames_total", 6)
-            put("timestamp_sources", JsonArray(listOf(JsonPrimitive("REALTIME"))))
-            put("exposure_time_ns", JsonNull)
-            put("callback_wait_ns", buildJsonObject { put("min", -2); put("max", Json.parseToJsonElement(largest)) })
+            put("frames_total", 7)
+            put("timestamp_sources", realtime)
+            put("exposure_time_ns", buildJsonObject { put("min", 5000000); put("max", 5000000) })
+            put("exposure_known", false)
+            put("callback_wait_ns", waits)
+            put("recipe_wait_strategy", buildJsonObject { put("min_gap_ns", "0") })
+            put("callback_wait_meets_recipe_min_gap", false)
+            put("exposure_after_request_submit", JsonNull)
             put("attempts", buildJsonArray {
-                add(buildJsonObject { put("attempt", "P1/A1"); put("n_frames", 6); put("frames", JsonArray(frames)) })
+                add(buildJsonObject {
+                    put("attempt", "P1/A1")
+                    put("n_frames", 6)
+                    put("timestamp_sources", realtime)
+                    put("frame_interval_ns", buildJsonObject { put("min", 1); put("max", 1); put("median", 1) })
+                    put("callback_wait_ns", waits)
+                    put("frames", JsonArray(frames))
+                })
+                // 条纹帧不参与拟合，曝光和回调时刻可以未知。
+                add(buildJsonObject {
+                    put("attempt", "P1/A2")
+                    put("n_frames", 1)
+                    put("timestamp_sources", realtime)
+                    put("frame_interval_ns", JsonNull)
+                    put("callback_wait_ns", JsonNull)
+                    put("frames", buildJsonArray { add(buildJsonObject {
+                        put("frame_index", 0)
+                        put("pattern_id", "stripes")
+                        put("sensor_timestamp_ns", "0")
+                        put("timestamp_source", "REALTIME")
+                        put("exposure_time_ns", JsonNull)
+                        put("callback_wait_ns", JsonNull)
+                        put("exposure_after_request_submit", JsonNull)
+                    }) })
+                })
             })
         }
         fun archive(g: JsonObject = gray, t: JsonObject = timing) = pcZip { kind, doc ->
@@ -581,11 +772,31 @@ class CalibrationProfileTest {
         assertTrue(error.message!!.contains("callback_wait_ns"))
         for ((path, value) in listOf(
             "gamma_fit.gamma" to JsonPrimitive(-5), "gamma_fit.rms_residual_y" to JsonPrimitive(-0.1),
+            "gamma_fit.conditions" to JsonNull,
+            "gamma_fit.conditions.brightness" to JsonPrimitive(0),
+            "gamma_fit.conditions.brightness" to Json.parseToJsonElement("1e999"),
+            "gamma_fit.conditions.camera_mode" to JsonPrimitive("auto"),
+            "gamma_fit.conditions.sensitivity_iso" to JsonPrimitive(0),
+            "gamma_fit.conditions.sensitivity_iso" to JsonPrimitive(100.0),
+            "gamma_fit.conditions.exposure_time_ns" to JsonPrimitive(5000000),
+            "gamma_fit.conditions.exposure_time_ns" to JsonPrimitive("0"),
+            "gamma_fit.conditions.exposure_time_ns" to JsonPrimitive("5000001"),
+            "gamma_fit.gamma" to JsonPrimitive(1.995), "gamma_fit.gamma" to JsonPrimitive(2.001),
+            "gamma_fit.a" to JsonPrimitive(3.01), "gamma_fit.b" to JsonPrimitive(224.9),
+            "gamma_fit.rms_residual_y" to JsonPrimitive(0.01),
             "gamma_fit.levels_used" to JsonArray(levels.reversed()), "contrast_y" to JsonPrimitive(200),
             "black_level_y" to JsonPrimitive(1), "white_level_y" to JsonPrimitive(254),
         )) {
             val invalid = assertThrows(ContractException::class.java) { read(archive(g = gray.changed(path, value))) }
             assertTrue(invalid.message, invalid.message!!.contains(path.substringAfterLast('.')))
+        }
+        val locked = gray.changed("gamma_fit.conditions.camera_mode", JsonPrimitive("ae_lock"))
+        assertEquals(ID, read(archive(g = locked)).calibrationId)
+        val exposure = "attempts.0.frames.5.exposure_time_ns"
+        val drift = timing.changed(exposure, JsonPrimitive("5000001")).changed("exposure_time_ns.max", JsonPrimitive(5000001))
+        for (changed in listOf(timing.changed(exposure, JsonNull), drift)) {
+            val invalid = assertThrows(ContractException::class.java) { read(archive(t = changed)) }
+            assertTrue(invalid.message, invalid.message!!.contains("exposure_time_ns"))
         }
     }
 

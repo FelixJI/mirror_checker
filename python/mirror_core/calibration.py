@@ -1383,7 +1383,7 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
         ends = f"黑 {black:.1f} / 白 {white:.1f} Y" if black is not None and white is not None else "黑/白端点缺失"
         roi = doc["roi"]
         if g is not None:
-            guidance = "γ 使用这些灰阶拟合，残差来自同一批帧。请另用留出帧验证，勿据此判定定量精度。"
+            guidance = "已按档中 γ 和灰阶均值核对系数及同批残差，未搜索最优 γ。请用独立留出帧验证，勿据此判定定量精度。"
         elif doc["distinct_levels"] < MIN_GAMMA_LEVELS or black is None or white is None:
             guidance = (f"若要拟合 γ，先找回含黑、白且至少 {MIN_GAMMA_LEVELS} 级的记录。"
                         "缺少此类帧时用 H05 标定配方采集，仅检查数据包无需重采。")
@@ -1412,6 +1412,10 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
         ]
         if missing:
             lines.append(f"共 {len(frames)} 帧，有 {missing} 帧曝光未知。已知范围无法代表全部帧，请复核原始采集记录。")
+        if doc["callback_wait_meets_recipe_min_gap"] is False:
+            lines.append("回调等待未满足配方要求。请核对等待策略和逐帧时序，不能由此推断屏幕稳定。")
+        if doc["exposure_after_request_submit"] is False:
+            lines.append("档内有曝光早于请求提交的记录。请先核对时钟映射和对应帧，不要据此判断同步。")
         if wait and wait["min"] < 0:
             lines.append(f"回调等待最小值为 {wait['min']} ns，存在负间隔。请核对逐帧回调顺序和时钟来源。")
         return lines
@@ -1474,7 +1478,7 @@ def summarize(profile: dict) -> list[str]:
         lines.append("缺项: 索引未声明 missing_kinds（1.0 旧版索引）")
     if origin:
         lines.append(f"三项分析来自会话 {origin['session_id']}，记录人 {origin['operator']}。只核对档内记录，未重读源帧。")
-        lines.append("已按档内逐帧记录核对灰阶均值与时长范围。未重做拟合，未验证时钟或屏幕稳定性。")
+        lines.append("已按档内逐帧记录核对灰阶均值与时序。未重做拟合，未验证时钟或屏幕稳定性。")
     else:
         lines.append("未识别本版三项分析，来源未核对。使用前请找回原会话与测量记录。")
     lines.append("按已登记的五类条目核对，缺项: " + (", ".join(missing) + "（不能用于定量采集）" if missing else "无"))
@@ -1492,6 +1496,9 @@ def summarize(profile: dict) -> list[str]:
     if index["provenance"] == "device":
         lines.append("导入前须人工确认同一台实物设备，并复核系统版本、亮度、曝光与几何条件")
     for item in index["items"]:
+        if not origin and item["kind"] in ANALYZED_FILES:
+            lines.append(f"{item['kind']}: 旧版或外部记录，无 PR-06 分析字段组合可供核对，仅列登记状态。")
+            continue
         try:
             lines.extend(_item_lines(item, entries[item["file"]]))
         except ContractError:

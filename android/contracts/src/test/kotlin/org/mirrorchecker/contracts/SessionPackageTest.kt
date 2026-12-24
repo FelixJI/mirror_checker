@@ -277,6 +277,12 @@ class SessionPackageTest {
         rejects(changed(screen, "m_per_px_x", JsonPrimitive(0.0009)), screen, "m_per_px_x")
         rejects(changed(gray, "distinct_levels", JsonPrimitive(100)), gray, "distinct_levels")
         rejects(changed(timing, "clock_domain_relation_verified", JsonPrimitive("false")), timing, "clock_domain_relation_verified")
+        rejects(changed(timing, "callback_wait_meets_recipe_min_gap", JsonPrimitive(true)), timing, "callback_wait_meets_recipe_min_gap")
+        val otherCount = withObject(conditions, "observed_camera", buildJsonObject {
+            put("frames_checked", 18) // 后续会话有 18 帧，标定档内只有 3 帧。
+            put("fields", buildJsonObject {})
+        })
+        rejects(changed(calibrationIndex, "applicable_conditions", otherCount), calibrationIndex, "frames_checked")
         rewritten(changed(timing, "display_stable_during_exposure", JsonPrimitive(true))) { file ->
             val entries = readEntries(file)
             val manifest = SessionPackage.parseSessionManifest(entries.getValue("session.json"))

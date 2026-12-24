@@ -29,15 +29,24 @@
     "display_stable_during_exposure": "unknown",
     "clock_domain_relation_verified": false, "clock_domain_method": null,
     "frames_total": 3,
+    "recipe_wait_strategy": {"min_gap_ns": "10", "timeout_ns": "500000000"},
+    "callback_wait_meets_recipe_min_gap": null,
+    "exposure_after_request_submit": null,
+    "exposure_known": false,
     "timestamp_sources": ["REALTIME", "UNKNOWN"],
     "exposure_time_ns": {"min": 5000000, "max": 9000000},
     "callback_wait_ns": null,
     "attempts": [{
       "attempt": "P1/A1", "n_frames": 3,
+      "timestamp_sources": ["REALTIME", "UNKNOWN"],
+      "callback_wait_ns": null, "frame_interval_ns": null,
       "frames": [
-        {"frame_index": 0, "pattern_id": "gray127", "timestamp_source": "REALTIME", "exposure_time_ns": "5000000", "callback_wait_ns": null},
-        {"frame_index": 1, "pattern_id": "gray127", "timestamp_source": "REALTIME", "exposure_time_ns": "9000000", "callback_wait_ns": null},
-        {"frame_index": 2, "pattern_id": "stripes", "timestamp_source": "UNKNOWN", "exposure_time_ns": null, "callback_wait_ns": null}
+        {"frame_index": 0, "pattern_id": "gray127", "timestamp_source": "REALTIME", "sensor_timestamp_ns": "10000000",
+         "exposure_time_ns": "5000000", "callback_wait_ns": null, "exposure_after_request_submit": null},
+        {"frame_index": 1, "pattern_id": "gray127", "timestamp_source": "REALTIME", "sensor_timestamp_ns": "20000000",
+         "exposure_time_ns": "9000000", "callback_wait_ns": null, "exposure_after_request_submit": null},
+        {"frame_index": 2, "pattern_id": "stripes", "timestamp_source": "UNKNOWN", "sensor_timestamp_ns": "30000001",
+         "exposure_time_ns": null, "callback_wait_ns": null, "exposure_after_request_submit": null}
       ]
     }]
   }

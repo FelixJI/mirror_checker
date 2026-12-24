@@ -15,11 +15,12 @@ data class CalibrationEvidence(
     data class Source(val sessionId: String, val operator: String)
 }
 
+private const val EXTRINSICS = "screen_extrinsics"
 private const val SCREEN = "screen_mapping"
 private const val GRAY = "gray_response"
 private const val TIMING = "display_exposure_timing"
 private val analyzedKinds = setOf(SCREEN, GRAY, TIMING)
-private val allKinds = setOf("camera_intrinsics", "screen_extrinsics") + analyzedKinds
+private val allKinds = setOf("camera_intrinsics", EXTRINSICS) + analyzedKinds
 private val generator = JsonPrimitive("mirror_cli calibrate (PR-06)")
 private val analysisFields = mapOf(
     "m_per_px_x" to SCREEN, "m_per_px_y" to SCREEN,
@@ -32,7 +33,7 @@ private data class Analysis(val path: String, val body: JsonObject)
 
 /**
  * 平铺 ZIP、已保存档案和会话内嵌标定共用。调用方按各入口的状态和路径限制读取正文。
- * 只暂存三份分析的引用，以便任一标记出现时回查整组，读取顺序不影响结果。
+ * 暂存三份分析和可选屏幕外参的引用，以便回查分析与尺寸，读取顺序不影响结果。
  */
 fun checkCalibrationItems(
     index: JsonObject,
@@ -43,6 +44,7 @@ fun checkCalibrationItems(
     if (items.isEmpty()) throw ContractException("$where: items 必须是非空数组")
     val kinds = mutableSetOf<String>()
     val analyses = mutableMapOf<String, Analysis>()
+    var extrinsics: Analysis? = null
     var validatedAt: String? = null
     var diagnostic = false
     for ((i, element) in items.withIndex()) {
@@ -63,6 +65,7 @@ fun checkCalibrationItems(
             }
         }
 
+        if (kind == EXTRINSICS) extrinsics = Analysis(path, body)
         var generated = body.optObject("source")?.get("generator") == generator
         for ((field, expectedKind) in analysisFields) {
             if (field !in body) continue
@@ -96,11 +99,32 @@ fun checkCalibrationItems(
             throw ContractException("$conditionPath.missing_kinds 须无重复且与实际缺项 $missing 一致")
         }
     }
-    return CalibrationEvidence(missing, checkAnalyses(analyses, index, where), legacy)
+    val source = checkAnalyses(analyses, extrinsics, index, where)
+    if ("observed_camera" in conditions && conditions["observed_camera"] != JsonNull) {
+        val observed = conditions.requireObject("observed_camera", conditionPath)
+        val timing = analyses.getValue(TIMING)
+        observed.checkCounts(timing.body.requireInt("frames_total", timing.path), "$conditionPath.observed_camera")
+    }
+    return CalibrationEvidence(missing, source, legacy)
+}
+
+private fun JsonObject.checkCounts(total: Int, where: String) {
+    if (requireInt("frames_checked", where) != total) {
+        throw ContractException("$where.frames_checked 与标定时序 frames_total=$total 不符")
+    }
+    for ((name, entry) in requireObject("fields", where)) {
+        val path = "$where.fields.$name"
+        val field = entry as? JsonObject ?: throw ContractException("$path 必须为对象")
+        val missing = if ("missing_frames" in field) field.requireInt("missing_frames", path) else 0
+        if (missing !in 0..total) throw ContractException("$path.missing_frames 应在 0–$total 内")
+        if ("distinct_values" in field && field.requireInt("distinct_values", path) !in 0..(total - missing)) {
+            throw ContractException("$path.distinct_values 不能为负或超过有观测值的帧数")
+        }
+    }
 }
 
 private fun checkAnalyses(
-    analyses: Map<String, Analysis>, index: JsonObject, where: String,
+    analyses: Map<String, Analysis>, extrinsics: Analysis?, index: JsonObject, where: String,
 ): CalibrationEvidence.Source {
     val created = index.nonBlank("created_utc", where)
     val screen = analyses.getValue(SCREEN)
@@ -113,7 +137,7 @@ private fun checkAnalyses(
             throw ContractException("${analysis.path}: $key 与 ${screen.path} 不一致")
         }
     }
-    screen.checkMapping()
+    screen.checkMapping(extrinsics)
     val gray = analyses.getValue(GRAY)
     if (gray.body["usable_for_quantitative_phase"] != JsonPrimitive(false)) {
         throw ContractException("${gray.path}: usable_for_quantitative_phase 必须为 false")
@@ -149,7 +173,7 @@ private fun Analysis.source(created: String): CalibrationEvidence.Source {
 private fun JsonObject.positive(key: String, where: String): Double =
     requireNumber(key, where).also { if (it <= 0.0) throw ContractException("$where: $key 必须为正") }
 
-private fun Analysis.checkMapping() {
+private fun Analysis.checkMapping(extrinsics: Analysis?) {
     fun checkScale(key: String, expected: Double, expression: String) {
         val actual = body.positive(key, path)
         // 与 PC 相同，仅允许 1e-12 相对误差，不能用绝对容差掩盖微小误差估计的矛盾。
@@ -173,6 +197,13 @@ private fun Analysis.checkMapping() {
         if ("resolution_m" in measured) measured.positive("resolution_m", where)
         checkScale("m_per_px_$axis", value / pixels, "$measurementKey.value / $pixelKey")
         checkScale("uncertainty_m_per_px_$axis", error / pixels, "$measurementKey.error_estimate_m / $pixelKey")
+        val key = "${dimension}_m"
+        if (extrinsics != null && key in extrinsics.body) {
+            val size = extrinsics.body.positive(key, extrinsics.path)
+            if (abs(size - value) > error) {
+                throw ContractException("${extrinsics.path}: $key=$size m 超出 $where 实测范围 $value ± $error m")
+            }
+        }
     }
 
     fun rotation(key: String): Double? {
