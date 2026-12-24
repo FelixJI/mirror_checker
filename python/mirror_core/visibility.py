@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 
 from .contracts import ContractError, check_number, check_positive_int
 from .layout import load_json_document, load_layout
-from .layout_geometry import check_inventory, check_layout_geometry, rigid_pose
+from .layout_geometry import check_inventory, check_layout_geometry, check_recorded_size, rigid_pose
 from .targets import load_template
 from .transforms import Transform
 
@@ -467,26 +467,6 @@ def _check_nominal_centers(template):
                                 "或双条顶端中点原点不符，请核对打印原件")
 
 
-def _check_recorded_size(marker, where):
-    """新布局的两组轴向记录均要对应角点。旧版单一标量无法说明每个方向。"""
-    record = marker.get("side_length_m")
-    meta = record.get("measured") if isinstance(record, dict) else None
-    if not isinstance(meta, dict):
-        return
-    corners = marker["corners_layout_m"]
-    for axis, edges in (("horizontal", ((0, 1), (3, 2))), ("vertical", ((0, 3), (1, 2)))):
-        detail = meta.get(axis)
-        values = []
-        if isinstance(detail, dict) and "value" in detail:
-            values.append(check_number(detail["value"], f"{axis}.value", where, minimum=0))
-        if axis + "_m" in meta:
-            values.append(check_number(meta[axis + "_m"], axis + "_m", where, minimum=0))
-        # layout 在米制坐标系各轴舍入至 1e-6；两端合计距离误差最多 sqrt(3) × 1e-6。
-        for size in values:
-            if any(abs(math.dist(corners[i], corners[j]) - size) > 2e-6 for i, j in edges):
-                raise ContractError(f"{where}: {axis} 与 corners_layout_m 不符，请核对原登记表和布局版本")
-
-
 def _layout_evidence(layout, transform):
     """仅保存实际使用的几何和登记依据，不复制照片、操作者和其他无关资料。"""
     if (transform.from_frame, transform.to_frame) != ("L", "M"):
@@ -507,9 +487,11 @@ def _layout_evidence(layout, transform):
             corners = m["corners_layout_m"]
             if not all(math.isfinite(v) for corner in corners for v in corner):
                 raise ContractError(f"layout.json: {sid} #{m['tag_id']} 的 corners_layout_m 必须为有限数值")
-            _check_recorded_size(m, f"layout.json: {sid} #{m['tag_id']} 的 side_length_m")
+            check_recorded_size(m, f"layout.json: {sid} #{m['tag_id']} 的 side_length_m")
             markers.append({k: m[k] for k in ("tag_id", "corners_layout_m", "side_length_m") if k in m})
-        strips.append({"strip_id": sid, "pose_source": strip.get("pose_source"), "markers": markers})
+        strips.append({"strip_id": sid, "pose_source": strip.get("pose_source"), "markers": markers,
+                       **{k: strip[k] for k in ("T_L_S", "seams") if k in strip}})
+    template = layout.get("template", {})
     measurement = layout.get("measurement", {})
     reference = layout["mirror_reference"]
     return {
@@ -518,6 +500,10 @@ def _layout_evidence(layout, transform):
         "inventory_source": layout.get("inventory_source", "listed_markers"),
         "layout_id": layout["layout_id"],
         "strips": strips,
+        "template": {k: template[k] for k in ("template_id", "template_version", "strip", "nominal_center_separation_mm")
+                     if k in template},
+        "strip_relations": layout.get("strip_relations", {}),
+        "print_scale": measurement.get("print_scale", {}) if isinstance(measurement, dict) else {},
         "mirror_reference": {k: reference[k] for k in ("T_M_L", "method", "glass_thickness", "uncertainty") if k in reference},
         "assumptions": measurement.get("assumptions", []) if isinstance(measurement, dict) else [],
     }

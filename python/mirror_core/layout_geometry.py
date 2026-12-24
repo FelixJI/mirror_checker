@@ -3,6 +3,7 @@
 import math
 
 from .contracts import ContractError, check_number
+from .layout import resolve_strip_poses
 from .transforms import Transform
 
 
@@ -149,10 +150,134 @@ def _check_along_strip(strip, ref, local, scale_y):
         error = ((last_y - y) - (s - last_s) * scale_y / 1000 if gap is None else
                  (local[previous][3][1] - points[0][1]) - gap)
         if abs(error) > _TOL:
-            raise ContractError(f"{strip['strip_id']} #{tag}: corners_layout_m 与条带位置、打印缩放或接缝不符")
+            raise ContractError(f"{strip['strip_id']} #{tag}: corners_layout_m 与条带位置、print_scale.y 或接缝不符")
         previous, last_s, last_y = tag, s, y
     if gaps:
         raise ContractError("layout.strips.seams 的边距未对应相邻标记")
+
+
+def _check_resolved_tilt(tilt, pair):
+    if tilt == "unknown":
+        return
+    if not isinstance(tilt, dict):
+        raise ContractError("layout.strip_relations.relative_tilt 需要相对转角记录或 unknown")
+    # 两个已登记位姿给出实际相对旋转。单独量得的误差只用于下方核对原始测量。
+    observed = [{"strip_id": s["strip_id"], "pose": {"T_L_S": s["T_L_S"]}} for s in pair]
+    if "rotation" not in tilt:
+        exact = {key: tilt[key] for key in ("axis", "angle_rad") if key in tilt}
+        resolve_strip_poses(observed, {}, {"relative_tilt": exact}, [])
+        return
+    _, _, actual = resolve_strip_poses(observed, {}, {}, [])
+    target = actual["relative_tilt"]
+    angle = check_number(tilt.get("angle_rad"), "angle_rad", "relative_tilt")
+    rotation = rigid_pose({**pair[0]["T_L_S"], "rotation": tilt["rotation"]}, "relative_tilt").rotation
+    if (abs(angle - target["angle_rad"]) > 1e-8
+            or any(math.dist(a, b) > 1e-8 for a, b in zip(rotation, target["rotation"]))):
+        raise ContractError("layout.json: relative_tilt 与两条 T_L_S 不符")
+
+
+def _check_relations(doc, reference, poses, readings):
+    """按登记时的同一规则复算，无需由已舍入的角点反推相对旋转。"""
+    if not reference or len(reference) != len(poses) or len(poses) > 2:
+        return
+    template = doc["template"]
+    order = sorted(reference, key=lambda k: check_number(reference[k].get("x_center_layout_mm"),
+                                                        "x_center_layout_mm", "template"))
+    strips = {s["strip_id"]: s for s in doc["strips"]}
+    resolved = doc.get("strip_relations", {})
+    raw = readings.get("strip_relations")
+    if not isinstance(resolved, dict) or (raw is not None and not isinstance(raw, dict)):
+        raise ContractError("layout.json: strip_relations 应为条带关系对象")
+
+    if len(order) == 2:
+        left, right = (poses[sid].translation_m for sid in order)
+        for i, key in enumerate(("center_separation_m", "longitudinal_origin_offset_m")):
+            value = resolved.get(key, "unknown")
+            if value == "unknown":
+                continue
+            distance = _measured(value, key) if isinstance(value, dict) else check_number(value, key, "strip_relations")
+            if abs(right[i] - left[i] - distance) > _TOL:
+                raise ContractError(f"layout.json: {key} 与两条 T_L_S 不符")
+
+        _check_resolved_tilt(resolved.get("relative_tilt", "unknown"), [strips[sid] for sid in order])
+
+    # 新版布局保留了锚点与独立测量。两个实测位姿同时存在时，允许原测量所声明的误差；
+    # 未测的位姿则必须与登记器根据间距、高差、倾角与共面关系生成的位姿一致。
+    if raw is None or "nominal_center_separation_mm" not in template:
+        return
+    anchors = []
+    for sid in order:
+        record = strips[sid]
+        anchor = {"strip_id": sid}
+        if "pose_measurement" in record:
+            anchor["pose"] = record["pose_measurement"]
+        anchors.append(anchor)
+    check_number(template["nominal_center_separation_mm"], "nominal_center_separation_mm", "template")
+    expected, sources, relations = resolve_strip_poses(anchors, template, raw, [])
+    for sid in order:
+        pose, want = poses[sid], expected[sid]
+        where = f"layout.strips[{sid}].T_L_S"
+        if strips[sid].get("pose_source", sources[sid]) != sources[sid]:
+            raise ContractError(f"{where} 的 pose_source 与位姿测量记录不符")
+        if math.dist(pose.translation_m, want.translation_m) > _TOL:
+            raise ContractError(f"{where} 与锚点或 center_separation_m、longitudinal_origin_offset_m 不符")
+        if any(math.dist(a, b) > 1e-8 for a, b in zip(pose.rotation, want.rotation)):
+            raise ContractError(f"{where} 与锚点或 relative_tilt 不符")
+    for key, value in relations.items():
+        if key not in resolved:
+            continue
+        if (resolved[key] == "unknown") != (value == "unknown") or (
+                key == "coplanar_assumption" and resolved[key] != value):
+            raise ContractError(f"layout.json: strip_relations.{key} 与位姿或原测量不符")
+
+
+def _print_scales(measurement):
+    record = measurement.get("print_scale", {})
+    if not isinstance(record, dict):
+        raise ContractError("layout.measurement.print_scale 必须是对象")
+    scales = {}
+    for axis in ("x", "y"):
+        if axis in record:
+            scale = _measured(record[axis], f"print_scale.{axis}", 1.)
+            if not .9 <= scale <= 1.1:
+                raise ContractError(f"print_scale.{axis} 超出登记范围，请核对检查线与单位")
+            scales[axis] = scale
+    return scales
+
+
+def _nominal_sides(template, scales):
+    sides = []
+    for key in ("strip", "nominal"):
+        group = template.get(key, {})
+        if isinstance(group, dict) and "tag_side_mm" in group:
+            sides.append(check_number(group["tag_side_mm"], "tag_side_mm", f"template.{key}", minimum=0))
+    if len(set(sides)) > 1:
+        raise ContractError("template.nominal 与 template.strip 的 tag_side_mm 不符")
+    return {axis: sides[0] / 1000 * scale for axis, scale in scales.items()} if sides else {}
+
+
+def check_recorded_size(marker, where, nominal=None):
+    """只在明确回退的轴上使用标称 × 打印缩放。旧版单一标量不能说明每个方向。"""
+    record = marker.get("side_length_m")
+    meta = record.get("measured") if isinstance(record, dict) else {}
+    if not isinstance(meta, dict):
+        raise ContractError(f"{where} 需要 measured 或 unknown")
+    corners = marker["corners_layout_m"]
+    for dim, axis, edges in (("x", "horizontal", ((0, 1), (3, 2))), ("y", "vertical", ((0, 3), (1, 2)))):
+        detail = meta.get(axis, {})
+        values = {}
+        if isinstance(detail, dict) and "value" in detail:
+            values[axis] = check_number(detail["value"], f"{axis}.value", where, minimum=0)
+        if axis + "_m" in meta:
+            values[axis + "_m"] = check_number(meta[axis + "_m"], axis + "_m", where, minimum=0)
+        fallback = record == "unknown" or (
+            isinstance(detail, dict) and str(detail.get("source", "")).startswith("nominal tag_side_mm")
+        )
+        if fallback and nominal and dim in nominal:
+            values[f"tag_side_mm × print_scale.{dim}"] = nominal[dim]
+        for label, size in values.items():
+            if any(abs(math.dist(corners[i], corners[j]) - size) > _TOL for i, j in edges):
+                raise ContractError(f"{where}: {label} 与 corners_layout_m 不符，请核对原登记表和布局版本")
 
 
 def check_layout_geometry(doc):
@@ -161,26 +286,24 @@ def check_layout_geometry(doc):
     source = check_inventory(template, doc["strips"])
     reference = {s["strip_id"]: s for s in template.get("strips", [])}
     measurement = doc.get("measurement", {})
-    scale = measurement.get("print_scale") if isinstance(measurement, dict) else None
-    scale_y = _measured(scale["y"], "print_scale.y", 1.) if isinstance(scale, dict) and "y" in scale else None
+    if not isinstance(measurement, dict):
+        raise ContractError("layout.json: measurement 必须是测量记录对象")
+    scales = _print_scales(measurement)
+    nominal = _nominal_sides(template, scales)
     poses = {}
     for strip in doc["strips"]:
-        if "T_L_S" not in strip:
-            continue
         sid = strip["strip_id"]
+        for m in strip["markers"]:
+            check_recorded_size(m, f"layout.json: {sid} #{m['tag_id']} 的 side_length_m", nominal)
+        if "T_L_S" not in strip:
+            if "pose_source" in strip or "pose_measurement" in strip:
+                raise ContractError(f"layout.strips[{sid}] 有位姿来源但缺少 T_L_S，请找回原布局")
+            continue
         pose = rigid_pose(strip["T_L_S"], f"layout.strips[{sid}].T_L_S")
         if (pose.from_frame, pose.to_frame) != (f"S_{sid}".upper(), "L"):
             raise ContractError(f"layout.strips[{sid}].T_L_S 的坐标系不符")
         poses[sid] = pose
         local = _local_corners(strip, pose)
-        _check_along_strip(strip, reference.get(sid), local, scale_y)
-    if len(poses) == 2 and len(reference) == 2:
-        order = sorted(reference, key=lambda k: check_number(reference[k].get("x_center_layout_mm"),
-                                                            "x_center_layout_mm", "template"))
-        left, right = (poses[sid].translation_m for sid in order)
-        relations = doc.get("strip_relations", {})
-        if isinstance(relations, dict):
-            gap = _measured(relations.get("center_separation_m", "unknown"), "center_separation_m")
-            if gap is not None and abs(right[0] - left[0] - gap) > _TOL:
-                raise ContractError("layout.json: center_separation_m 与两条 T_L_S 不符")
+        _check_along_strip(strip, reference.get(sid), local, scales.get("y"))
+    _check_relations(doc, reference, poses, measurement)
     return source

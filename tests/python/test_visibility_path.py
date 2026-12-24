@@ -244,6 +244,81 @@ class PathPlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "corners_layout_m"):
             self.nominal_layout(wide)
 
+    def _record(self, dx=.2, dy=0, tilt=0, sx=1, sy=1):
+        def reading(value):
+            return {"measured": {"value": value}}
+
+        data = _measurement(self.template)
+        data.update(provenance="synthetic", strips=[{"strip_id": sid} for sid in ("left", "right")],
+                    print_scale={"x": reading(sx), "y": reading(sy)}, strip_relations={
+                        "center_separation_m": reading(dx), "longitudinal_origin_offset_m": reading(dy),
+                        "relative_tilt": {"axis": [1, 0, 0], "angle_rad": tilt},
+                    })
+        return data
+
+    def test_swapping_whole_strips_cannot_hide_offset_or_tilt(self):
+        aligned = layout.build_layout(self.template, self._record())
+        for offset, tilt, seen in ((.2, 0, 12), (.8, 0, 2), (0, 1.1, 14)):
+            with self.subTest(offset=offset, tilt=tilt):
+                doc = layout.build_layout(self.template, self._record(dy=offset, tilt=tilt))
+                report = self.sweep(.8, arrangement=self.nominal_layout(doc))
+                self.assertEqual(report["coverage"]["seen_tags"], seen)
+                self.assertNotEqual(report["distance_trial"]["status"], "not_needed")
+                with self.assertRaisesRegex(ContractError, "longitudinal_origin_offset_m|relative_tilt"):
+                    self.nominal_layout({**doc, "strips": aligned["strips"]})
+                for section in ("measurement", "strip_relations"):
+                    with self.assertRaisesRegex(ContractError, "longitudinal_origin_offset_m|relative_tilt"):
+                        self.nominal_layout({**doc, section: aligned[section]})
+
+    def test_direct_and_pose_based_readings_keep_their_own_precision(self):
+        data = self._record(dy=.004, tilt=.001)
+        rel = data["strip_relations"]
+        rel["longitudinal_origin_offset_m"]["measured"]["error_estimate_m"] = .0002
+        rel["relative_tilt"]["error_estimate_rad"] = .001
+        for strip, x, y in zip(data["strips"], (-.1, .1), (0, .0041)):
+            transform = Transform.from_pose("S_" + strip["strip_id"].upper(), "L",
+                                            rotation_from_axis_angle([1, 0, 0], 0), (x, y, .02))
+            strip["pose"] = {"T_L_S": transform.to_mapping()}
+        doc = self.nominal_layout(layout.build_layout(self.template, data))
+        self.assertEqual(doc["strip_relations"]["longitudinal_origin_offset_m"], .0041)
+        for change in ("pose_measurement", "measurement", "relative_tilt"):
+            with self.subTest(change=change):
+                bad = copy.deepcopy(doc)
+                if change == "pose_measurement":
+                    bad["strips"][0]["pose_measurement"]["T_L_S"]["translation_m"][2] += .01
+                elif change == "measurement":
+                    bad["measurement"]["strip_relations"]["longitudinal_origin_offset_m"]["measured"]["value"] = .04
+                else:
+                    bad["strip_relations"]["relative_tilt"]["rotation"][0][0] = -1
+                with self.assertRaisesRegex(ContractError, "T_L_S|longitudinal_origin_offset_m|relative_tilt"):
+                    self.nominal_layout(bad)
+
+    def test_print_scale_applies_only_on_unmeasured_axes(self):
+        for key, units in (("x", "horizontal_m"), ("y", "vertical_m")):
+            with self.subTest(axis=key):
+                data = self._record(dx=.30)
+                data["print_scale"][key]["measured"]["value"] = .95
+                valid = self.nominal_layout(layout.build_layout(self.template, data))
+                report = self.sweep(1.55, arrangement=valid)
+                self.assertAlmostEqual(report["summary"]["worst_min_tag_px"], 1600 * .03 * .95 / 1.55)
+                self.assertEqual(report["summary"]["degraded"], 5)
+                stale = layout.build_layout(self.template, self._record(dx=.30))
+                stale["measurement"]["print_scale"] = data["print_scale"]
+                with self.assertRaisesRegex(ContractError, "print_scale"):
+                    self.nominal_layout(stale)
+
+                for strip in data["strips"]:
+                    strip["tag_side"] = {units: {"measured": {"value": .03}}}
+                override = self.nominal_layout(layout.build_layout(self.template, data))
+                self.assertEqual(self.sweep(1.55, arrangement=override)["summary"]["ok"], 5)
+                other = "vertical_m" if key == "x" else "horizontal_m"
+                data["strips"][1]["tags"] = {"20": {units: "unknown", other: {"measured": {"value": .03}}}}
+                per_tag = layout.build_layout(self.template, data)
+                self.assertEqual(self.sweep(1.55, arrangement=self.nominal_layout(per_tag))["summary"]["degraded"], 5)
+                per_tag["measurement"]["print_scale"][key]["measured"]["value"] = 1
+                with self.assertRaisesRegex(ContractError, "print_scale"):
+                    self.nominal_layout(per_tag)
+
     def test_file_without_redundant_inventory_and_a_real_single_strip_remain_usable(self):
         single = targets.build_template("bench_A", strips=(("center", 0),))
         partial = self.nominal_layout(single)
