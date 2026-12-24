@@ -1,7 +1,7 @@
 package org.mirrorchecker.contracts
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -56,13 +56,13 @@ class SessionPackage private constructor(
     companion object {
         private const val RECOVERY = "请保留原包，重新导出同次记录。若源记录仍冲突，请新建尝试整组重采，不要拼帧。"
         private val pathSegment = Regex("[A-Za-z0-9._-]+")
-        // 1.0 清单的 patches/attempts 和正文的 frames 等结构只需数层。保留扩展余量，
-        // 在建树前限制容器深度，以免解析、比较清单和导出时递归耗尽线程栈。
-        private const val MAX_JSON_DEPTH = 64
-        private const val TOKEN_BOUNDARIES = " \t\r\n{}[]:,\""
-        private val jsonLiteral = Regex("""true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
+        private inline fun <T> withRecovery(validate: () -> T): T = try {
+            validate()
+        } catch (error: ContractException) {
+            throw ContractException("${error.message}。$RECOVERY").apply { initCause(error) }
+        }
 
-        fun open(file: File): SessionPackage {
+        fun open(file: File): SessionPackage = withRecovery {
             val entries = readZipEntries(file)
             val sessionBytes = entries[Contracts.SESSION_MANIFEST_NAME]
                 ?: throw ContractException("$file: 会话缺少 ${Contracts.SESSION_MANIFEST_NAME}")
@@ -71,16 +71,16 @@ class SessionPackage private constructor(
             val files = parseManifest(session)
             validateArchive(files, entries)
             val result = validate(session, Contents(files) { entries.getValue(it.path) })
-            return SessionPackage(file, session, result.attemptCount, result.totalFrames)
+            SessionPackage(file, session, result.attemptCount, result.totalFrames)
         }
 
         /**
          * 本地目录只按需读取有引用的元数据，原帧用清单中的路径和字节数比对。
          * [read] 按调用方的本地空间和大小限制提供内容，校验通过的字节可直接用于本次导出。
          */
-        fun validateMetadata(session: JsonObject, read: (RegisteredFile) -> ByteArray): Metadata {
+        fun validateMetadata(session: JsonObject, read: (RegisteredFile) -> ByteArray): Metadata = withRecovery {
             validateHeader(session)
-            return validate(session, Contents(parseManifest(session)) { file -> read(file).also(file::verify) })
+            validate(session, Contents(parseManifest(session)) { file -> read(file).also(file::verify) })
         }
 
         private class Contents(
@@ -91,7 +91,7 @@ class SessionPackage private constructor(
 
             fun json(path: String): JsonObject = metadata.getOrPut(path) {
                 val file = files[path] ?: throw ContractException("$path: 契约要求的文件不在包内")
-                parseJson(read(file), path)
+                ContractMetadata.parseObject(read(file), path)
             }
         }
 
@@ -115,55 +115,13 @@ class SessionPackage private constructor(
         }
 
         /** ZIP 与本地目录的 session.json 都走与关联元数据相同的严格 JSON 入口。 */
-        fun parseSessionManifest(data: ByteArray): JsonObject = parseJson(data, Contracts.SESSION_MANIFEST_NAME)
-
-        // kotlinx 的树解析会保留未加引号的任意字面值，并接受字符串中的原始控制符。
-        // 扫描时仅统计字符串外的容器。结构和转义仍由原解析器处理，数字不转成浮点数。
-        private fun checkJsonTokens(text: String) {
-            var depth = 0
-            var quoted = false
-            var escaped = false
-            var i = 0
-            while (i < text.length) {
-                val ch = text[i++]
-                when {
-                    quoted && ch < ' ' -> throw IllegalArgumentException("字符串中有未转义的控制符")
-                    escaped -> escaped = false
-                    quoted && ch == '\\' -> escaped = true
-                    ch == '"' -> quoted = !quoted
-                    !quoted && (ch == '{' || ch == '[') -> {
-                        depth++
-                        require(depth <= MAX_JSON_DEPTH) { "位置 ${i - 1} 的 JSON 嵌套超过 $MAX_JSON_DEPTH 层上限" }
-                    }
-                    !quoted && (ch == '}' || ch == ']') -> {
-                        require(depth > 0) { "位置 ${i - 1} 的 JSON 容器结束符多余" }
-                        depth--
-                    }
-                    !quoted && ch !in TOKEN_BOUNDARIES -> {
-                        val start = i - 1
-                        while (i < text.length && text[i] !in TOKEN_BOUNDARIES) i++
-                        require(jsonLiteral.matches(text.substring(start, i))) { "位置 $start 的 JSON 字面值无效" }
-                    }
-                }
-            }
-        }
-
-        private fun parseJson(data: ByteArray, where: String): JsonObject {
-            val element = try {
-                val text = data.decodeToString(throwOnInvalidSequence = true)
-                checkJsonTokens(text)
-                Json.parseToJsonElement(text)
-            } catch (exc: Exception) {
-                throw ContractException("$where: JSON 解析失败（${exc.message}）")
-            }
-            return element as? JsonObject
-                ?: throw ContractException("$where: 根节点必须是对象")
-        }
+        fun parseSessionManifest(data: ByteArray): JsonObject = ContractMetadata.parseObject(data, Contracts.SESSION_MANIFEST_NAME)
 
         private fun validate(session: JsonObject, entries: Contents): Metadata {
             val device = validateDevice(session, entries)
             val recipe = validateRecipe(session, entries, device)
             val calibrationId = validateCalibration(session, entries, device)
+            checkCalibrationBinding(recipe, "applicable_calibration_id", Contracts.RECIPE_PATH, calibrationId)
             validateLayout(session, entries)
             val experiment = validateExperiment(entries)
 
@@ -171,14 +129,7 @@ class SessionPackage private constructor(
                 .requireObject("stream", "device.json: camera")
             val streamW = stream.requirePositiveInt("width_px", "device.json: camera.stream")
             val streamH = stream.requirePositiveInt("height_px", "device.json: camera.stream")
-            val result = try {
-                validatePatches(
-                    session, entries, recipe, calibrationId, device,
-                    streamW, streamH,
-                )
-            } catch (error: ContractException) {
-                throw ContractException("${error.message}。$RECOVERY").apply { initCause(error) }
-            }
+            val result = validatePatches(session, entries, recipe, calibrationId, device, streamW, streamH)
             return Metadata(
                 entries.files.values, experiment, recipe.requireString("recipe_id", Contracts.RECIPE_PATH),
                 calibrationId, device.requireString("device_config_hash", Contracts.DEVICE_PATH),
@@ -257,7 +208,7 @@ class SessionPackage private constructor(
                     ?: throw ContractException("$entryWhere: 必须是对象")
                 val path = entry.requireString("path", entryWhere)
                 if (path.first() == '.' || path.first() == '-' || !path.split('/').all(::validSegment)) {
-                    throw ContractException("$entryWhere: path=$path 必须是规范的包内相对路径。$RECOVERY")
+                    throw ContractException("$entryWhere: path=$path 必须是规范的包内相对路径")
                 }
                 if (path == Contracts.SESSION_MANIFEST_NAME) {
                     throw ContractException("$entryWhere: 清单不得登记 ${Contracts.SESSION_MANIFEST_NAME} 自身")
@@ -291,6 +242,46 @@ class SessionPackage private constructor(
             for ((path, entry) in manifest) entry.verify(entries.getValue(path))
         }
 
+        // 只回显预期的标量，不把结构错误的对象（可能含固件标识）整段写入提示。
+        private fun shown(value: JsonElement?): String = when (value) {
+            null -> "未声明"
+            is JsonObject -> "对象"
+            is JsonArray -> "数组"
+            else -> value.toString()
+        }
+
+        private fun checkProvenance(session: JsonObject, document: JsonObject, where: String) {
+            if (document["provenance"] != session["provenance"]) {
+                throw ContractException("$where: provenance=${shown(document["provenance"])} 与 session.json 的 ${session["provenance"]} 不一致（来源冲突）")
+            }
+        }
+
+        private fun JsonObject.requireNonBlank(key: String, where: String): String =
+            requireString(key, where).also {
+                if (it.isBlank()) throw ContractException("$where: $key 不能全为空白")
+            }
+
+        // 只比较相机流的同义字段。顶层 format 可能是帧编码 raw8，目标帧率也不代表实际回读。
+        private fun checkCameraConfig(camera: JsonObject, stream: JsonObject, config: JsonObject) {
+            camera.requireNonBlank("camera_id", "device.json: camera")
+            stream.requireNonBlank("format", "device.json: camera.stream")
+            if ("camera_id" in config && config["camera_id"] != camera["camera_id"]) {
+                throw ContractException("device.json: camera.camera_id=${camera["camera_id"]} 与 device_config.camera_id=${shown(config["camera_id"])} 不一致（配置不匹配）")
+            }
+            val nested = if ("stream" in config) config.requireObject("stream", "device.json: device_config") else null
+            for (key in listOf("width_px", "height_px", "format")) {
+                fun check(obj: JsonObject, field: String, prefix: String) {
+                    if (field in obj && obj[field] != stream[key]) {
+                        throw ContractException(
+                            "device.json: camera.stream.$key=${stream[key]} 与 device_config.$prefix$field=${shown(obj[field])} 不一致（配置不匹配）"
+                        )
+                    }
+                }
+                if (nested != null) check(nested, key, "stream.")
+                check(config, "stream_$key", "")
+            }
+        }
+
         private fun validateDevice(session: JsonObject, entries: Contents): JsonObject {
             val ref = session.requireObject("device", Contracts.SESSION_MANIFEST_NAME)
             if (ref.requireString("path", "session.json: device") != Contracts.DEVICE_PATH) {
@@ -298,7 +289,11 @@ class SessionPackage private constructor(
             }
             val device = entries.json(Contracts.DEVICE_PATH)
             Contracts.checkSchemaVersion(device, Contracts.DEVICE_PATH)
-            device.requireString("device_id", Contracts.DEVICE_PATH)
+            checkProvenance(session, device, Contracts.DEVICE_PATH)
+            val deviceId = device.requireNonBlank("device_id", Contracts.DEVICE_PATH)
+            if (ref["device_id"] != JsonPrimitive(deviceId)) {
+                throw ContractException("session.json: device.device_id=${shown(ref["device_id"])} 与 device.json 的 $deviceId 不一致")
+            }
 
             val config = device.requireObject("device_config", Contracts.DEVICE_PATH)
             val recomputed = JsonUtil.canonicalSha256(config)
@@ -319,6 +314,7 @@ class SessionPackage private constructor(
             val stream = camera.requireObject("stream", "device.json: camera")
             stream.requirePositiveInt("width_px", "device.json: camera.stream")
             stream.requirePositiveInt("height_px", "device.json: camera.stream")
+            checkCameraConfig(camera, stream, config)
             val streamWhere = "device.json: camera.stream"
             if (stream["fps"] == JsonNull) {
                 if (session["support_status"] != JsonPrimitive("diagnostic")) {
@@ -360,8 +356,8 @@ class SessionPackage private constructor(
             }
             val recipe = entries.json(Contracts.RECIPE_PATH)
             Contracts.checkSchemaVersion(recipe, Contracts.RECIPE_PATH)
-            val recipeId = recipe.requireString("recipe_id", Contracts.RECIPE_PATH)
-            if (recipeId.isBlank()) throw ContractException("${Contracts.RECIPE_PATH}: recipe_id 不能全为空白")
+            checkProvenance(session, recipe, Contracts.RECIPE_PATH)
+            val recipeId = recipe.requireNonBlank("recipe_id", Contracts.RECIPE_PATH)
             // 旧清单可能不含 recipe_id。只要键存在，就必须明确登记正文中的同一编号。
             if ("recipe_id" in ref && ref.requireString("recipe_id", "session.json: recipe") != recipeId) {
                 throw ContractException("session.json: recipe.recipe_id 与 ${Contracts.RECIPE_PATH} 的 recipe_id 不一致")
@@ -459,37 +455,114 @@ class SessionPackage private constructor(
                         "诊断采集可以显式 present=false，但必须声明"
                 )
             val present = (ref["present"] as? JsonPrimitive)?.takeIf { !it.isString }
-                ?.contentOrNull?.toBooleanStrict()
-                ?: throw ContractException("${Contracts.SESSION_MANIFEST_NAME}: calibration.present 必须是布尔值")
-            if (!present) return null
-
-            if (ref.requireString("path", "session.json: calibration") != Contracts.CALIBRATION_INDEX_PATH) {
-                throw ContractException("${Contracts.SESSION_MANIFEST_NAME}: calibration.path 必须是 '${Contracts.CALIBRATION_INDEX_PATH}'")
+                ?.contentOrNull?.toBooleanStrictOrNull()
+                ?: throw ContractException("session.json: calibration.present 必须是布尔值")
+            if (!present) {
+                if ((ref["calibration_id"] ?: JsonNull) != JsonNull || "path" in ref ||
+                    entries.files.keys.any { it.startsWith("calibration/") }
+                ) {
+                    throw ContractException(
+                        "session.json: calibration.present=false 时不得指定非空 calibration_id、path 或保留 calibration/ 文件"
+                    )
+                }
+                return null
             }
-            val index = entries.json(Contracts.CALIBRATION_INDEX_PATH)
-            Contracts.checkSchemaVersion(index, Contracts.CALIBRATION_INDEX_PATH)
-            val calibrationId = index.requireString("calibration_id", Contracts.CALIBRATION_INDEX_PATH)
-            val items = index.requireArray("items", Contracts.CALIBRATION_INDEX_PATH)
+
+            val where = Contracts.CALIBRATION_INDEX_PATH
+            if (ref.requireString("path", "session.json: calibration") != where) {
+                throw ContractException("session.json: calibration.path 必须是 '$where'")
+            }
+            val index = entries.json(where)
+            Contracts.checkSchemaVersion(index, where)
+            checkProvenance(session, index, where)
+            val calibrationId = index.requireNonBlank("calibration_id", where)
+            if (ref["calibration_id"] != JsonPrimitive(calibrationId)) {
+                throw ContractException(
+                    "session.json: calibration.calibration_id=${shown(ref["calibration_id"])} 与 $where 的 $calibrationId 不一致"
+                )
+            }
+            val conditions = index.requireObject("applicable_conditions", where)
+            val configHash = conditions.requireString("device_config_hash", "$where: applicable_conditions")
+            if (configHash != device.requireString("device_config_hash", Contracts.DEVICE_PATH)) {
+                throw ContractException(
+                    "$where: applicable_conditions.device_config_hash=$configHash 与本次设备配置不匹配" +
+                        "（标定/配置不匹配，device.json 登记 ${device["device_config_hash"]}）"
+                )
+            }
+            checkSourceDevice(conditions["source_device"], device)
+            validateCalibrationItems(index, entries)
+            return calibrationId
+        }
+
+        private fun checkCalibrationBinding(obj: JsonObject, key: String, where: String, calibrationId: String?) {
+            // JsonPrimitive(null) 是显式 JSON null，和缺字段、对象或字符串 "null" 都不同。
+            val expected = JsonPrimitive(calibrationId)
+            if (obj[key] != expected) {
+                throw ContractException(
+                    "$where: $key=${shown(obj[key])} 与会话标定 $expected 不一致（标定/配置不匹配，未绑定时须显式为 null）"
+                )
+            }
+        }
+
+        private fun validateCalibrationItems(index: JsonObject, entries: Contents) {
+            val where = Contracts.CALIBRATION_INDEX_PATH
+            val items = index.requireArray("items", where)
+            if (items.isEmpty()) throw ContractException("$where: items 必须是非空数组")
+            val kinds = mutableSetOf<String>()
+            val listed = mutableSetOf(where)
+            val provenance = index.requireString("provenance", where)
+            val statuses = setOf("synthetic", "preliminary", "validated")
             for ((i, element) in items.withIndex()) {
-                val itemWhere = "${Contracts.CALIBRATION_INDEX_PATH}: items[$i]"
-                val item = element as? JsonObject
-                    ?: throw ContractException("$itemWhere: 必须是对象")
+                val itemWhere = "$where: items[$i]"
+                val item = element as? JsonObject ?: throw ContractException("$itemWhere: 必须是对象")
+                val kind = item.requireString("kind", itemWhere)
+                if (!kinds.add(kind)) throw ContractException("$itemWhere: kind=$kind 重复")
+                val status = Contracts.checkEnum(item.requireString("status", itemWhere), statuses, "status", itemWhere)
+                if ((provenance == "synthetic") != (status == "synthetic")) {
+                    throw ContractException("$itemWhere: status=$status 与 provenance=$provenance 不一致")
+                }
                 val file = requireSegment(item, "file", itemWhere)
                 val itemPath = "calibration/$file"
+                if (!listed.add(itemPath)) throw ContractException("$itemWhere: file=$file 重复或与 index.json 冲突")
                 if (itemPath !in entries.files) {
                     throw ContractException("$itemWhere: 标定条目文件 $itemPath 不在包内")
                 }
-                entries.json(itemPath)
+                ContractMetadata.checkCalibrationItem(index, item, itemWhere, entries.json(itemPath), itemPath)
             }
-            val conditions = index.requireObject("applicable_conditions", Contracts.CALIBRATION_INDEX_PATH)
-            if (conditions.requireString("device_config_hash", Contracts.CALIBRATION_INDEX_PATH) !=
-                device.requireString("device_config_hash", Contracts.DEVICE_PATH)
-            ) {
-                throw ContractException(
-                    "${Contracts.CALIBRATION_INDEX_PATH}: applicable_conditions.device_config_hash 与本次设备配置不匹配（标定/配置不匹配）"
-                )
+            val extra = entries.files.keys.firstOrNull { it.startsWith("calibration/") && it !in listed }
+            if (extra != null) throw ContractException("$where: items 有未登记条目 $extra")
+        }
+
+        // 与 probe 的 SourceDevice.verify 一致。旧档没有可用编号时保留未知，不推定为同一台设备。
+        private fun checkSourceDevice(value: JsonElement?, device: JsonObject) {
+            if (value == null || value == JsonNull) return
+            val where = "${Contracts.CALIBRATION_INDEX_PATH}: applicable_conditions.source_device"
+            val source = value as? JsonObject ?: throw ContractException("$where 必须是对象")
+            val id = source["device_id"]
+            if (id == null || id == JsonNull) return
+            if (id !is JsonPrimitive || !id.isString) throw ContractException("$where.device_id 必须是字符串")
+            if (id.content.isBlank()) return
+
+            fun text(obj: JsonObject?, key: String): String? =
+                (obj?.get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeUnless { it.isBlank() }
+            fun fingerprint(obj: JsonObject): String? =
+                text(obj, "build_fingerprint") ?: text(obj.optObject("android"), "build_fingerprint")
+            fun compare(key: String, expected: String?, actual: String?) {
+                if (expected != null && actual != null && expected != actual) {
+                    throw ContractException("$where.$key=$expected 与 device.json 的 $actual 不一致")
+                }
             }
-            return calibrationId
+            compare("device_id", id.content, text(device, "device_id"))
+            compare("model", text(source, "model"), text(device, "model"))
+            val from = source.optObject("android")
+            val current = device.optObject("android")
+            compare("android.version_release", text(from, "version_release"), text(current, "version_release"))
+            compare("android.sdk_int", ContractMetadata.recordedSdk(from), ContractMetadata.recordedSdk(current))
+            val expected = fingerprint(source)
+            val actual = fingerprint(device)
+            if (expected != null && actual != null && expected != actual) {
+                throw ContractException("$where.build_fingerprint 与 device.json 固件标识不一致")
+            }
         }
 
         private fun validateLayout(session: JsonObject, entries: Contents) {
@@ -504,6 +577,7 @@ class SessionPackage private constructor(
             }
             val layout = entries.json(Contracts.LAYOUT_PATH)
             Contracts.checkSchemaVersion(layout, Contracts.LAYOUT_PATH)
+            checkProvenance(session, layout, Contracts.LAYOUT_PATH)
             if ((ref.containsKey("present") && ref["present"] != JsonPrimitive(true)) ||
                 ref["path"] != JsonPrimitive(Contracts.LAYOUT_PATH) ||
                 ref["layout_id"] != JsonPrimitive(layout.requireString("layout_id", Contracts.LAYOUT_PATH))
@@ -649,14 +723,7 @@ class SessionPackage private constructor(
             if (attempt.requireString("recipe_hash", ajPath) != recipeHash) {
                 throw ContractException("$ajPath: attempt 绑定的 recipe_hash 与会话配方不一致（标定/配置不匹配）")
             }
-            val attCal = attempt["calibration_id"]?.let { element ->
-                if (element is JsonNull) null else (element as? JsonPrimitive)?.contentOrNull
-            }
-            if (attCal != calibrationId) {
-                throw ContractException(
-                    "$ajPath: attempt 绑定的 calibration_id=$attCal 与会话标定 $calibrationId 不一致（标定/配置不匹配）"
-                )
-            }
+            checkCalibrationBinding(attempt, "calibration_id", ajPath, calibrationId)
             if (attempt.requireString("device_config_hash", ajPath) != deviceHash) {
                 throw ContractException("$ajPath: attempt 绑定的 device_config_hash 与设备配置不一致（标定/配置不匹配）")
             }

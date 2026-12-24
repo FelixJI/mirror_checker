@@ -1,10 +1,10 @@
 package org.mirrorchecker.probe
 
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.mirrorchecker.contracts.ContractException
+import org.mirrorchecker.contracts.ContractMetadata
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -88,13 +88,8 @@ object CalibrationProfileArchive {
     }
 
     private fun referencedFiles(index: ByteArray, where: String): Set<String> {
-        val element = try {
-            Json.parseToJsonElement(index.decodeToString())
-        } catch (exc: Exception) {
-            throw ContractException("$where: $INDEX_NAME JSON 解析失败（${exc.message}）")
-        }
-        val items = (element as? JsonObject)?.get("items") as? JsonArray
-            ?: throw ContractException("$where: items 必须是数组")
+        val obj = ContractMetadata.parseObject(index, "$where: $INDEX_NAME")
+        val items = obj["items"] as? JsonArray ?: throw ContractException("$where: items 必须是数组")
         val files = mutableSetOf<String>()
         items.forEach { item ->
             val file = (item as? JsonObject)?.get("file")?.let { (it as? JsonPrimitive)?.content }

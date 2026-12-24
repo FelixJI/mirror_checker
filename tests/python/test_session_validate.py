@@ -97,6 +97,149 @@ class CaptureRecordTests(unittest.TestCase):
             path.write_bytes(rewrite(self.data, changes))
             return SessionPackage.open(path)
 
+    def test_session_references_and_sources_must_match(self):
+        for field in ("device", "recipe", "layout"):
+            key = field + "_id"
+            ref = self.session[field]
+            original = ref[key]
+            for value in (None, "another"):
+                with self.subTest(field=field, value=value):
+                    ref[key] = value
+                    with self.assertRaisesRegex(contracts.ContractError, field + ".*重新导出"):
+                        self.open_package()
+            ref[key] = original
+        recipe_id = self.session["recipe"].pop("recipe_id")
+        self.assertEqual(self.open_package().recipe["recipe_id"], recipe_id)
+        self.session["recipe"]["recipe_id"] = recipe_id
+        for name in ("device.json", "recipe.json", "layout.json", "calibration/index.json"):
+            for value in (None, "device"):
+                with self.subTest(name=name, provenance=value):
+                    doc = json.loads(self.entries[name])
+                    if value is None:
+                        del doc["provenance"]
+                    else:
+                        doc["provenance"] = value
+                    self.changes = {name: canonical_json_bytes(doc)}
+                    with self.assertRaisesRegex(contracts.ContractError, name + ".*provenance.*重新导出"):
+                        self.open_package()
+
+    def test_camera_rate_outside_floating_point_range_is_a_recoverable_contract_error(self):
+        device = json.loads(self.entries["device.json"])
+        device["camera"]["stream"]["fps"] = 10 ** 399
+        self.changes["device.json"] = canonical_json_bytes(device)
+        with self.assertRaisesRegex(contracts.ContractError, "device.json.*camera.stream.fps.*重新导出"):
+            self.open_package()
+
+    def test_calibration_index_and_embedded_items_must_agree(self):
+        name = "calibration/index.json"
+        index = json.loads(self.entries[name])
+        first, second = index["items"][:2]
+        path = "calibration/" + first["file"]
+        body = json.loads(self.entries[path])
+        for key, value in (("provenance", "device"), ("status", "validated"), ("kind", second["kind"]),
+                           ("calibration_id", "other"), ("device_config_hash", "0" * 64), ("schema_version", "2.0.0")):
+            with self.subTest(key=key):
+                self.changes = {path: canonical_json_bytes({**body, key: value})}
+                with self.assertRaisesRegex(contracts.ContractError, path + ".*" + key):
+                    self.open_package()
+        for items in ([], [second], [first, first], [first, {**second, "file": first["file"]}],
+                      [{**first, "status": "preliminary"}], [{**first, "provenance": "device"}]):
+            with self.subTest(items=items):
+                self.changes = {name: canonical_json_bytes({**index, "items": items})}
+                with self.assertRaisesRegex(contracts.ContractError, "calibration/.*重新导出"):
+                    self.open_package()
+        conditions = index["applicable_conditions"]
+        for source in (None, {}, {"device_id": None}, {"device_id": "  "}, {"device_id": self.session["device"]["device_id"]}):
+            conditions["source_device"] = source
+            self.changes = {name: canonical_json_bytes(index)}
+            self.assertEqual(self.open_package().total_frames, 18)
+        conditions["source_device"] = {"device_id": "other"}
+        self.changes = {name: canonical_json_bytes(index)}
+        with self.assertRaisesRegex(contracts.ContractError, "source_device.device_id"):
+            self.open_package()
+
+    def test_same_id_does_not_override_recorded_source_device_conflicts(self):
+        device = json.loads(self.entries["device.json"])
+        device.update(android={"version_release": "13", "sdk_int": 33}, build_fingerprint="test-firmware-A")
+        self.changes["device.json"] = canonical_json_bytes(device)
+        name = "calibration/index.json"
+        index = json.loads(self.entries[name])
+        source = {"device_id": device["device_id"], "model": device["model"], "android": device["android"]}
+        index["applicable_conditions"]["source_device"] = source
+        self.changes[name] = canonical_json_bytes(index)
+        self.assertEqual(self.open_package().total_frames, 18)
+        index["applicable_conditions"]["source_device"] = {**source, "android": {"sdk_int": "033"}}
+        self.changes[name] = canonical_json_bytes(index)
+        self.assertEqual(self.open_package().total_frames, 18)
+        for raw in (b"33e0", b"330E-1", b'"33e0"', b'" 33e0 "', b'"\\r330E-1\\n"', b'"+033"', b'"34.0"', b'"2147483648"'):
+            with self.subTest(sdk=raw):
+                self.changes[name] = canonical_json_bytes(index).replace(b'"033"', raw)
+                self.assertEqual(self.open_package().total_frames, 18)
+        for raw in (b"34e0", b"340E-1", b"3.4e1", b'"34e0"', b'"0034e+00"', b"2147483648e0",
+                    b'" 34e0 "', b'" 34 "', b'"\\t340e-1"', b'"34\\n"'):
+            with self.subTest(sdk=raw):
+                self.changes[name] = canonical_json_bytes(index).replace(b'"033"', raw)
+                with self.assertRaisesRegex(contracts.ContractError, "source_device.android.sdk_int.*重新导出"):
+                    self.open_package()
+        for field, change in (("model", {"model": "other-model"}),
+                              ("version_release", {"android": {"version_release": "14"}}),
+                              ("sdk_int", {"android": {"sdk_int": 34}}),
+                              ("sdk_int", {"android": {"sdk_int": "34"}}),
+                              ("sdk_int", {"android": {"sdk_int": 2147483648}}),
+                              ("build_fingerprint", {"android": {"build_fingerprint": "test-firmware-B"}})):
+            with self.subTest(field=field):
+                index["applicable_conditions"]["source_device"] = {**source, **change}
+                self.changes[name] = canonical_json_bytes(index)
+                with self.assertRaisesRegex(contracts.ContractError, "source_device.*" + field + ".*重新导出") as error:
+                    self.open_package()
+                self.assertNotIn("test-firmware-", str(error.exception))
+
+    def test_recipe_applies_to_this_calibration_and_absence_is_explicit(self):
+        recipe = json.loads(self.entries["recipe.json"])
+        for value in ("another", None):
+            recipe["applicable_calibration_id"] = value
+            recipe["recipe_hash"] = hash_object_excluding(recipe, "recipe_hash")
+            self.changes = {"recipe.json": canonical_json_bytes(recipe)}
+            self.attempt["recipe_hash"] = self.session["recipe"]["recipe_hash"] = recipe["recipe_hash"]
+            with self.assertRaisesRegex(contracts.ContractError, "recipe.json.*applicable_calibration_id"):
+                self.open_package()
+
+        self.session["support_status"] = "diagnostic"
+        self.session["calibration"] = {"present": False, "calibration_id": None}
+        self.attempt["calibration_id"] = None
+        with self.assertRaisesRegex(contracts.ContractError, "calibration/"):
+            self.open_package()
+        self.changes.update({k: None for k in self.entries if k.startswith("calibration/")})
+        self.assertIsNone(self.open_package().calibration_id)
+        self.session["calibration"]["calibration_id"] = "leftover"
+        with self.assertRaisesRegex(contracts.ContractError, "calibration_id"):
+            self.open_package()
+        self.session["calibration"]["calibration_id"] = None
+        del self.attempt["calibration_id"]
+        with self.assertRaisesRegex(contracts.ContractError, "attempt.json.*calibration_id"):
+            self.open_package()
+
+    def test_stream_snapshot_checks_flat_and_nested_fields_before_frame_analysis(self):
+        device = json.loads(self.entries["device.json"])
+        camera = device["camera"]
+        for field in ("camera_id", "width_px", "height_px", "format"):
+            with self.subTest(field=field):
+                owner = camera if field == "camera_id" else camera["stream"]
+                original = owner[field]
+                owner[field] = "other" if isinstance(original, str) else original + 1
+                self.changes = {"device.json": canonical_json_bytes(device)}
+                with self.assertRaisesRegex(contracts.ContractError, "device.json.*" + field + ".*device_config"):
+                    self.open_package()
+                owner[field] = original
+
+        # 嵌套格式仿安卓导出。保留一致的扁平记录，嵌套矛盾不能被遮住。
+        device["device_config"]["stream"] = {**camera["stream"], "width_px": 1}
+        device["device_config_hash"] = canonical_sha256(device["device_config"])
+        self.session["device"]["config_hash"] = device["device_config_hash"]
+        self.changes = {"device.json": canonical_json_bytes(device)}
+        with self.assertRaisesRegex(contracts.ContractError, "width_px.*device_config.stream.width_px"):
+            self.open_package()
+
     def test_pattern_id_must_match_the_entire_string(self):
         recipe = json.loads(self.entries["recipe.json"])
         label = "1\n"
@@ -234,6 +377,37 @@ class SessionValidationFailureTests(unittest.TestCase):
 
         data = rewrite(fixture_bytes(), {"session.json": edit_json(read_entries(fixture_bytes())["session.json"], mutate)})
         self._assert_error(data, "未知长度单位")
+
+    def test_non_json_numbers_in_metadata_are_not_valid_backups(self):
+        base = fixture_bytes()
+        entries = read_entries(base)
+        for path, value in (("session.json", b"NaN"), ("experiment.json", b"-Infinity"),
+                            ("calibration/response.json", b"Infinity")):
+            with self.subTest(path=path):
+                malformed = entries[path].replace(b"{", b'{"extra":' + value + b",", 1)
+                self._assert_error(rewrite(base, {path: malformed}), path + ".*JSON 解析失败.*重新导出")
+
+    def test_metadata_depth_matches_android_for_objects_arrays_and_escaped_strings(self):
+        base = fixture_bytes()
+        entries = read_entries(base)
+        session = json.loads(entries["session.json"])
+        inner = '["' * 100
+        for _ in range(63):
+            inner = [inner]
+        session["extra"] = inner
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bounded.zip"
+            path.write_bytes(rewrite(base, {"session.json": canonical_json_bytes(session)}))
+            self.assertEqual(SessionPackage.open(path).total_frames, 18)
+        session["extra"] = {"nested": inner}
+        self._assert_error(rewrite(base, {"session.json": canonical_json_bytes(session)}), "session.json.*64 层")
+
+    def test_time_unit_is_seconds_even_when_frames_record_nanoseconds(self):
+        session = json.loads(read_entries(fixture_bytes())["session.json"])
+        session["units"].pop("time")
+        for units in (session["units"], {**session["units"], "time": "ms"}):
+            data = rewrite(fixture_bytes(), {"session.json": canonical_json_bytes({**session, "units": units})})
+            self._assert_error(data, "units.time.*未知时间单位.*重新导出")
 
     def test_unknown_angle_unit(self):
         def mutate(session):

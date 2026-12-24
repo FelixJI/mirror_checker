@@ -2,6 +2,8 @@ package org.mirrorchecker.contracts
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -86,7 +88,7 @@ class SessionPackageTest {
         return prettyJson(mutate(obj)).encodeToByteArray()
     }
 
-    private fun withObject(obj: JsonObject, key: String, value: kotlinx.serialization.json.JsonElement): JsonObject =
+    private fun withObject(obj: JsonObject, key: String, value: JsonElement): JsonObject =
         JsonObject(obj.toMutableMap().apply { put(key, value) })
 
     @Test
@@ -208,6 +210,61 @@ class SessionPackageTest {
         }
     }
 
+    private val calibrationIndex = Contracts.CALIBRATION_INDEX_PATH
+
+    @Test
+    fun `仅修改顶层来源不能把合成包变成设备记录，找回同样拒绝`() {
+        val session = editSessionJson { withObject(it, "provenance", JsonPrimitive("device")) }
+        rewritten(mapOf("session.json" to session)) { file ->
+            val entries = readEntries(file)
+            val manifest = SessionPackage.parseSessionManifest(entries.getValue("session.json"))
+            val open = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+            val recovery = assertThrows(ContractException::class.java) {
+                SessionPackage.validateMetadata(manifest) { entries.getValue(it.path) }
+            }
+            assertEquals(open.message, recovery.message)
+            for (detail in listOf("device.json", "provenance", "session.json", "重新导出", "整组重采")) {
+                assertTrue(open.message, open.message!!.contains(detail))
+            }
+        }
+    }
+
+    @Test
+    fun `设备引用与各文件来源不能串档`() {
+        for (name in listOf("device.json", "recipe.json", "layout.json", calibrationIndex)) {
+            val missing = editJson(name) { JsonObject(it - "provenance") }
+            val changed = editJson(name) { withObject(it, "provenance", JsonPrimitive("device")) }
+            for (bytes in listOf(missing, changed)) {
+                rejects(mapOf(name to bytes), name, "provenance", "重新导出")
+            }
+        }
+        for (key in listOf("device", "calibration")) {
+            for (value in listOf(JsonNull, JsonPrimitive("different"))) {
+                val session = editSessionJson {
+                    withObject(it, key, withObject(it.getValue(key) as JsonObject, "${key}_id", value))
+                }
+                rejects(mapOf("session.json" to session), "session.json", "${key}_id", "重新导出")
+            }
+        }
+    }
+
+    @Test
+    fun `相机与扁平流配置矛盾时不应继续核对帧`() {
+        for ((key, value) in mapOf(
+            "camera_id" to JsonPrimitive("other"), "width_px" to JsonPrimitive(63),
+            "height_px" to JsonPrimitive(49), "format" to JsonPrimitive("raw8"),
+        )) {
+            val device = editJson("device.json") {
+                val camera = it.getValue("camera") as JsonObject
+                val stream = camera.getValue("stream") as JsonObject
+                val changed = if (key == "camera_id") withObject(camera, key, value)
+                    else withObject(camera, "stream", withObject(stream, key, value))
+                withObject(it, "camera", changed)
+            }
+            rejects(mapOf("device.json" to device), "device.json", key, "device_config", "重新导出")
+        }
+    }
+
     @Test
     fun `校验帧与期望图案时不得将数字强转成字符串`() {
         val label = JsonPrimitive("1")
@@ -236,6 +293,164 @@ class SessionPackageTest {
         rejects(capture(label, number), "frames[0]", "pattern_id")
     }
 
+    // 修改配置或配方后，同步更新既有绑定，避免在待测字段之前就因配方或配置摘要过期失败。
+    private fun rebound(changes: Map<String, ByteArray?>): Map<String, ByteArray?> {
+        val entries = readEntries(fixtureFile()) + changes
+        fun doc(path: String) = Json.parseToJsonElement(entries.getValue(path)!!.decodeToString()) as JsonObject
+        val device = doc("device.json")
+        val configHash = JsonPrimitive(JsonUtil.canonicalSha256(device.getValue("device_config")))
+        val recipe = withObject(doc("recipe.json"), "applicable_device_config_hash", configHash)
+        val recipeHash = JsonPrimitive(JsonUtil.canonicalSha256Excluding(recipe, "recipe_hash"))
+        val session = doc("session.json")
+        val updated = changes.toMutableMap()
+        fun update(path: String, obj: JsonObject) { updated[path] = obj.toString().encodeToByteArray() }
+        update("device.json", withObject(device, "device_config_hash", configHash))
+        update("recipe.json", withObject(recipe, "recipe_hash", recipeHash))
+        update("session.json", JsonObject(session + mapOf(
+            "device" to withObject(session.getValue("device") as JsonObject, "config_hash", configHash),
+            "recipe" to withObject(session.getValue("recipe") as JsonObject, "recipe_hash", recipeHash),
+        )))
+        update(attemptPath, JsonObject(doc(attemptPath) + mapOf("recipe_hash" to recipeHash, "device_config_hash" to configHash)))
+        if (entries[calibrationIndex] != null) {
+            val index = doc(calibrationIndex)
+            val conditions = index.getValue("applicable_conditions") as JsonObject
+            update(calibrationIndex, withObject(index, "applicable_conditions", withObject(conditions, "device_config_hash", configHash)))
+        }
+        return updated
+    }
+
+    @Test
+    fun `嵌套流配置不能被相符的扁平字段掩盖，帧编码与目标帧率另计`() {
+        fun nested(key: String, value: JsonElement) = rebound(mapOf("device.json" to editJson("device.json") {
+            val stream = (it.getValue("camera") as JsonObject).getValue("stream") as JsonObject
+            val config = JsonObject((it.getValue("device_config") as JsonObject) + mapOf(
+                "stream" to withObject(stream, key, value), "format" to JsonPrimitive("raw8"),
+            ))
+            withObject(it, "device_config", config)
+        }))
+        rewritten(nested("target_fps", JsonPrimitive(60))) { assertEquals(18, SessionPackage.open(it).totalFrames) }
+        for ((key, value) in mapOf(
+            "width_px" to JsonPrimitive(64.0), "height_px" to JsonPrimitive("48"), "format" to JsonPrimitive("raw8"),
+        )) {
+            rejects(nested(key, value), "device.json", "device_config.stream.$key")
+        }
+    }
+
+    @Test
+    fun `未绑定时配方与尝试必须显式为 null 且不能保留标定引用或文件`() {
+        val removed = readEntries(fixtureFile()).keys.filter { it.startsWith("calibration/") }.associateWith { null }
+        val absent = buildJsonObject { put("present", false) }
+        fun set(obj: JsonObject, key: String, value: JsonElement?) =
+            if (value == null) JsonObject(obj - key) else withObject(obj, key, value)
+        fun unbound(ref: JsonObject = absent, recipe: JsonElement? = JsonNull, attempt: JsonElement? = JsonNull) =
+            rebound(removed + mapOf(
+                "session.json" to editSessionJson { withObject(it, "calibration", ref) },
+                "recipe.json" to editJson("recipe.json") { set(it, "applicable_calibration_id", recipe) },
+                attemptPath to editJson(attemptPath) { set(it, "calibration_id", attempt) },
+            ))
+        for (ref in listOf(absent, withObject(absent, "calibration_id", JsonNull))) {
+            rewritten(unbound(ref)) { assertEquals(18, SessionPackage.open(it).totalFrames) }
+        }
+        rejects(unbound(withObject(absent, "path", JsonNull)), "calibration.present", "path")
+        rejects(unbound(withObject(absent, "calibration_id", JsonPrimitive("other"))), "calibration_id")
+        rejects(unbound() + ("calibration/extra" to byteArrayOf(1)), "calibration/", "重新导出")
+        for (bad in listOf(null, JsonPrimitive("other"), JsonObject(emptyMap()))) {
+            rejects(unbound(recipe = bad), "recipe.json", "applicable_calibration_id", "重新导出")
+            rejects(unbound(attempt = bad), attemptPath, "calibration_id", "重新导出")
+        }
+    }
+
+    @Test
+    fun `有标定时即使配方摘要一致也不接受其他标定或空绑定`() {
+        for (bad in listOf(JsonNull, JsonPrimitive("other"))) {
+            val changed = editJson("recipe.json") { withObject(it, "applicable_calibration_id", bad) }
+            rejects(rebound(mapOf("recipe.json" to changed)), "recipe.json", "applicable_calibration_id")
+        }
+        val bad = editSessionJson {
+            withObject(it, "calibration", buildJsonObject { put("present", 1) })
+        }
+        rejects(mapOf("session.json" to bad), "calibration.present", "布尔值")
+    }
+
+    @Test
+    fun `标定文件完整且唯一，条目和正文的显式字段都要与索引一致`() {
+        val body = "calibration/camera_intrinsics.json"
+        fun items(change: (JsonObject, JsonObject) -> List<JsonObject>) = mapOf(
+            calibrationIndex to editJson(calibrationIndex) {
+                val items = it.getValue("items") as JsonArray
+                withObject(it, "items", JsonArray(change(items[0] as JsonObject, items[1] as JsonObject)))
+            },
+        )
+        rejects(items { _, _ -> emptyList() }, calibrationIndex, "items", "非空")
+        rejects(items { first, _ -> listOf(first) }, calibrationIndex, "未登记")
+        rejects(items { first, _ -> listOf(first, first) }, "items[1]", "kind", "重复")
+        rejects(items { a, b -> listOf(a, withObject(b, "file", a.getValue("file"))) }, "items[1]", "file", "重复")
+        rejects(items { a, _ -> listOf(withObject(a, "file", JsonPrimitive("index.json"))) }, "items[0]", "file")
+        rejects(mapOf(body to null), "items[0]", body)
+        for (key in listOf("kind", "status", "provenance", "device_config_hash", "schema_version", "calibration_id")) {
+            val bad = JsonPrimitive(if (key == "status") "preliminary" else "other")
+            rejects(mapOf(body to editJson(body) { withObject(it, key, bad) }), body, key, "重新导出")
+            if (key != "kind") {
+                rejects(items { a, _ -> listOf(withObject(a, key, bad)) }, "items[0]", key, "重新导出")
+            }
+        }
+    }
+
+    @Test
+    fun `源设备缺少编号的旧档可读，有编号时核对共有记录并隐藏固件指纹`() {
+        val android = buildJsonObject { put("version_release", "13"); put("sdk_int", 33) }
+        val device = editJson("device.json") {
+            JsonObject(it + mapOf("android" to android, "build_fingerprint" to JsonPrimitive("test-firmware-A")))
+        }
+        val recorded = Json.parseToJsonElement(device.decodeToString()) as JsonObject
+        val same = JsonObject(recorded.filterKeys { it in setOf("device_id", "model", "android") })
+        fun source(value: JsonElement) = mapOf(
+            "device.json" to device,
+            calibrationIndex to editJson(calibrationIndex) {
+                val conditions = it.getValue("applicable_conditions") as JsonObject
+                withObject(it, "applicable_conditions", withObject(conditions, "source_device", value))
+            },
+        )
+        val legacy = buildJsonObject { put("model", "other") }
+        for (old in listOf(JsonNull, legacy, withObject(legacy, "device_id", JsonNull),
+            withObject(legacy, "device_id", JsonPrimitive(" ")), same)) {
+            rewritten(source(old)) { assertEquals(18, SessionPackage.open(it).totalFrames) }
+        }
+        rejects(source(JsonArray(emptyList())), "source_device", "对象")
+        for (bad in listOf(JsonPrimitive(0), JsonPrimitive("other"))) {
+            rejects(source(withObject(same, "device_id", bad)), "source_device.device_id")
+        }
+        rejects(source(withObject(same, "model", JsonPrimitive("other"))), "source_device.model")
+        // 明确登记的 JSON 整数超出 Int 时依然是冲突，不能按“无记录”跳过。
+        val largeSdk = withObject(android, "sdk_int", JsonPrimitive(2_147_483_648L))
+        rejects(source(withObject(same, "android", largeSdk)), "source_device.android.sdk_int")
+        fun sdk(value: String) = source(withObject(same, "android", withObject(android, "sdk_int", JsonPrimitive(value))))
+        for (conflict in listOf("34", "+034", "-34", "34e0", "340E-1", "0034e+00", " 34e0 ", "\t340e-1", "34\n")) {
+            rejects(sdk(conflict), "source_device.android.sdk_int")
+        }
+        for (literal in listOf("34e0", "340E-1", "34.0", "3.4e1", "2147483648e0")) {
+            val other = withObject(android, "sdk_int", Json.parseToJsonElement(literal))
+            rejects(source(withObject(same, "android", other)), "source_device.android.sdk_int")
+        }
+        // 数字字符串兼容旧档。与本机相同，或无法作为十进制 Int 读取时，均无已知冲突。
+        for (sameOrUnknown in listOf("+033", "33e0", "330E-1", " 33 ", "\r330e-1\n", "34.0", "３４", "2147483648")) {
+            rewritten(sdk(sameOrUnknown)) { assertEquals(18, SessionPackage.open(it).totalFrames) }
+        }
+        for ((key, value) in mapOf(
+            "version_release" to JsonPrimitive("14"), "sdk_int" to JsonPrimitive(34),
+            "build_fingerprint" to JsonPrimitive("test-firmware-B"),
+        )) {
+            val different = withObject(same, "android", withObject(android, key, value))
+            rewritten(source(different)) {
+                val error = assertThrows(ContractException::class.java) { SessionPackage.open(it) }
+                for (part in listOf(calibrationIndex, "source_device", key, "重新导出")) {
+                    assertTrue(error.message, error.message!!.contains(part))
+                }
+                assertTrue(!error.message!!.contains("test-firmware-"))
+            }
+        }
+    }
+
     @Test
     fun `原始帧字节数按准确宽高乘积核验`() {
         // 67,108,912 × 64 比实际样例多 2^32 字节，32 位相乘会误收。
@@ -244,9 +459,13 @@ class SessionPackageTest {
         ))
         val device = editJson("device.json") {
             val camera = it["camera"] as JsonObject
-            withObject(it, "camera", withObject(camera, "stream", resize(camera["stream"] as JsonObject)))
+            val stream = resize(camera["stream"] as JsonObject)
+            val config = JsonObject((it.getValue("device_config") as JsonObject) + mapOf(
+                "stream_width_px" to stream.getValue("width_px"), "stream_height_px" to stream.getValue("height_px"),
+            ))
+            JsonObject(it + mapOf("camera" to withObject(camera, "stream", stream), "device_config" to config))
         }
-        rejects(mapOf("device.json" to device, attemptPath to editFrames { _, f -> resize(f) }),
+        rejects(rebound(mapOf("device.json" to device, attemptPath to editFrames { _, f -> resize(f) })),
             "frames/0000.bin", "4294970368")
     }
 

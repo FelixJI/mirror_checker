@@ -29,7 +29,7 @@
    python -m mirror_cli validate path\to\session.zip
    ```
 
-   预期输出 `契约校验通过`，并记下其中的 `device_config_hash`（也可在 `device.json` 中查看）。
+   看到 `契约校验通过` 后，记下会话 ID、来源、配方、绑定档案与 `device_config_hash`。与平板上的记录核对。首次标定可以显示「未绑定」。配置相符仍需确认是同一台实物设备，并按 [H03](h03-diagnostic-apk.md) 复核原帧。合成样本仅用于回归。
 3. 准备测量工具：钢直尺或游标卡尺（分辨力 0.5 mm 或更好），记录工具名称、分辨力与误差估计。
 
 ## 2. 人工实测（人工证据：measurement.json）
@@ -226,6 +226,8 @@ screen_extrinsics.json   （可选，原样转发）
 
 | 提示 | 原因 | 处理 |
 | --- | --- | --- |
+| 包内 `provenance`、`source_device.device_id`、`applicable_calibration_id` 或配置冲突 | 清单、设备、配方或档案指向不同来源或条件 | 保留原包，核对会话编号，从同一次完整记录重新导出。不要修改来源标签或拼接条目。仍有冲突才按正确配置重采。 |
+| 纳秒值或帧间隔超出标定计算范围 | 时间戳可以排序，但当前机器无法计算这组时序统计 | 记录提示中的尝试和帧号，核对时钟、单位与导出程序，重新导出。不要删位、改写时间或关闭解释器限制。 |
 | `provenance=… 与会话 … 不一致（合成包与真实来源隔离）` | 实测输入或几何条目的来源与会话不同 | 真机会话用 `device`，合成会话用 `synthetic`；不得混用 |
 | `screen.effective_luminous… 缺少实测值` / `缺少 tool` / `缺少 error_estimate_m` | 未实测或没有不确定度 | 补实测记录；不接受 `"unknown"` |
 | `实测 width_m=… 与会话 device.json 记录 … 之差超过误差估计` | 测量对象/配置与采集时不同 | 核对方向、全屏状态与设备配置 |

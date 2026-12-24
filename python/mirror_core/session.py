@@ -19,12 +19,12 @@
 
 from __future__ import annotations
 
-import json
 import re
 import zipfile
 from pathlib import Path
 from typing import Any
 
+from .calibration_items import validate_items
 from .canonical import sha256_hex, source_object_hash
 from .contracts import (
     CAPTURE_STATUSES,
@@ -42,6 +42,7 @@ from .contracts import (
     TRANSFER_STATUSES,
     UNIT_ANGLE,
     UNIT_LENGTH,
+    UNIT_TIME,
     attempt_json_path,
     check_enum,
     check_ns_timestamp,
@@ -52,6 +53,7 @@ from .contracts import (
     check_sha256,
     check_timestamp_source,
     is_pattern_id,
+    json_object,
     observations_json_path,
 )
 from .transforms import Transform
@@ -90,6 +92,13 @@ class SessionPackage:
     @property
     def provenance(self) -> str:
         return self.session["provenance"]
+
+    def check_provenance(self) -> None:
+        """标定前再次核对已读对象，阻止只改会话来源就生成另一类档案。"""
+        _check_source(self.session, self.device, DEVICE_PATH)
+        _check_source(self.session, self.recipe, RECIPE_PATH)
+        if self.layout:
+            _check_source(self.session, self.layout, LAYOUT_PATH)
 
     @property
     def capture_status(self) -> str:
@@ -141,22 +150,14 @@ class SessionPackage:
         if SESSION_MANIFEST_NAME not in entries:
             raise ContractError(f"{path}: 会话缺少 {SESSION_MANIFEST_NAME}")
 
-        session = _load_json(entries[SESSION_MANIFEST_NAME], SESSION_MANIFEST_NAME)
         package = cls(path)
-        _validate(package, session, entries)
+        _validate(package, entries)
         return package
 
 
 # ----------------------------------------------------------------------
 # 内部校验实现
 # ----------------------------------------------------------------------
-
-
-def _load_json(data: bytes, where: str) -> Any:
-    try:
-        return json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ContractError(f"{where}: JSON 解析失败（{exc}）") from exc
 
 
 def _require_entry(entries: dict[str, bytes], path: str) -> bytes:
@@ -174,15 +175,21 @@ def _check_zip_names(names: list[str], path: Path) -> None:
             raise ContractError(f"{path}: 不支持目录条目 {name!r}（清单只登记文件）")
 
 
-def _validate(package: SessionPackage, session: dict[str, Any], entries: dict[str, bytes]) -> None:
-    _validate_session_header(session)
-    _validate_manifest(session, entries)
-    device = _validate_device(session, entries)
-    recipe = _validate_recipe(session, entries, device)
-    calibration_id = _validate_calibration(session, entries, device)
-    layout = _validate_layout(session, entries)
-    experiment = _validate_experiment(entries)
+def _validate(package: SessionPackage, entries: dict[str, bytes]) -> None:
     try:
+        session = json_object(entries[SESSION_MANIFEST_NAME], SESSION_MANIFEST_NAME)
+        _validate_session_header(session)
+        _validate_manifest(session, entries)
+        device = _validate_device(session, entries)
+        recipe = _validate_recipe(session, entries, device)
+        calibration_id = _validate_calibration(session, entries, device)
+        if "applicable_calibration_id" not in recipe or recipe["applicable_calibration_id"] != calibration_id:
+            raise ContractError(
+                f"{RECIPE_PATH}: applicable_calibration_id={recipe.get('applicable_calibration_id', '未声明')!r}"
+                f" 与 {SESSION_MANIFEST_NAME} 的标定 {calibration_id!r} 不一致（未绑定时须显式为 null）"
+            )
+        layout = _validate_layout(session, entries)
+        experiment = _validate_experiment(entries)
         attempts = _validate_patches(session, entries, recipe, calibration_id, device)
     except ContractError as exc:
         raise ContractError(f"{exc}。{_RECOVERY}") from exc
@@ -198,8 +205,6 @@ def _validate(package: SessionPackage, session: dict[str, Any], entries: dict[st
 
 def _validate_session_header(session: dict[str, Any]) -> None:
     where = SESSION_MANIFEST_NAME
-    if not isinstance(session, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
     check_schema_version(session.get("schema_version"), where)
 
     if session.get("package_kind") != PACKAGE_KIND_CAPTURE_SESSION:
@@ -216,7 +221,7 @@ def _validate_session_header(session: dict[str, Any]) -> None:
     check_enum(session.get("transfer_status"), TRANSFER_STATUSES, "transfer_status", where)
 
     if "support_status" in session:
-        check_enum(session["support_status"], {"diagnostic"}, "support_status", where)
+        check_enum(session["support_status"], ("diagnostic",), "support_status", where)
 
     _validate_units(session)
     _validate_coordinate_conventions(session)
@@ -235,6 +240,8 @@ def _validate_units(session: dict[str, Any]) -> None:
         raise ContractError(
             f"{where}.angle: 未知角度单位 {units.get('angle')!r}（契约只允许 {UNIT_ANGLE!r}，弧度）"
         )
+    if units.get("time") != UNIT_TIME:
+        raise ContractError(f"{where}.time: 未知时间单位 {units.get('time')!r}（全局单位应为 {UNIT_TIME!r}，_ns 字段仍为纳秒）")
 
 
 def _validate_coordinate_conventions(session: dict[str, Any]) -> None:
@@ -300,18 +307,47 @@ def _validate_manifest(session: dict[str, Any], entries: dict[str, bytes]) -> No
             )
 
 
+def _check_source(session: dict, document: dict, where: str) -> None:
+    if document.get("provenance") != session["provenance"]:
+        raise ContractError(
+            f"{where}: provenance={document.get('provenance')!r} 与 {SESSION_MANIFEST_NAME} "
+            f"的 {session['provenance']!r} 不一致（来源冲突）"
+        )
+
+
+def _check_camera_config(camera: dict, stream: dict, config: dict) -> None:
+    """只比较同义字段。raw8 是帧存储格式，设备流格式另记，不把目标帧率当实测值。"""
+    for name, value in (("camera_id", camera.get("camera_id")), ("stream.format", stream.get("format"))):
+        if not isinstance(value, str) or not value.strip():
+            raise ContractError(f"{DEVICE_PATH}: camera.{name} 必须是非空字符串")
+    nested = config.get("stream", {})
+    if not isinstance(nested, dict):
+        raise ContractError(f"{DEVICE_PATH}: device_config.stream 必须是对象")
+    if "camera_id" in config and camera["camera_id"] != config["camera_id"]:
+        raise ContractError(
+            f"{DEVICE_PATH}: camera.camera_id={camera['camera_id']!r} 与 device_config.camera_id={config['camera_id']!r} 不一致"
+        )
+    for key in ("width_px", "height_px", "format"):
+        for obj, prefix, name in ((nested, "stream.", key), (config, "", f"stream_{key}")):
+            if name in obj and (type(obj[name]) is not type(stream[key]) or obj[name] != stream[key]):
+                raise ContractError(
+                    f"{DEVICE_PATH}: camera.stream.{key}={stream[key]!r} 与 device_config.{prefix}{name}={obj[name]!r} 不一致"
+                )
+
+
 def _validate_device(session: dict[str, Any], entries: dict[str, bytes]) -> dict[str, Any]:
     ref = session.get("device")
     if not isinstance(ref, dict) or ref.get("path") != DEVICE_PATH:
         raise ContractError(f"{SESSION_MANIFEST_NAME}: device.path 必须是 {DEVICE_PATH!r}")
-    device = _load_json(_require_entry(entries, DEVICE_PATH), DEVICE_PATH)
+    device = json_object(_require_entry(entries, DEVICE_PATH), DEVICE_PATH)
     where = DEVICE_PATH
-    if not isinstance(device, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
     check_schema_version(device.get("schema_version"), where)
-    if not isinstance(device.get("device_id"), str) or not device["device_id"]:
+    _check_source(session, device, where)
+    if not isinstance(device.get("device_id"), str) or not device["device_id"].strip():
         raise ContractError(f"{where}: device_id 必须是非空字符串")
 
+    if ref.get("device_id") != device["device_id"]:
+        raise ContractError(f"{SESSION_MANIFEST_NAME}: device.device_id={ref.get('device_id')!r} 与 {where} 的 {device['device_id']!r} 不一致")
     config = device.get("device_config")
     if not isinstance(config, dict):
         raise ContractError(f"{where}: device_config 必须是对象（采集配置快照）")
@@ -334,6 +370,7 @@ def _validate_device(session: dict[str, Any], entries: dict[str, bytes]) -> dict
         raise ContractError(f"{where}: camera.stream 必须是对象")
     check_positive_int(stream.get("width_px"), "camera.stream.width_px", where)
     check_positive_int(stream.get("height_px"), "camera.stream.height_px", where)
+    _check_camera_config(camera, stream, config)
     if "fps" in stream and stream["fps"] is None:
         if session.get("support_status") != "diagnostic":
             raise ContractError(f"{where}: 仅诊断会话可声明 camera.stream.fps=null")
@@ -368,14 +405,16 @@ def _validate_recipe(
     ref = session.get("recipe")
     if not isinstance(ref, dict) or ref.get("path") != RECIPE_PATH:
         raise ContractError(f"{SESSION_MANIFEST_NAME}: recipe.path 必须是 {RECIPE_PATH!r}")
-    recipe = _load_json(_require_entry(entries, RECIPE_PATH), RECIPE_PATH)
+    recipe = json_object(_require_entry(entries, RECIPE_PATH), RECIPE_PATH)
     where = RECIPE_PATH
-    if not isinstance(recipe, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
     check_schema_version(recipe.get("schema_version"), where)
-    if not isinstance(recipe.get("recipe_id"), str) or not recipe["recipe_id"]:
+    _check_source(session, recipe, where)
+    if not isinstance(recipe.get("recipe_id"), str) or not recipe["recipe_id"].strip():
         raise ContractError(f"{where}: recipe_id 必须是非空字符串")
 
+    # 旧本地记录可能未登记配方编号，仍须核对下方完整配方内容及每个尝试的绑定。
+    if "recipe_id" in ref and ref["recipe_id"] != recipe["recipe_id"]:
+        raise ContractError(f"{SESSION_MANIFEST_NAME}: recipe.recipe_id={ref['recipe_id']!r} 与 {where} 的 {recipe['recipe_id']!r} 不一致")
     registered = recipe.get("recipe_hash")
     check_sha256(registered, "recipe_hash", where)
     recomputed = source_object_hash(entries[RECIPE_PATH], exclude="recipe_hash")
@@ -454,6 +493,54 @@ def _validate_recipe(
     return recipe
 
 
+def _check_source_device(source: Any, device: dict, where: str) -> None:
+    """与安卓绑定时的 SourceDevice.verify 一致。旧档未提供可用编号时仍需人工确认。"""
+    if source is None:
+        return
+    if not isinstance(source, dict):
+        raise ContractError(f"{where}: applicable_conditions.source_device 必须是对象")
+    source_id = source.get("device_id")
+    if source_id is not None and not isinstance(source_id, str):
+        raise ContractError(f"{where}: source_device.device_id 必须是字符串")
+    if not source_id or not source_id.strip():
+        return
+
+    def text(obj, name):
+        value = obj.get(name)
+        return value if isinstance(value, str) and value.strip() else None
+
+    def sdk_number(value):
+        if type(value) in (int, float):
+            return value
+        # 安卓旧档还接受可还原为 Int 的十进制和指数形式字符串，如 "033"、"330e-1"。
+        if isinstance(value, str):
+            value = value.strip(" \t\r\n")
+            if not re.fullmatch(r"[+-]?[0-9]+(?:[eE][+-]?[0-9]+)?", value):
+                return None
+            number = float(value)
+            if -(2**31) <= number < 2**31 and number.is_integer():
+                return int(number)
+        return None
+
+    def recorded(obj):
+        android = obj.get("android") if isinstance(obj.get("android"), dict) else {}
+        return {
+            "device_id": obj["device_id"],
+            "model": text(obj, "model"),
+            "android.version_release": text(android, "version_release"),
+            "android.sdk_int": sdk_number(android.get("sdk_int")),
+            "build_fingerprint": text(obj, "build_fingerprint") or text(android, "build_fingerprint"),
+        }
+
+    actual = recorded(device)
+    for key, expected in recorded(source).items():
+        if expected is not None and actual[key] is not None and expected != actual[key]:
+            # 固件标识可能包含构建环境信息，仅报告冲突，不把整串值带入提示。
+            if key == "build_fingerprint":
+                raise ContractError(f"{where}: source_device.build_fingerprint 与 {DEVICE_PATH} 固件标识不一致")
+            raise ContractError(f"{where}: source_device.{key}={expected!r} 与 {DEVICE_PATH} 的 {actual[key]!r} 不一致")
+
+
 def _validate_calibration(
     session: dict[str, Any], entries: dict[str, bytes], device: dict[str, Any]
 ) -> str | None:
@@ -463,38 +550,27 @@ def _validate_calibration(
             f"{SESSION_MANIFEST_NAME}: calibration 必须是含 present 布尔值的对象；"
             "诊断采集可以显式 present=false，但必须声明"
         )
+    files = {path.removeprefix("calibration/"): data for path, data in entries.items() if path.startswith("calibration/")}
     if not ref["present"]:
+        if ref.get("calibration_id") is not None or "path" in ref or files:
+            raise ContractError(
+                f"{SESSION_MANIFEST_NAME}: calibration.present=false 时不得指定 calibration_id、路径或保留 calibration/ 文件"
+            )
         return None
 
     if ref.get("path") != CALIBRATION_INDEX_PATH:
         raise ContractError(f"{SESSION_MANIFEST_NAME}: calibration.path 必须是 {CALIBRATION_INDEX_PATH!r}")
-    index = _load_json(_require_entry(entries, CALIBRATION_INDEX_PATH), CALIBRATION_INDEX_PATH)
+    index = json_object(_require_entry(entries, CALIBRATION_INDEX_PATH), CALIBRATION_INDEX_PATH)
     where = CALIBRATION_INDEX_PATH
-    if not isinstance(index, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
     check_schema_version(index.get("schema_version"), where)
+    _check_source(session, index, where)
     calibration_id = index.get("calibration_id")
-    if not isinstance(calibration_id, str) or not calibration_id:
+    if not isinstance(calibration_id, str) or not calibration_id.strip():
         raise ContractError(f"{where}: calibration_id 必须是非空字符串")
     if ref.get("calibration_id") != calibration_id:
         raise ContractError(
-            f"{SESSION_MANIFEST_NAME}: calibration.calibration_id 与索引文件中的 {calibration_id!r} 不一致"
+            f"{SESSION_MANIFEST_NAME}: calibration.calibration_id={ref.get('calibration_id')!r} 与 {where} 中的 {calibration_id!r} 不一致"
         )
-
-    items = index.get("items")
-    if not isinstance(items, list):
-        raise ContractError(f"{where}: items 必须是数组")
-    for i, item in enumerate(items):
-        item_where = f"{where}: items[{i}]"
-        if not isinstance(item, dict):
-            raise ContractError(f"{item_where}: 必须是对象")
-        if not isinstance(item.get("kind"), str) or not item["kind"]:
-            raise ContractError(f"{item_where}: kind 必须是非空字符串")
-        file_ref = _path_segment(item, "file", item_where)
-        item_path = f"calibration/{file_ref}"
-        if item_path not in entries:
-            raise ContractError(f"{item_where}: 标定条目文件 {item_path} 不在包内")
-        _load_json(entries[item_path], item_path)
 
     conditions = index.get("applicable_conditions")
     if not isinstance(conditions, dict):
@@ -503,6 +579,8 @@ def _validate_calibration(
         raise ContractError(
             f"{where}: applicable_conditions.device_config_hash 与本次设备配置不匹配（标定/配置不匹配）"
         )
+    _check_source_device(conditions.get("source_device"), device, where)
+    validate_items(index, files, "calibration")
     return calibration_id
 
 
@@ -512,10 +590,9 @@ def _validate_layout(session: dict[str, Any], entries: dict[str, bytes]) -> dict
         if session.get("support_status") != "diagnostic" or ref != {"present": False} or LAYOUT_PATH in entries:
             raise ContractError(f"{SESSION_MANIFEST_NAME}: 仅诊断会话可声明 layout.present=false 并省略 {LAYOUT_PATH}")
         return {}
-    layout = _load_json(_require_entry(entries, LAYOUT_PATH), LAYOUT_PATH)
-    if not isinstance(layout, dict):
-        raise ContractError(f"{LAYOUT_PATH}: 根节点必须是对象")
+    layout = json_object(_require_entry(entries, LAYOUT_PATH), LAYOUT_PATH)
     check_schema_version(layout.get("schema_version"), LAYOUT_PATH)
+    _check_source(session, layout, LAYOUT_PATH)
     if not isinstance(layout.get("layout_id"), str) or not layout["layout_id"]:
         raise ContractError(f"{LAYOUT_PATH}: layout_id 必须是非空字符串")
     # 会话清单对 layout 的引用必须与包内 layout.json 一致（独立登记文件没有这一层，由 validate_layout_document 单独校验）
@@ -574,10 +651,8 @@ def validate_layout_document(layout: Any, where: str = LAYOUT_PATH) -> dict[str,
 
 
 def _validate_experiment(entries: dict[str, bytes]) -> dict[str, Any]:
-    experiment = _load_json(_require_entry(entries, EXPERIMENT_PATH), EXPERIMENT_PATH)
+    experiment = json_object(_require_entry(entries, EXPERIMENT_PATH), EXPERIMENT_PATH)
     where = EXPERIMENT_PATH
-    if not isinstance(experiment, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
     check_schema_version(experiment.get("schema_version"), where)
     entries_list = experiment.get("entries")
     if not isinstance(entries_list, list):
@@ -640,9 +715,7 @@ def _validate_patches(
             referenced.add(aj_path)
 
             indexed = check_enum(att_ref.get("capture_status"), CAPTURE_STATUSES, "capture_status", att_where)
-            attempt = _load_json(_require_entry(entries, aj_path), aj_path)
-            if not isinstance(attempt, dict):
-                raise ContractError(f"{aj_path}: 根节点必须是对象")
+            attempt = json_object(_require_entry(entries, aj_path), aj_path)
             status = check_enum(attempt.get("capture_status"), CAPTURE_STATUSES, "capture_status", aj_path)
             if complete and status != "complete":
                 raise ContractError(f"{aj_path}: 会话标记 complete，但该尝试状态为 {status!r}，未完整落盘")
@@ -701,9 +774,9 @@ def _validate_attempt(
             f"attempt={attempt.get('recipe_hash')!r}，配方={recipe_hash!r}）"
         )
     att_cal = attempt.get("calibration_id")
-    if att_cal != calibration_id:
+    if "calibration_id" not in attempt or att_cal != calibration_id:
         raise ContractError(
-            f"{where}: attempt 绑定的 calibration_id={att_cal!r} 与会话标定 {calibration_id!r} 不一致"
+            f"{where}: attempt 未声明 calibration_id 或绑定值 {att_cal!r} 与会话标定 {calibration_id!r} 不一致"
             "（标定/配置不匹配）"
         )
     if attempt.get("device_config_hash") != device_hash:
@@ -794,13 +867,11 @@ def _validate_attempt(
         raise ContractError(f"{where}: observations.path 必须是 'observations.json'（本 attempt 目录内）")
     obs_path = observations_json_path(patch_id, attempt_id)
     referenced.add(obs_path)
-    observations = _load_json(_require_entry(entries, obs_path), obs_path)
+    observations = json_object(_require_entry(entries, obs_path), obs_path)
     _validate_observations(observations, obs_path)
 
 
 def _validate_observations(observations: dict[str, Any], where: str) -> None:
-    if not isinstance(observations, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
     check_schema_version(observations.get("schema_version"), where)
 
     markers = observations.get("markers")

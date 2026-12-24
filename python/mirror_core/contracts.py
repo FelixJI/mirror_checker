@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 #: 当前契约版本。主版本不一致即拒绝解析；次版本向后兼容。
@@ -97,6 +98,31 @@ class ContractError(ValueError):
     """
 
 
+def json_object(data: bytes, where: str) -> dict:
+    """会话和标定档案的 UTF-8 对象。标准 JSON 不接受 NaN 或 Infinity。"""
+    def invalid_constant(token):
+        raise ValueError(token)
+
+    try:
+        doc = json.loads(data.decode("utf-8"), parse_constant=invalid_constant)
+    except json.JSONDecodeError as exc:
+        raise ContractError(f"{where}: JSON 解析失败（第 {exc.lineno} 行，第 {exc.colno} 列）") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ContractError(f"{where}: JSON 解析失败，请核对 UTF-8 编码、数字和嵌套层数") from exc
+    if not isinstance(doc, dict):
+        raise ContractError(f"{where}: 根节点必须是对象")
+    # 与安卓读取会话清单和关联文件的上限一致，不能在一端接受另一端无法安全重开的嵌套。
+    def check_depth(container, depth):
+        if depth > 64:
+            raise ContractError(f"{where}: JSON 对象或数组嵌套超过 64 层上限")
+        for value in container.values() if isinstance(container, dict) else container:
+            if isinstance(value, (dict, list)):
+                check_depth(value, depth + 1)
+
+    check_depth(doc, 1)
+    return doc
+
+
 def check_schema_version(value: object, where: str) -> str:
     """校验 schema_version 字段，返回原值。"""
     if not isinstance(value, str):
@@ -121,7 +147,10 @@ def check_number(value: object, field: str, where: str, *, minimum: float | None
     """校验有限数值字段，返回 float。"""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ContractError(f"{where}: {field} 必须是数值，实际为 {type(value).__name__}")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ContractError(f"{where}: {field} 超出有限数值范围") from exc
     if number != number or number in (float("inf"), float("-inf")):
         raise ContractError(f"{where}: {field} 必须是有限数值，实际为 {number!r}")
     if minimum is not None and number <= minimum:

@@ -16,6 +16,8 @@ from mirror_cli.workbench import Handler, Workbench
 from mirror_core.jobs import Jobs, example, pack
 from mirror_core.contracts import ContractError
 
+from .util import fixture_bytes, read_entries, rewrite
+
 
 class JobsTest(unittest.TestCase):
     def setUp(self):
@@ -23,6 +25,28 @@ class JobsTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.jobs = Jobs(Path(tmp.name))
         self.data = example("cylinder_pos")
+
+    def test_mixed_capture_leaves_no_new_job_or_output_directory(self):
+        data = fixture_bytes()
+        manifest = json.loads(read_entries(data)["session.json"])
+        manifest["provenance"] = "device"
+        mixed = rewrite(data, {"session.json": json.dumps(manifest).encode()})
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "run"
+            jobs = Jobs(output)
+            with self.assertRaisesRegex(ContractError, "device.json.*provenance.*重新导出"):
+                jobs.submit(mixed)
+            self.assertFalse(output.exists())
+            ident = jobs.submit(data)
+            jobs.process(ident)
+            before = jobs.list()
+            with self.assertRaises(ContractError):
+                Jobs(output).submit(mixed)
+            reopened = Jobs(output)
+            self.assertEqual(reopened.list(), before)
+            self.assertEqual(reopened.report(ident)["status"], "inspection_only")
+            with closing(sqlite3.connect(reopened.db)) as db:
+                self.assertEqual(db.execute("SELECT data FROM sources").fetchall(), [(data,)])
 
     def test_real_http_roundtrip(self):
         with Workbench(("127.0.0.1", 0), Handler) as server, ThreadPoolExecutor(1) as worker:
