@@ -56,7 +56,10 @@
 2. 成功时列表显示 `calibration_id`、条目摘要（如 `camera_intrinsics:preliminary`）与配置指纹，
    当最近一次历史会话明确且配置可读时，显示对照的会话号和「历史配置匹配」或「历史配置不匹配」。
    若有异常记录、最新时间相同或配置不可读，按会话编号查看各组的配置和匹配档案，开始采集时重新核对。
-   档案卡片另显示两类证据（见 §5）：
+   选择前先对照标定来源会话、记录人和创建时间。标定来源与将要使用它的采集会话可以不同。
+   按实际条目查看缺项。缺相机内参或屏幕外参时先找回几何记录，仍可保留诊断档。
+   显示来源未核对的旧档请带回电脑，与原始测量和会话一同确认。条目齐全也不能证明精度。
+   档案卡片还显示以下两类证据。
    - **观测条件**（`applicable_conditions.observed_camera`，电脑端按源会话逐帧 `CaptureResult` 得出）：
      `focus_distance_diopters`、`distortion_correction_mode`、`crop_region_px` 三项，
      `status=fixed` 表示固定条件并显示取值；`status=diagnostic_review`（`value=null`）表示待复核，
@@ -69,6 +72,9 @@
    - 包内缺 `index.json`、含未登记文件、目录条目或路径分隔、重名条目、超出大小/条目上限、不兼容的 `schema_version`；
    - 索引重复登记同一种 `kind` 或同一个条目文件，或把 `index.json` 登记成条目文件；
    - 条目体与索引的绑定字段（`kind/status/provenance/calibration_id/device_config_hash/schema_version`）不一致；
+   - 电脑生成的三个分析条目在来源或记录人上冲突，缺项清单、屏幕尺度、灰阶取样或时序汇总与档内记录不符。
+     记录错误中标出的文件和字段，按[电脑端复核步骤](h05-pc-calibration.md#5-核对与导入)找回原件。
+     已保存档案损坏时保留原目录，重新生成请用新编号。仅校验文件无需重采。
    - `observed_camera`/`source_device` 结构损坏（如 fixed 字段无值、待复核字段带值、列表与 fields 不一致）。
    完整性由既有会话清单负责；标定档不新增条目级或整包摘要（`items[]` 若带 `sha256` 仅忽略，不核对也不生成）。
 4. 持久化：档案保存在 `profile-<calibration_id>` 目录（不生成新哈希）。同一 `calibration_id` 再次导入相同内容是幂等的；

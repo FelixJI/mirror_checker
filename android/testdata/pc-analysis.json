@@ -1,0 +1,44 @@
+{
+  "screen_mapping": {
+    "effective_luminous_width_m": {"value": 0.2, "tool": "合成尺", "error_estimate_m": 0.001},
+    "effective_luminous_height_m": {"value": 0.135, "tool": "合成尺", "error_estimate_m": 0.001},
+    "surface_width_px": 1280,
+    "surface_height_px": 800,
+    "m_per_px_x": 0.00015625,
+    "m_per_px_y": 0.00016875,
+    "uncertainty_m_per_px_x": 0.00000078125,
+    "uncertainty_m_per_px_y": 0.00000125,
+    "rotation_at_capture_deg": 90,
+    "rotation_at_measurement_deg": 90
+  },
+  "gray_response": {
+    "usable_for_quantitative_phase": false,
+    "roi": {"x0": 16, "x1": 32, "y0": 8, "y1": 16, "width_px": 16, "height_px": 8, "source": "合成测试"},
+    "levels": [127],
+    "distinct_levels": 1,
+    "points": [{
+      "level": 127, "n_frames": 2, "mean_y": 121,
+      "frames": [
+        {"attempt": "P1/A1", "frame_index": 0, "pattern_id": "gray127", "n_pixels": 128, "mean_y": 118},
+        {"attempt": "P1/A1", "frame_index": 1, "pattern_id": "gray127", "n_pixels": 128, "mean_y": 124}
+      ]
+    }],
+    "black_level_y": null, "white_level_y": null, "contrast_y": null, "gamma_fit": null
+  },
+  "display_exposure_timing": {
+    "display_stable_during_exposure": "unknown",
+    "clock_domain_relation_verified": false, "clock_domain_method": null,
+    "frames_total": 3,
+    "timestamp_sources": ["REALTIME", "UNKNOWN"],
+    "exposure_time_ns": {"min": 5000000, "max": 9000000},
+    "callback_wait_ns": null,
+    "attempts": [{
+      "attempt": "P1/A1", "n_frames": 3,
+      "frames": [
+        {"frame_index": 0, "pattern_id": "gray127", "timestamp_source": "REALTIME", "exposure_time_ns": "5000000", "callback_wait_ns": null},
+        {"frame_index": 1, "pattern_id": "gray127", "timestamp_source": "REALTIME", "exposure_time_ns": "9000000", "callback_wait_ns": null},
+        {"frame_index": 2, "pattern_id": "stripes", "timestamp_source": "UNKNOWN", "exposure_time_ns": null, "callback_wait_ns": null}
+      ]
+    }]
+  }
+}

@@ -1,6 +1,7 @@
 package org.mirrorchecker.probe
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -244,6 +245,384 @@ class CalibrationProfileTest {
     }
 
     private fun read(bytes: ByteArray) = CalibrationProfileArchive.read(ByteArrayInputStream(bytes))
+
+    // 两个入口共用同一份合成分析。四个每像素数值手算，避免用待测公式生成期望值。
+    private val analyses by lazy { Json.parseToJsonElement(File("../testdata/pc-analysis.json").readText()).jsonObject }
+
+    // device/preliminary 仅为导入测试替身。
+    private fun pcZip(
+        geometry: List<String> = emptyList(),
+        edit: (String, JsonObject) -> JsonObject = { _, body -> body },
+    ): ByteArray {
+        fun json(bytes: ByteArray) = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+        val analyzed = listOf("screen_mapping", "gray_response", "display_exposure_timing")
+        val entries = (analyzed + geometry).map { kind ->
+            val body = buildJsonObject {
+                json(entryBody(kind)).forEach { (key, value) -> put(key, value) }
+                put("operator", if (kind in analyzed) "测试记录人" else "几何工具")
+                put("source", buildJsonObject {
+                    put("generator", if (kind in analyzed) "mirror_cli calibrate (PR-06)" else "external")
+                    put("session_id", if (kind in analyzed) "source-test" else "independent")
+                })
+                if (kind in analyzed) {
+                    put("created_utc", "2026-11-01T00:00:00Z")
+                    put("qualification", buildJsonObject { put("validated", false) })
+                }
+                analyses[kind]?.jsonObject?.forEach { (key, value) -> put(key, value) }
+            }
+            "$kind.json" to canonical(edit(kind, body))
+        }
+        val doc = json(index(entries))
+        val missing = listOf("screen_extrinsics", "camera_intrinsics") - geometry.toSet()
+        val conditions = doc.getValue("applicable_conditions").jsonObject +
+            ("missing_kinds" to buildJsonArray { missing.forEach { add(JsonPrimitive(it)) } })
+        val updated = JsonObject(doc + ("applicable_conditions" to edit("conditions", JsonObject(conditions))))
+        return zip(canonical(edit("index", updated)), *entries.toTypedArray())
+    }
+
+    private fun rejectPc(kind: String, field: String, edit: (JsonObject) -> JsonObject) {
+        val bytes = pcZip { name, body -> if (name == kind) edit(body) else body }
+        val error = assertThrows(ContractException::class.java) { read(bytes) }
+        val file = if (kind == "conditions") "index.json" else "$kind.json"
+        assertTrue(error.message, error.message!!.contains(file) && error.message!!.contains(field))
+    }
+
+    @Test
+    fun `PC 档缺项须与实际条目一致且不可声明定量资格`() {
+        val a = JsonPrimitive("camera_intrinsics")
+        val b = JsonPrimitive("screen_extrinsics")
+        for (wrong in listOf(
+            JsonArray(emptyList()), JsonArray(listOf(a, a)), JsonArray(listOf(a, b, b)),
+            JsonArray(listOf(a, b, JsonPrimitive("screen_mapping"))), JsonArray(listOf(a, JsonNull)), a, JsonNull,
+        )) {
+            rejectPc("conditions", "missing_kinds") { JsonObject(it + ("missing_kinds" to wrong)) }
+        }
+        for (key in listOf("missing_kinds", "quantitative_ready")) rejectPc("conditions", key) { JsonObject(it - key) }
+        for (wrong in listOf(JsonPrimitive(true), JsonPrimitive("false"), JsonPrimitive(0), JsonNull)) {
+            rejectPc("conditions", "quantitative_ready") { JsonObject(it + ("quantitative_ready" to wrong)) }
+        }
+    }
+
+    @Test
+    fun `PC 档允许独立几何和乱序缺项，选用前可核对来源和实际缺口`() {
+        val intrinsics = "camera_intrinsics"
+        val extrinsics = "screen_extrinsics"
+        val both = listOf(intrinsics, extrinsics)
+        for (geometry in listOf(emptyList(), listOf(intrinsics), listOf(extrinsics), both)) {
+            val profile = read(pcZip(geometry))
+            assertEquals(both.toSet() - geometry.toSet(), profile.evidence.missingKinds)
+            val note = profile.evidenceNote()
+            for (part in listOf("source-test", "测试记录人", "仅诊断", "复核") + (both - geometry.toSet())) {
+                assertTrue(note, note.contains(part))
+            }
+            if (geometry == both) assertTrue(note.contains("缺项为无"))
+        }
+        // 旧式结构的 missing_kinds=[] 不可靠，仍按登记条目计算，不推断其分析来源。
+        val old = read(profileZip())
+        assertEquals(setOf(intrinsics, extrinsics, "display_exposure_timing"), old.evidence.missingKinds)
+        assertTrue(old.evidenceNote().contains("来源会话未知"))
+        assertTrue(old.evidenceNote().contains("display_exposure_timing"))
+    }
+
+    @Test
+    fun `PC 档的极简旧索引可以缺两项声明，仍核对三项正文`() {
+        fun minimal(corrupt: Boolean) = pcZip { name, body ->
+            when {
+                name == "conditions" -> JsonObject(body.filterKeys { it == "device_config_hash" })
+                corrupt && name == "gray_response" -> JsonObject(body - "source")
+                else -> body
+            }
+        }
+        val old = read(minimal(false))
+        assertTrue(old.evidenceNote().contains("旧索引未声明"))
+        assertTrue(old.evidenceNote().contains("camera_intrinsics"))
+        assertTrue(old.evidenceNote().contains("source-test"))
+        val error = assertThrows(ContractException::class.java) { read(minimal(true)) }
+        assertTrue(error.message!!.contains("source.generator"))
+        rejectPc("conditions", "quantitative_ready") {
+            JsonObject(it - "missing_kinds" - "quantitative_ready" + ("source_device" to sourceDevice()))
+        }
+    }
+
+    @Test
+    fun `PC 档三份分析须来自同一会话并有完整声明`() {
+        for (field in listOf("schema_version", "kind", "status", "provenance", "calibration_id", "device_config_hash",
+            "created_utc", "operator", "qualification", "source", "usable_for_quantitative_phase")) {
+            rejectPc("gray_response", field) { JsonObject(it - field) }
+        }
+        for ((key, value) in listOf("generator" to "other", "session_id" to "other", "session_id" to " ")) {
+            rejectPc("gray_response", "source.$key") {
+                val source = it.getValue("source").jsonObject + (key to JsonPrimitive(value))
+                JsonObject(it + ("source" to JsonObject(source)))
+            }
+        }
+        for (key in listOf("created_utc", "operator")) {
+            rejectPc("screen_mapping", key) { JsonObject(it + (key to JsonPrimitive("other"))) }
+        }
+        for (invalid in listOf(JsonPrimitive(true), JsonPrimitive("false"), JsonPrimitive(0), JsonNull)) {
+            rejectPc("gray_response", "qualification.validated") {
+                JsonObject(it + ("qualification" to buildJsonObject { put("validated", invalid) }))
+            }
+            rejectPc("gray_response", "usable_for_quantitative_phase") {
+                JsonObject(it + ("usable_for_quantitative_phase" to invalid))
+            }
+        }
+        rejectPc("gray_response", "m_per_px_y") { JsonObject(it + ("m_per_px_y" to JsonPrimitive(0.00016875))) }
+    }
+
+    @Test
+    fun `PC 档删除全部来源或额外挂靠到旧条目也不能跳过分析核对`() {
+        val stripped = pcZip { _, doc -> JsonObject(doc - "source") }
+        val missing = assertThrows(ContractException::class.java) { read(stripped) }
+        assertTrue(missing.message!!.contains("source.generator"))
+
+        val disguised = pcZip(listOf("renamed")) { name, doc ->
+            if (name == "renamed") JsonObject(doc + ("usable_for_quantitative_phase" to JsonPrimitive(false))) else doc
+        }
+        val renamed = assertThrows(ContractException::class.java) { read(disguised) }
+        assertTrue(renamed.message!!.contains("renamed.json"))
+        assertTrue(renamed.message!!.contains("kind"))
+    }
+
+    @Test
+    fun `PC 档像素尺寸按实测记录核对`() {
+        fun change(key: String, value: JsonElement) =
+            rejectPc("screen_mapping", key) { JsonObject(it + (key to value)) }
+        for (key in listOf("m_per_px_x", "m_per_px_y", "uncertainty_m_per_px_x", "uncertainty_m_per_px_y")) {
+            change(key, JsonPrimitive(0.0009))
+        }
+        change("uncertainty_m_per_px_x", JsonPrimitive(7.8125000001e-7))
+        for (bad in listOf(JsonPrimitive(0), JsonPrimitive(1280.0), JsonPrimitive("1280"), JsonPrimitive(false))) {
+            change("surface_width_px", bad)
+        }
+        change("rotation_at_capture_deg", JsonPrimitive(0))
+        change("rotation_at_measurement_deg", JsonPrimitive(45))
+        change("rotation_at_measurement_deg", JsonPrimitive("90"))
+        change("rotation_at_measurement_deg", JsonPrimitive(false))
+        for ((key, bad) in listOf(
+            "value" to JsonPrimitive(-1), "value" to Json.parseToJsonElement("1e999"),
+            "error_estimate_m" to JsonPrimitive(0), "tool" to JsonPrimitive(" "), "resolution_m" to JsonNull,
+        )) {
+            rejectPc("screen_mapping", key) {
+                val height = it.getValue("effective_luminous_height_m").jsonObject + (key to bad)
+                JsonObject(it + ("effective_luminous_height_m" to JsonObject(height)))
+            }
+        }
+        val rounded = pcZip { name, body ->
+            if (name != "screen_mapping") body else JsonObject(body + mapOf(
+                "rotation_at_capture_deg" to JsonNull, "uncertainty_m_per_px_x" to JsonPrimitive(7.812500000001e-7),
+            ))
+        }
+        assertEquals(ID, read(rounded).calibrationId)
+    }
+
+    @Test
+    fun `PC 档曝光期间屏幕稳定性未知`() {
+        for (bad in listOf(JsonPrimitive(true), JsonPrimitive(false), JsonPrimitive("stable"), JsonNull)) {
+            rejectPc("display_exposure_timing", "display_stable_during_exposure") {
+                JsonObject(it + ("display_stable_during_exposure" to bad))
+            }
+        }
+    }
+
+    @Test
+    fun `PC 时序不把字符串当成已验证的时钟关系`() {
+        rejectPc("display_exposure_timing", "clock_domain_relation_verified") {
+            JsonObject(it + ("clock_domain_relation_verified" to JsonPrimitive("false")))
+        }
+    }
+
+    @Test
+    fun `PC 时序验证不能省略验证方法`() {
+        rejectPc("display_exposure_timing", "clock_domain_method") {
+            JsonObject(it + ("clock_domain_relation_verified" to JsonPrimitive(true)))
+        }
+    }
+
+    @Test
+    fun `PC 时序的曝光范围须从逐帧数据复算`() {
+        val reversed = buildJsonObject { put("min", 900000000); put("max", 5000000) }
+        rejectPc("display_exposure_timing", "exposure_time_ns") { JsonObject(it + ("exposure_time_ns" to reversed)) }
+    }
+
+    @Test
+    fun `PC 灰阶的 ROI 必须有正向宽高`() {
+        rejectPc("gray_response", "roi") {
+            val roi = it.getValue("roi").jsonObject + ("x1" to JsonPrimitive(11))
+            JsonObject(it + ("roi" to JsonObject(roi)))
+        }
+    }
+
+    @Test
+    fun `PC 灰阶的级数与实际灰阶一致`() {
+        rejectPc("gray_response", "distinct_levels") { JsonObject(it + ("distinct_levels" to JsonPrimitive(100))) }
+    }
+
+    @Test
+    fun `PC 灰阶单级不能声称拟合出伽马`() {
+        rejectPc("gray_response", "gamma_fit") {
+            JsonObject(it + ("gamma_fit" to buildJsonObject { put("gamma", -5) }))
+        }
+    }
+
+    /** 在同一份小样本里只改一个值，包括某一帧内的字段。 */
+    private fun JsonObject.changed(path: String, value: JsonElement): JsonObject {
+        val keys = path.split('.')
+        fun update(node: JsonElement, depth: Int): JsonElement {
+            if (depth == keys.size) return value
+            val key = keys[depth]
+            return when (node) {
+                is JsonObject -> JsonObject(node + (key to update(node.getValue(key), depth + 1)))
+                is JsonArray -> JsonArray(node.toMutableList().apply {
+                    val i = key.toInt()
+                    this[i] = update(this[i], depth + 1)
+                })
+                else -> error("无效的测试路径 $path")
+            }
+        }
+        return update(this, 0).jsonObject
+    }
+
+    @Test
+    fun `PC 时序逐帧核对次数、来源和时长`() {
+        val timing = "display_exposure_timing"
+        val first = "attempts.0.frames.0"
+        for ((path, wrong) in listOf(
+            "attempts.0.n_frames" to JsonPrimitive(1), "frames_total" to JsonPrimitive(4),
+            "attempts.0.attempt" to JsonPrimitive(" "), "$first.frame_index" to JsonPrimitive(1),
+            "$first.timestamp_source" to JsonPrimitive("other"), "$first.pattern_id" to JsonPrimitive(""),
+            "timestamp_sources" to JsonArray(listOf(JsonPrimitive("REALTIME"))),
+            "$first.exposure_time_ns" to JsonPrimitive(5000000), "$first.exposure_time_ns" to JsonPrimitive("-1"),
+            "$first.exposure_time_ns" to JsonPrimitive("1" + "0".repeat(309)),
+            "$first.callback_wait_ns" to JsonPrimitive("-0"), "$first.callback_wait_ns" to JsonPrimitive("01"),
+            "callback_wait_ns" to buildJsonObject { put("min", 0); put("max", 0) },
+        )) {
+            rejectPc(timing, path.substringAfterLast('.')) { it.changed(path, wrong) }
+        }
+        rejectPc(timing, "clock_domain_relation_verified") {
+            it.changed("clock_domain_relation_verified", JsonPrimitive(true)).changed("clock_domain_method", JsonPrimitive("合成验证"))
+        }
+        rejectPc(timing, "attempt") {
+            val attempts = it.getValue("attempts").jsonArray
+            it.changed("attempts", JsonArray(attempts + attempts))
+        }
+    }
+
+    @Test
+    fun `PC 灰阶逐帧核对像素数、均值和时序引用`() {
+        val first = "points.0.frames.0"
+        for ((path, wrong) in listOf(
+            "roi.source" to JsonPrimitive(" "), "roi.width_px" to JsonPrimitive(8),
+            "points.0.level" to JsonPrimitive(255), "points.0.n_frames" to JsonPrimitive(1),
+            "points.0.mean_y" to JsonPrimitive(121.000001), "white_level_y" to JsonPrimitive(255),
+            "$first.mean_y" to JsonPrimitive(256), "$first.n_pixels" to JsonPrimitive(127),
+            "$first.attempt" to JsonPrimitive("other"), "$first.pattern_id" to JsonPrimitive("stripes"),
+            "$first.frame_index" to JsonPrimitive(1),
+        )) {
+            rejectPc("gray_response", path.substringAfterLast('.')) { it.changed(path, wrong) }
+        }
+    }
+
+    @Test
+    fun `PC 灰阶允许合成六级拟合，时序允许异常负等待并精确比较超长时长`() {
+        val values = listOf(0, 51, 102, 153, 204, 255)
+        val levels = JsonArray(values.map { JsonPrimitive(it) })
+        val largest = "18446744073709551617"
+        val other = "18446744073709551616"
+        fun record(i: Int, level: Int) = buildJsonObject {
+            put("attempt", "P1/A1")
+            put("frame_index", i)
+            put("pattern_id", "solid-$level")
+            put("mean_y", level)
+            put("n_pixels", 128)
+            put("timestamp_source", "REALTIME")
+            put("exposure_time_ns", JsonNull)
+            put("callback_wait_ns", when (i) { 0 -> "-2"; 1 -> largest; else -> other })
+        }
+        val frames = values.mapIndexed(::record)
+        val points = values.mapIndexed { i, level ->
+            buildJsonObject {
+                put("level", level)
+                put("mean_y", level)
+                put("n_frames", 1)
+                put("frames", JsonArray(listOf(frames[i])))
+            }
+        }
+        val gray = buildJsonObject {
+            put("levels", levels)
+            put("points", JsonArray(points))
+            put("distinct_levels", 6)
+            put("black_level_y", 0)
+            put("white_level_y", 255)
+            put("contrast_y", 255)
+            put("gamma_fit", buildJsonObject { put("gamma", 1); put("rms_residual_y", 0); put("levels_used", levels) })
+        }
+        val timing = buildJsonObject {
+            put("clock_domain_relation_verified", true)
+            put("clock_domain_method", "合成验证")
+            put("frames_total", 6)
+            put("timestamp_sources", JsonArray(listOf(JsonPrimitive("REALTIME"))))
+            put("exposure_time_ns", JsonNull)
+            put("callback_wait_ns", buildJsonObject { put("min", -2); put("max", Json.parseToJsonElement(largest)) })
+            put("attempts", buildJsonArray {
+                add(buildJsonObject { put("attempt", "P1/A1"); put("n_frames", 6); put("frames", JsonArray(frames)) })
+            })
+        }
+        fun archive(g: JsonObject = gray, t: JsonObject = timing) = pcZip { kind, doc ->
+            when (kind) {
+                "gray_response" -> JsonObject(doc + g)
+                "display_exposure_timing" -> JsonObject(doc + t)
+                else -> doc
+            }
+        }
+        assertEquals(ID, read(archive()).calibrationId)
+        val late = timing.changed("callback_wait_ns.max", Json.parseToJsonElement(other))
+        val error = assertThrows(ContractException::class.java) { read(archive(t = late)) }
+        assertTrue(error.message!!.contains("callback_wait_ns"))
+        for ((path, value) in listOf(
+            "gamma_fit.gamma" to JsonPrimitive(-5), "gamma_fit.rms_residual_y" to JsonPrimitive(-0.1),
+            "gamma_fit.levels_used" to JsonArray(levels.reversed()), "contrast_y" to JsonPrimitive(200),
+            "black_level_y" to JsonPrimitive(1), "white_level_y" to JsonPrimitive(254),
+        )) {
+            val invalid = assertThrows(ContractException::class.java) { read(archive(g = gray.changed(path, value))) }
+            assertTrue(invalid.message, invalid.message!!.contains(path.substringAfterLast('.')))
+        }
+    }
+
+    @Test
+    fun `PC 档在后续会话可重用，坏档不覆盖且重开能定位字段`() {
+        val root = directory.newFolder()
+        val store = CalibrationProfileStore(root)
+        val good = read(pcZip())
+        store.import(good)
+        val bad = pcZip { name, body ->
+            if (name == "screen_mapping") JsonObject(body + ("m_per_px_y" to JsonPrimitive(0.0009))) else body
+        }
+        assertThrows(ContractException::class.java) { store.import(read(bad)) }
+        val reopened = store.find(ID)!!
+        assertArrayEquals(good.indexBytes, reopened.indexBytes)
+        val sessions = DiagnosticSessionStore(directory.newFolder())
+        val saved = capture(sessions, calibration = reopened, confirmed = true).publish()
+        val archive = directory.newFile()
+        archive.outputStream().use { sessions.writeZip(saved, it) }
+        val pkg = SessionPackage.open(archive)
+        assertTrue(pkg.sessionId != "source-test")
+        assertEquals("diagnostic", pkg.supportStatus)
+        assertEquals(ID, saved.calibrationId)
+
+        store.import(read(profileZip(id = "neighbor")))
+        val file = File(root, "profile-$ID/screen_mapping.json")
+        val original = Json.parseToJsonElement(file.readText()).jsonObject
+        val corrupted = JsonObject(original + ("m_per_px_x" to JsonPrimitive(0.0009))).toString()
+        file.writeText(corrupted)
+        val listing = CalibrationProfileStore(root).list()
+        assertEquals(listOf("neighbor"), listing.profiles.map { it.calibrationId })
+        val conflict = assertThrows(IllegalStateException::class.java) { store.import(good) }
+        for (report in listOf(listing.problems.single(), conflict.message!!)) {
+            for (part in listOf("profile-$ID", "screen_mapping.json", "m_per_px_x")) assertTrue(report, report.contains(part))
+        }
+        assertEquals(corrupted, file.readText())
+    }
 
     // ------------------------------------------------------------------ 档案解包与校验
 

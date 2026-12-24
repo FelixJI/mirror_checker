@@ -1,0 +1,192 @@
+"""重开平铺标定档和已绑定档案的另一组会话，核对诊断证据与边界。"""
+
+from copy import deepcopy
+import json
+
+from mirror_core import calibration as cal
+from mirror_core.contracts import ContractError
+from mirror_core.session import SessionPackage
+
+from .test_calibration_profile import (
+    TempCase, _dumps, _rewrite_full, _write, _zip, geometry_bytes, measurement_doc, run_cli,
+)
+from .util import FIXTURE, fixture_bytes, read_entries
+
+
+def with_calibration(files):
+    # 原档来源会话和使用档案的这次会话应当可以不同。
+    changes = {name: None for name in read_entries(fixture_bytes()) if name.startswith("calibration/")}
+    changes.update({"calibration/" + name: data for name, data in files.items()})
+    return _rewrite_full(fixture_bytes(), changes, session_patch=lambda s: s.update(
+        session_id="00000001-1111-4111-8111-222222222222"))
+
+
+class CalibrationEvidenceTests(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.package = SessionPackage.open(FIXTURE)
+        index, files = cal.build_profile(self.package, measurement_doc())
+        self.docs = {k: json.loads(v) for k, v in files.items()}
+        self.docs["index.json"] = index
+
+    def variants(self, name, field, value):
+        docs = deepcopy(self.docs)
+        node = docs[name + ".json"]
+        *parts, key = field.split(".")
+        for part in parts:
+            node = node[int(part) if isinstance(node, list) else part]
+        if value is ...:
+            del node[key]
+        else:
+            node[key] = value
+        return {k: _dumps(doc) for k, doc in docs.items()}
+
+    def check_rejected(self, files, message):
+        for embedded in (False, True):
+            with self.subTest(embedded=embedded):
+                data = with_calibration(files) if embedded else _zip(files)
+                path = _write(data, self.tmp / "review.zip")
+                with self.assertRaisesRegex(ContractError, message):
+                    (SessionPackage.open if embedded else cal.open_profile)(path)
+
+    def test_missing_evidence_and_qualification_are_checked_from_entries(self):
+        timing = "display_exposure_timing"
+        condition = "applicable_conditions."
+        for name, path, value in [
+            ("index", condition + "missing_kinds", missing) for missing in (
+                [], ["camera_intrinsics", "screen_extrinsics", "other"],
+                ["camera_intrinsics"] * 2 + ["screen_extrinsics"], {}, ...,
+            )
+        ] + [
+            ("index", condition + "quantitative_ready", True),
+            ("index", condition + "quantitative_ready", 0),
+            ("index", condition + "quantitative_ready", ...),
+            ("gray_response", "usable_for_quantitative_phase", True),
+            ("gray_response", "usable_for_quantitative_phase", 0),
+            (timing, "display_stable_during_exposure", True),
+            (timing, "display_stable_during_exposure", ...),
+            ("screen_mapping", "qualification.validated", True),
+            ("gray_response", "qualification.validated", "false"),
+            ("gray_response", "m_per_px_x", .00015),
+        ]:
+            with self.subTest(name=name, path=path, value=value):
+                self.check_rejected(self.variants(name, path, value), path.split(".")[-1])
+
+    def test_swapped_source_or_stripped_entry_is_not_a_legacy_profile(self):
+        for name, path, value in [
+            ("screen_mapping", "created_utc", "2026-12-02T00:00:00Z"),
+            ("display_exposure_timing", "source.generator", "other"),
+            ("gray_response", "source.session_id", "another-run"),
+            ("gray_response", "source", ...),
+            ("gray_response", "operator", "另一位操作者"),
+            ("gray_response", "calibration_id", ...),
+        ]:
+            with self.subTest(name=name, path=path):
+                self.check_rejected(self.variants(name, path, value), path.split(".")[-1])
+        docs = deepcopy(self.docs)
+        docs["index.json"]["items"] = [i for i in docs["index.json"]["items"] if i["kind"] != "gray_response"]
+        del docs["gray_response.json"]
+        docs["index.json"]["applicable_conditions"]["missing_kinds"].append("gray_response")
+        self.check_rejected({k: _dumps(v) for k, v in docs.items()}, "gray_response")
+        for doc in self.docs.values():
+            doc.pop("source", None)
+        self.check_rejected({k: _dumps(v) for k, v in self.docs.items()}, "source")
+
+    def test_clock_range_and_frame_references_match_the_recorded_attempts(self):
+        timing = "display_exposure_timing"
+        for key, value in (
+            ("clock_domain_relation_verified", "false"), ("clock_domain_relation_verified", True),
+            ("frames_total", 1), ("timestamp_sources", ["UNKNOWN"]), ("attempts", []),
+            ("attempts.0.n_frames", 42), ("attempts.0.frames.1.frame_index", 0),
+            ("attempts.0.frames.0.exposure_time_ns", "-1"), ("exposure_time_ns.min", 900000000),
+            ("callback_wait_ns", {"min": 0, "max": 0}), ("attempts.0.frames.0.callback_wait_ns", ...),
+        ):
+            with self.subTest(field=key, value=value):
+                self.check_rejected(self.variants(timing, key, value), timing)
+
+    def test_gray_summary_requires_same_pixels_and_matching_unique_frames(self):
+        for key, value in (
+            ("roi.x1", 11), ("roi.height_px", 25), ("distinct_levels", 100), ("levels", [True]),
+            ("points.0.n_frames", 2), ("points.0.frames.0.n_pixels", 128),
+            ("points.0.frames.0.frame_index", 0), ("points.0.frames.0.pattern_id", "unrelated"),
+            ("points.0.frames.0.attempt", "P123/A002"), ("points.0.frames.0.mean_y", 300),
+            ("points.0.mean_y", 126.99), ("white_level_y", 700), ("contrast_y", 20),
+            ("gamma_fit", {"gamma": -5, "rms_residual_y": 1}),
+        ):
+            with self.subTest(field=key):
+                self.check_rejected(self.variants("gray_response", key, value), "gray_response")
+        point = self.docs["gray_response.json"]["points"][0]
+        point["n_frames"] = 2
+        self.check_rejected(self.variants("gray_response", "points.0.frames", point["frames"] * 2), "gray_response")
+
+    def test_very_long_exposure_and_negative_wait_preserve_integer_nanoseconds(self):
+        timing = self.docs["display_exposure_timing.json"]
+        ns = 2 ** 70
+        frame = timing["attempts"][0]["frames"][0]
+        frame.update(exposure_time_ns=str(ns), callback_wait_ns="-2")
+        timing["exposure_time_ns"]["max"] = ns
+        timing["callback_wait_ns"] = timing["attempts"][0]["callback_wait_ns"] = {"min": -2, "max": -2}
+        files = {k: _dumps(v) for k, v in self.docs.items()}
+        checked = cal.open_profile(_write(_zip(files), self.tmp / "exposure.zip"))
+        self.assertIn("-2 ns", "\n".join(cal.summarize(checked)))
+        self.check_rejected(self.variants("display_exposure_timing", "exposure_time_ns.max", ns + 1),
+                            "exposure_time_ns")
+
+    def test_check_both_length_and_uncertainty_per_pixel(self):
+        mapping = self.docs["screen_mapping.json"]
+        for axis, expected, error in (("x", 156.25, .78125), ("y", 168.75, 1.25)):
+            self.assertAlmostEqual(mapping[f"m_per_px_{axis}"] * 1e6, expected)
+            self.assertAlmostEqual(mapping[f"uncertainty_m_per_px_{axis}"] * 1e6, error)
+        for path, value in (
+            ("m_per_px_x", .0009), ("m_per_px_y", False), ("uncertainty_m_per_px_y", .000002),
+            ("uncertainty_m_per_px_x", -1), ("effective_luminous_width_m.error_estimate_m", .002),
+            ("surface_height_px", 1280), ("surface_height_px", "800"), ("surface_width_px", 0),
+            ("effective_luminous_height_m.value", .136), ("effective_luminous_height_m.tool", " "),
+            ("rotation_at_measurement_deg", 90), ("rotation_at_capture_deg", False),
+        ):
+            with self.subTest(path=path):
+                self.check_rejected(self.variants("screen_mapping", path, value), "screen_mapping.json")
+        self.assertIsNone(mapping["rotation_at_measurement_deg"])
+
+    def test_valid_partial_and_full_profiles_and_new_session(self):
+        for kinds in ((), ("camera_intrinsics",), ("screen_extrinsics",), tuple(cal.GEOMETRY_FILES)):
+            with self.subTest(kinds=kinds):
+                extra = {k: geometry_bytes(k, source={"session_id": "other"}) for k in kinds}
+                index, files = cal.build_profile(self.package, measurement_doc(), extra)
+                index["items"].reverse()
+                index["applicable_conditions"]["missing_kinds"].reverse()
+                saved = cal.write_profile_zip(self.tmp / "profile.zip", index, files)
+                checked = cal.open_profile(saved)
+                embedded = _write(with_calibration(read_entries(saved.read_bytes())), self.tmp / "next.zip")
+                self.assertNotEqual(SessionPackage.open(embedded).session_id, self.package.session_id)
+                lines = "\n".join(cal.summarize(checked))
+                self.assertIn(self.package.session_id, lines)
+                self.assertIn("仅诊断", lines)
+                self.assertIn("至少 6 级", lines)
+                self.assertIn("仅检查数据包无需重采", lines)
+                self.assertEqual("缺项: 无" in lines, len(kinds) == 2)
+
+    def test_check_names_the_extent_of_the_configuration_comparison(self):
+        saved = self.build(fixture_bytes())
+        only = run_cli("check-calibration", str(saved))
+        self.assertEqual(only.returncode, 0, only.stderr)
+        self.assertIn("未提供目标配置", only.stdout)
+        target = self.package.device["device_config_hash"]
+        bound = run_cli("check-calibration", str(saved), "--device-config-hash", target)
+        self.assertEqual(bound.returncode, 0, bound.stderr)
+        self.assertIn("与本次提供的设备配置一致", bound.stdout)
+        self.assertNotIn("未提供目标配置", bound.stdout)
+
+    def test_cli_rejects_inconsistent_scale_before_showing_success_or_replacing_archive(self):
+        files = self.variants("screen_mapping", "m_per_px_x", .0009)
+        broken = _write(_zip(files), self.tmp / "broken.zip")
+        result = run_cli("check-calibration", str(broken))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("m_per_px_x", result.stderr)
+        self.assertNotIn("通过", result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        archive = self.build(fixture_bytes())
+        previous = archive.read_bytes()
+        with self.assertRaisesRegex(ContractError, "m_per_px_x"):
+            cal.write_profile_zip(archive, json.loads(files.pop("index.json")), files)
+        self.assertEqual(archive.read_bytes(), previous)

@@ -506,18 +506,11 @@ class SessionPackage private constructor(
 
         private fun validateCalibrationItems(index: JsonObject, entries: Contents) {
             val where = Contracts.CALIBRATION_INDEX_PATH
-            val items = index.requireArray("items", where)
-            if (items.isEmpty()) throw ContractException("$where: items 必须是非空数组")
-            val kinds = mutableSetOf<String>()
             val listed = mutableSetOf(where)
             val provenance = index.requireString("provenance", where)
             val statuses = setOf("synthetic", "preliminary", "validated")
-            for ((i, element) in items.withIndex()) {
-                val itemWhere = "$where: items[$i]"
-                val item = element as? JsonObject ?: throw ContractException("$itemWhere: 必须是对象")
-                val kind = item.requireString("kind", itemWhere)
-                if (!kinds.add(kind)) throw ContractException("$itemWhere: kind=$kind 重复")
-                val status = Contracts.checkEnum(item.requireString("status", itemWhere), statuses, "status", itemWhere)
+            checkCalibrationItems(index, where) { item, itemWhere, _, status ->
+                Contracts.checkEnum(status, statuses, "status", itemWhere)
                 if ((provenance == "synthetic") != (status == "synthetic")) {
                     throw ContractException("$itemWhere: status=$status 与 provenance=$provenance 不一致")
                 }
@@ -527,7 +520,7 @@ class SessionPackage private constructor(
                 if (itemPath !in entries.files) {
                     throw ContractException("$itemWhere: 标定条目文件 $itemPath 不在包内")
                 }
-                ContractMetadata.checkCalibrationItem(index, item, itemWhere, entries.json(itemPath), itemPath)
+                itemPath to entries.json(itemPath)
             }
             val extra = entries.files.keys.firstOrNull { it.startsWith("calibration/") && it !in listed }
             if (extra != null) throw ContractException("$where: items 有未登记条目 $extra")

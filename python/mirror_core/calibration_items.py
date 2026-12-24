@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .calibration_evidence import check_evidence, is_analysis_item
 from .contracts import ContractError, check_enum, json_object
 
 INDEX_NAME = "index.json"
@@ -9,6 +10,11 @@ ITEM_STATUSES = ("synthetic", "preliminary", "validated")
 
 
 def validate_items(index: dict, entries: dict[str, bytes], where: str) -> dict[str, str]:
+    """会话入口仅需要各条目的校验结果，保留原方法的返回类型。"""
+    return inspect_items(index, entries, where)[0]
+
+
+def inspect_items(index: dict, entries: dict[str, bytes], where: str) -> tuple[dict[str, str], dict[str, str] | None]:
     """调用方已检查索引来源、配置和归档路径。entries 以档案目录为根，包含 index.json。"""
     iw = f"{where}/{INDEX_NAME}"
     provenance = index["provenance"]
@@ -17,6 +23,7 @@ def validate_items(index: dict, entries: dict[str, bytes], where: str) -> dict[s
     if not isinstance(items, list) or not items:
         raise ContractError(f"{iw}: items 必须是非空数组")
     statuses: dict[str, str] = {}
+    analysis = {}
     listed: set[str] = set()
     for i, item in enumerate(items):
         if not isinstance(item, dict):
@@ -47,7 +54,10 @@ def validate_items(index: dict, entries: dict[str, bytes], where: str) -> dict[s
                 raise ContractError(f"{item_where}: {key}={item[key]!r} 与索引登记的 {expected!r} 不一致")
             if key in body and body[key] != expected:
                 raise ContractError(f"{where}/{file_name}: {key}={body[key]!r} 与索引登记的 {expected!r} 不一致（档案损坏）")
+        path = f"{where}/{file_name}"
+        if is_analysis_item(kind, status, body, path):
+            analysis[kind] = path, body
     extra = sorted(set(entries) - listed - {INDEX_NAME})
     if extra:
         raise ContractError(f"{iw}: ZIP 内存在未登记条目 {extra}（每个文件都必须列在 index.items 中）")
-    return statuses
+    return statuses, check_evidence(index, statuses, analysis, iw)

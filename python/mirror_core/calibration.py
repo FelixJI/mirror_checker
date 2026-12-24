@@ -57,7 +57,12 @@ from pathlib import Path
 from statistics import fmean, median, pstdev
 from typing import Any
 
-from .calibration_items import INDEX_NAME, ITEM_STATUSES, validate_items
+from .calibration_evidence import (
+    ALL_KINDS, ANALYZED_FILES, GENERATOR, GEOMETRY_FILES, KIND_CAMERA_INTRINSICS, KIND_SCREEN_EXTRINSICS,
+    ROTATIONS,
+)
+from .calibration_items import INDEX_NAME, ITEM_STATUSES, inspect_items
+from .calibration_readings import MIN_GAMMA_LEVELS, MIN_ROI_SIDE_PX
 from .contracts import (
     PROVENANCES,
     SCHEMA_VERSION,
@@ -75,26 +80,13 @@ from .transforms import Transform
 
 MEASUREMENT_WHERE = "measurement.json"
 
-KIND_CAMERA_INTRINSICS = "camera_intrinsics"
-KIND_SCREEN_EXTRINSICS = "screen_extrinsics"
-GEOMETRY_FILES = {KIND_CAMERA_INTRINSICS: "camera_intrinsics.json", KIND_SCREEN_EXTRINSICS: "screen_extrinsics.json"}
 # 与安卓 CalibrationProfileArchive 相同的归档限制
 MAX_ENTRIES = 32
 MAX_ENTRY_BYTES = 1 << 20
 MAX_TOTAL_BYTES = 4 << 20
 SAFE_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-ANALYZED_FILES = {
-    "screen_mapping": "screen_mapping.json",
-    "gray_response": "gray_response.json",
-    "display_exposure_timing": "display_exposure_timing.json",
-}
-ALL_KINDS = tuple(GEOMETRY_FILES) + tuple(ANALYZED_FILES)
-#: 拟合响应曲线 γ 所需的最少灰阶数；诊断 APK 的黑/白/128 只有 3 级，不够。
-MIN_GAMMA_LEVELS = 6
-MIN_ROI_SIDE_PX = 8
 CLIP_FRACTION = 0.01
 
-_ROTATIONS = (0, 90, 180, 270)
 _PIXEL_ORIGIN = "top_left_pixel_corner"
 _SPLITS = ("fit", "holdout")
 _ORTHONORMAL_TOL = 1e-6
@@ -192,9 +184,11 @@ def parse_measurement(doc: Any) -> dict:
         for key in ("tool", "error_estimate_m"):
             if key not in rec:
                 raise ContractError(f"{axis_where}: 实测记录缺少 {key}（来源与不确定度必须随测量给出）")
+        if not rec["tool"].strip():
+            raise ContractError(f"{axis_where}: tool 必须写明测量工具")
         measured_axes[axis] = rec
     rotation_measured = screen.get("rotation_at_measurement_deg")
-    if rotation_measured is not None and rotation_measured not in _ROTATIONS:
+    if rotation_measured is not None and (isinstance(rotation_measured, bool) or rotation_measured not in ROTATIONS):
         raise ContractError(f"{where}: screen.rotation_at_measurement_deg 必须是 0/90/180/270")
 
     timing = doc.get("timing", {})
@@ -875,7 +869,7 @@ def build_profile(
             "calibration_id": measurement["calibration_id"],
             "created_utc": created,
             "operator": measurement["operator"],
-            "source": {"session_id": package.session_id, "generator": "mirror_cli calibrate (PR-06)"},
+            "source": {"session_id": package.session_id, "generator": GENERATOR},
             "qualification": {"validated": False, "reasons": common_reasons + extra_reasons},
         }
 
@@ -886,7 +880,7 @@ def build_profile(
     }
     for kind, data in geometry.items():
         files[GEOMETRY_FILES[kind]] = data
-    missing = [kind for kind in ALL_KINDS if GEOMETRY_FILES.get(kind, ANALYZED_FILES.get(kind)) not in files]
+    missing = [kind for kind, name in {**GEOMETRY_FILES, **ANALYZED_FILES}.items() if name not in files]
     index = {
         "schema_version": SCHEMA_VERSION,
         "provenance": provenance,
@@ -1322,7 +1316,7 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
 
     与安卓 ``CalibrationProfileArchive``/``CalibrationProfile`` 同一规则：受限解包、索引符合
     calibration-index 1.0.0、条目在包内且为 JSON 对象、条目正文的 kind/status/provenance 若存在
-    必须与索引登记一致、无未登记文件。返回 ``{"index", "entries", "statuses"}``。
+    必须与索引登记一致、无未登记文件。核对本版分析的来源与尺度，返回索引、条目、状态与可确认的分析来源。
     """
     path = Path(path)
     where = str(path)
@@ -1352,8 +1346,9 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
         raise ContractError(f"{iw}: missing_kinds 必须是字符串数组")
     if conditions.get("notes") is not None and not isinstance(conditions["notes"], str):
         raise ContractError(f"{iw}: notes 必须是字符串")
-    statuses = validate_items(index, entries, where)
-    return {"index": index, "entries": entries, "statuses": statuses}
+    statuses, origin = inspect_items(index, entries, where)
+    return {"index": index, "entries": entries, "statuses": statuses, "analysis_origin": origin,
+            "checked_config": device_config_hash is not None}
 
 
 def android_importability(profile: dict) -> tuple[bool, str]:
@@ -1383,23 +1378,43 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
     doc = json_object(data, item["file"])
     if kind == "gray_response" and "roi" in doc and "distinct_levels" in doc:
         g = doc.get("gamma_fit")
-        fit = f"γ={g['gamma']:.3f}（rms {g['rms_residual_y']:.2f} Y）" if g is not None else "γ 未拟合（详见条目原因）"
+        fit = f"γ={g['gamma']:.3f}（rms {g['rms_residual_y']:.2f} Y）" if g is not None else "γ 未拟合"
         black, white = doc.get("black_level_y"), doc.get("white_level_y")
         ends = f"黑 {black:.1f} / 白 {white:.1f} Y" if black is not None and white is not None else "黑/白端点缺失"
         roi = doc["roi"]
+        if g is not None:
+            guidance = "γ 使用这些灰阶拟合，残差来自同一批帧。请另用留出帧验证，勿据此判定定量精度。"
+        elif doc["distinct_levels"] < MIN_GAMMA_LEVELS or black is None or white is None:
+            guidance = (f"若要拟合 γ，先找回含黑、白且至少 {MIN_GAMMA_LEVELS} 级的记录。"
+                        "缺少此类帧时用 H05 标定配方采集，仅检查数据包无需重采。")
+        elif white <= black:
+            guidance = "白端不高于黑端。先在原包检查图案、遮挡和取样区域，再决定是否调曝光重采。"
+        else:
+            guidance = ("请对照原包复核固定亮度、曝光模式、逐帧曝光和 ISO。"
+                        "若缺少固定条件的证据，保留诊断统计，勿用作响应曲线。")
         return [
-            f"灰阶响应: {doc['distinct_levels']} 级 {doc.get('levels')}，{ends}，{fit}；"
-            f"ROI [{roi.get('x0')},{roi.get('x1')})×[{roi.get('y0')},{roi.get('y1')})（{roi.get('source', '').split('：')[0]}）"
+            f"灰阶响应: {doc['distinct_levels']} 级 {doc.get('levels')}，{ends}，{fit}，"
+            f"ROI [{roi.get('x0')},{roi.get('x1')})×[{roi.get('y0')},{roi.get('y1')})（{roi.get('source', '').split('：')[0]}）",
+            guidance,
         ]
     if kind == "display_exposure_timing" and "display_stable_during_exposure" in doc:
         exp = doc.get("exposure_time_ns")
         exp_text = f"曝光 {exp['min']/1e6:.2f}–{exp['max']/1e6:.2f} ms" if exp else "曝光时间未知"
         wait = doc.get("callback_wait_ns")
         wait_text = f"回调域等待最小 {wait['min']/1e6:.1f} ms" if wait else "无回调等待记录"
-        return [
-            f"时序: {exp_text}；{wait_text}；时钟域映射{'已验证' if doc.get('clock_domain_relation_verified') else '未验证'}；"
+        clock = ("档内声明时钟域映射已验证，方法 " + doc["clock_domain_method"] + "（未独立复核）"
+                 if doc.get("clock_domain_relation_verified") else "时钟域映射未验证")
+        frames = [frame for attempt in doc["attempts"] for frame in attempt["frames"]]
+        missing = sum(f["exposure_time_ns"] is None for f in frames)
+        lines = [
+            f"时序: {exp_text}，{wait_text}，{clock}，"
             f"曝光窗口内屏幕稳定: {doc.get('display_stable_during_exposure')}"
         ]
+        if missing:
+            lines.append(f"共 {len(frames)} 帧，有 {missing} 帧曝光未知。已知范围无法代表全部帧，请复核原始采集记录。")
+        if wait and wait["min"] < 0:
+            lines.append(f"回调等待最小值为 {wait['min']} ns，存在负间隔。请核对逐帧回调顺序和时钟来源。")
+        return lines
     if kind == "screen_mapping" and "m_per_px_x" in doc:
         lines = [
             f"屏幕映射: {doc['effective_luminous_width_m']['value']:.4f} m × {doc['effective_luminous_height_m']['value']:.4f} m / "
@@ -1448,13 +1463,26 @@ def summarize(profile: dict) -> list[str]:
     lines = [
         f"calibration_id={index['calibration_id']}  provenance={index['provenance']}  created_utc={index['created_utc']}",
         "device_config_hash=" + conditions["device_config_hash"],
+        ("与本次提供的设备配置一致。仍需核实设备身份和实际拍摄条件。"
+         if profile.get("checked_config") else
+         "未提供目标配置。要核对使用条件，请从目标会话的 validate 结果取值，重开时加 --device-config-hash。"),
         "条目: " + ", ".join(f"{it['kind']}={it['status']}" for it in index["items"]),
     ]
-    if "missing_kinds" in conditions:
-        missing = conditions["missing_kinds"]
-        lines.append("缺项: " + (", ".join(missing) + "（不能用于定量采集）" if missing else "无"))
-    else:
+    missing = [kind for kind in ALL_KINDS if kind not in profile["statuses"]]
+    origin = profile.get("analysis_origin")
+    if "missing_kinds" not in conditions:
         lines.append("缺项: 索引未声明 missing_kinds（1.0 旧版索引）")
+    if origin:
+        lines.append(f"三项分析来自会话 {origin['session_id']}，记录人 {origin['operator']}。只核对档内记录，未重读源帧。")
+        lines.append("已按档内逐帧记录核对灰阶均值与时长范围。未重做拟合，未验证时钟或屏幕稳定性。")
+    else:
+        lines.append("未识别本版三项分析，来源未核对。使用前请找回原会话与测量记录。")
+    lines.append("按已登记的五类条目核对，缺项: " + (", ".join(missing) + "（不能用于定量采集）" if missing else "无"))
+    if missing:
+        lines.append("下一步请按缺项找回对应原件或补齐测量与独立验证，再重新生成档案。")
+    else:
+        lines.append("条目齐全只表示文件已登记。请对照独立的几何和时序验证记录。")
+    lines.append("本工具仅诊断。档案中的声明不能代替设备资格验证，无法证明真实镜面的定量精度。")
     if isinstance(conditions.get("observed_camera"), dict):
         lines.extend(observed_camera_lines(conditions["observed_camera"]))
     else:

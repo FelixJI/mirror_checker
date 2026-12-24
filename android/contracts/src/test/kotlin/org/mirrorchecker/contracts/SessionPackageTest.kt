@@ -213,6 +213,83 @@ class SessionPackageTest {
     private val calibrationIndex = Contracts.CALIBRATION_INDEX_PATH
 
     @Test
+    fun `内嵌标定不能通过删除来源把 PC 诊断声称降级为旧式结构`() {
+        val timing = "calibration/timing.json"
+        val modified = editJson(timing) { withObject(it, "display_stable_during_exposure", JsonPrimitive(true)) }
+        rejects(mapOf(timing to modified), "calibration/", "重新导出")
+        val upgraded = editJson(calibrationIndex) {
+            val conditions = it.getValue("applicable_conditions") as JsonObject
+            withObject(it, "applicable_conditions", withObject(conditions, "quantitative_ready", JsonPrimitive(true)))
+        }
+        rejects(mapOf(calibrationIndex to upgraded), calibrationIndex, "quantitative_ready")
+        val forged = editJson(timing) {
+            withObject(it, "qualification", buildJsonObject { put("validated", true) })
+        }
+        rejects(mapOf(timing to forged), timing, "qualification.validated")
+    }
+
+    @Test
+    fun `内嵌 PC 档不依赖文件名和后续会话号，找回与开包都要核对证据`() {
+        val fixture = readEntries(fixtureFile())
+        val index = Json.parseToJsonElement(fixture.getValue(calibrationIndex).decodeToString()) as JsonObject
+        val old = index.getValue("applicable_conditions") as JsonObject
+        val conditions = JsonObject(old + mapOf(
+            "quantitative_ready" to JsonPrimitive(false),
+            "missing_kinds" to JsonArray(listOf(JsonPrimitive("screen_extrinsics"))),
+        ))
+        val analyses = Json.parseToJsonElement(File("../testdata/pc-analysis.json").readText()) as JsonObject
+        fun item(kind: String) = buildJsonObject {
+            for (key in listOf("schema_version", "provenance", "calibration_id", "created_utc")) put(key, index.getValue(key))
+            put("status", "synthetic")
+            put("kind", kind)
+            put("device_config_hash", old.getValue("device_config_hash"))
+            put("operator", "测试")
+            put("source", buildJsonObject {
+                put("generator", "mirror_cli calibrate (PR-06)")
+                put("session_id", "other-test-session")
+            })
+            put("qualification", buildJsonObject { put("validated", false) })
+            (analyses.getValue(kind) as JsonObject).forEach { (key, value) -> put(key, value) }
+        }
+        val screen = "calibration/screen_mapping.json"
+        val gray = "calibration/response.json"
+        val timing = "calibration/timing.json"
+        val docs = mapOf(
+            calibrationIndex to withObject(index, "applicable_conditions", conditions),
+            screen to item("screen_mapping"),
+            gray to item("gray_response"),
+            timing to item("display_exposure_timing"),
+        )
+        val valid = docs.mapValues { it.value.toString().encodeToByteArray() }
+        rewritten(valid) { assertEquals(18, SessionPackage.open(it).totalFrames) }
+        fun changed(path: String, key: String, value: JsonElement) =
+            valid + (path to withObject(docs.getValue(path), key, value).toString().encodeToByteArray())
+        val items = index.getValue("items") as JsonArray
+        val absent = JsonArray(items.filter { (it as JsonObject)["kind"] != JsonPrimitive("gray_response") })
+        val remaining = JsonArray(listOf(JsonPrimitive("screen_extrinsics"), JsonPrimitive("gray_response")))
+        val abbreviated = JsonObject(index + mapOf(
+            "items" to absent, "applicable_conditions" to withObject(conditions, "missing_kinds", remaining),
+        ))
+        rejects(valid + mapOf(gray to null, calibrationIndex to abbreviated.toString().encodeToByteArray()), "gray_response")
+        val wrongMissing = withObject(conditions, "missing_kinds", JsonArray(emptyList()))
+        rejects(changed(calibrationIndex, "applicable_conditions", wrongMissing), calibrationIndex, "missing_kinds")
+        rejects(changed(gray, "source", JsonNull), gray, "source.generator")
+        rejects(changed(screen, "m_per_px_x", JsonPrimitive(0.0009)), screen, "m_per_px_x")
+        rejects(changed(gray, "distinct_levels", JsonPrimitive(100)), gray, "distinct_levels")
+        rejects(changed(timing, "clock_domain_relation_verified", JsonPrimitive("false")), timing, "clock_domain_relation_verified")
+        rewritten(changed(timing, "display_stable_during_exposure", JsonPrimitive(true))) { file ->
+            val entries = readEntries(file)
+            val manifest = SessionPackage.parseSessionManifest(entries.getValue("session.json"))
+            val open = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+            val local = assertThrows(ContractException::class.java) {
+                SessionPackage.validateMetadata(manifest) { entries.getValue(it.path) }
+            }
+            assertEquals(open.message, local.message)
+            assertTrue(open.message, open.message!!.contains("display_stable_during_exposure"))
+        }
+    }
+
+    @Test
     fun `仅修改顶层来源不能把合成包变成设备记录，找回同样拒绝`() {
         val session = editSessionJson { withObject(it, "provenance", JsonPrimitive("device")) }
         rewritten(mapOf("session.json" to session)) { file ->
