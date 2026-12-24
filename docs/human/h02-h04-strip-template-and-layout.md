@@ -17,16 +17,17 @@ python -m mirror_cli visibility --layout out/bench_A/template.json --camera out/
 再退到 5 m 会缩到 9.6 px。按候选改到 0.8 m 时每边 60 px，五站均为 `ok`，退出 0。
 把距离改成 0.11 m，第一站则一枚都拍不全。两次看不到标记的原因和调整方向相反。
 
-这是一台假设的针孔相机，不能替代设备参数。换模板时请使用新目录。实际登记时要先备齐
-`measurement.json` 和同一成像配置的 `camera.json`，保留原件，使用单独的报告路径。
+相机数据只用于这次合成演练。要练习登记，双击同目录的 `measurement-form.html`，按第 3 节填写。
+演练用的布局名可填 `bench-A-01`，安装编号可填 `2026-11-22-a`。把导出的 `measurement.json`
+另存到本次目录，核对文件名后运行下列命令。实际使用请换成自己的目录、安装编号和同一成像配置的相机文件。
 
 ```powershell
 python -m mirror_cli register --template out/bench_A/template.json --measurement out/bench_A/measurement.json --output out/layouts
-python -m mirror_cli check out/layouts/<layout_name>--<installation_id>.json
-python -m mirror_cli visibility --layout out/layouts/<layout_name>--<installation_id>.json --camera out/camera.json --distance 0.6 --output out/visibility.json
+python -m mirror_cli check out/layouts/bench-A-01--2026-11-22-a.json
+python -m mirror_cli visibility --layout out/layouts/bench-A-01--2026-11-22-a.json --camera out/bench_A/demo-camera.json --y -0.21 --distance 0.8 --output out/bench_A/registered.json
 ```
 
-> 本仓库尚不输出任何实际镜子的测量结论。PR-05 只交付模板、登记与诊断工具。
+> 合成演练只能说明从表单到站位试算的流程可用。登记成功与标记入画都无法证明实物尺寸、检测率或真实镜面的定量资格。
 
 ## 1. 标记族（不是 AprilTag）
 
@@ -50,7 +51,7 @@ PR-06 实现，本 PR 不声称任何解码率。
 ## 2. 可打印模板
 
 ```powershell
-python -m mirror_cli template --preset bench_A --output out/bench_A [--page-size A3] [--family sofast16h4] [--no-svg]
+python -m mirror_cli template --preset channel_B --output out/long_A3 --page-size A3 --family sofast16h4 --no-svg
 ```
 
 预设（标称值，单位 mm）：
@@ -62,7 +63,11 @@ python -m mirror_cli template --preset bench_A --output out/bench_A [--page-size
 
 A3 时每段 360 mm。接缝只会落在两枚标记之间的空隙（`paginate()` 校验，否则报错）。
 
-输出包含 `template-reference.json`（附在测量表上的打印配置引用）、`template.json`（回读时校验必需字段、
+每批选独立目录。只有文件齐全且生成内容一致时才允许原目录重试，不改写打印件、草稿或已填记录。
+切换纸型、码字、标记数量、是否生成 SVG 或生成工具版本时，请换新目录。生成中断或报错的目录请保留，勿从中挑页混印。
+`--no-svg` 只省去单页 SVG，仍有多页 PDF、模板、打印引用和离线表单。
+
+输出包含 `measurement-form.html`（本地表单）、`template-reference.json`（附在测量表上的打印配置引用）、`template.json`（回读时校验必需字段、
 受限标识、标称尺寸、标签 ID 唯一且属于标记族码表；没有内容哈希）、`template.pdf`（矢量，
 Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘）。PDF 标签为 ASCII；
 图例对照：
@@ -89,24 +94,41 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
 5. 登记镜面参考 `mirror_reference.T_M_L` 与 `method`（如何得到 L 与玻璃前表面 M 的关系）。
 6. 给这次安装起一个**安装记录标识** `installation.installation_id`（受限标识：字母数字、`_`、`-`，
    首位字母数字，≤ 41 位，例如日期 `2026-11-22-a`）；它与 `layout_name` 组成 `layout_id`。
-7. 填写 `measurement.json`，运行 `register`。
+7. 在本批表单中复核并导出 `measurement.json`，把实际文件名交给 `register`。
 
-**未知值写 `"unknown"`，不要填模板默认值**；未测项会在 `measurement.assumptions`
-中列出并进入误差分析。
+### 在电脑上离线填写
 
-**绑定打印件。** 打印当天保存 PDF 和同批生成的 `template-reference.json`。
-对照纸面页号、标记 ID、族名及接缝，将这个引用文件的整个 JSON 对象放入测量表的
-`template` 字段。登记会逐项核对纸张、条带尺寸、每页标记与接缝、标记族定义以及实际打印的码字。
-旧测量表只有名称和版本时，请先核对原打印件与当时的模板再补全。已登记布局可继续读取。
+用支持 JavaScript 的现代浏览器直接打开 `measurement-form.html`。表单已经带有同批打印引用，
+不需要服务器、Node、插件或相机。它无法辨认手里的纸张。请按页头核对模板名、版本、纸型、标记族、左右、编号和接缝。
+两次打印即使配置相同也要分开保留，分别记录安装编号。
 
-### measurement.json 示例
+| 操作 | 怎么填 | 不确定时怎么办 |
+| --- | --- | --- |
+| 记录本次安装 | 先选合成演练或实物记录。填写布局名、安装编号、记录人和 UTC 时间。 | 未完成可随时保存草稿。照抄本文的数值只能选合成演练。 |
+| 核对打印与拼缝 | 填毫米读数。100.2 mm 检查线转为比例 1.002。接缝 31.5 mm 转为 0.0315 m。每组注明量具、分辨率和估计误差。 | 留空表示未知。边长逐枚填写时，某轴留空沿用同轴条带均值，无均值才用标称值与缩放。拼缝确实相接时可填 0。 |
+| 登记位置关系 | 面朝印刷面，x 向右，y 向上。右条顶端比左条低 4 mm，高差填 `-4`。角度填度，按 L 轴右手法则，导出时转弧度。 | 没测过不填 0。未定镜面参考时先存草稿。只有确认两系各轴同向才选同向，否则按行录入已知的旋转矩阵。 |
+| 复核与导出 | 逐项核对量具、单位、正负号和未知项。点击项目名可回到原处修改。勾选复核后导出。 | 遇到提示可按项目返回。浏览器未保存文件时，展开完整 JSON，复制全部内容，另存为 UTF-8 纯文本。 |
 
-先把以下 JSON 保存为 `out/bench_A/measurement.json`，再运行示例下方的 PowerShell 命令填入模板引用。
+镜面参考需要填 **L 原点在 M 中的三个坐标** 和确定方法。双条未提供绝对位姿时，L 原点取两个顶端的中点。
+单条取条带顶端中线。M 按玻璃前表面定义。把参考平面真实量清后再登记。表单不拟合位姿，不估计旋转误差。
+
+- **标记重叠**　按提示找到相邻两枚的编号，先查毫米与米、逐枚纵向边长和均值，再查纵向打印比例。跨页时核对实际接缝，接缝已测则按黑边间隙计算。不要改小读数来通过检查。
+- **继续填写**　关闭页面前保存 `measurement-draft.json`。重开原表单，选择“继续填写”，选取文件或粘贴完整草稿。核对安装场次和记录人，再确认替换。页面不会自动保存。替换前请另存当前填写。
+- **文件不符**　不完整的草稿、不同纸张、页码或码字的草稿不能恢复。找回原批表单和完整草稿。不要手改引用或使用新批表单套用旧读数。下载文件可能带有 `(1)` 后缀，请核对实际文件名。
+- **保留原始资料**　草稿、测量表和布局分开保存，均可能包含记录人信息。草稿只用于恢复。正式表交给 `register`，重开登记用 `check`。每次复核输出另取文件名。
+
+### 手写测量表或使用高级记录
+
+若需要逐枚使用不同量具、独立的 `T_L_S`、平行错层的双条位姿、旋转不确定度或照片引用，保留原始 JSON，直接交给 `register`。
+表单不导入这类记录，以免遗漏高级字段。手写时请把同批 `template-reference.json` 的完整对象放入 `template`。
+未知读数写 `"unknown"`，不得按模板填为实测。旧表只有名称和版本时，先找回原始打印件与当时的模板。
+
+以下内容仅作合成演练。可在新目录中保存为 `out/bench_A/demo-readings.json`，按后面的命令生成独立测量表。
 
 ```json
 {
   "schema_version": "1.0.0",
-  "provenance": "device",
+  "provenance": "synthetic",
   "layout_name": "bench-A-01",
   "template": {},
   "print_scale": {
@@ -129,7 +151,7 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
   "mirror_reference": {
     "T_M_L": {"from_frame": "L", "to_frame": "M", "convention": "T_A_B",
               "rotation": [[1,0,0],[0,1,0],[0,0,1]], "translation_m": [0, -0.6, 0.012]},
-    "method": "钢尺：条带平面在玻璃前表面前方 12 mm",
+    "method": "合成演练，假设条带平面位于玻璃前表面前方 12 mm",
     "glass_thickness": "unknown", "uncertainty": "unknown"
   },
   "installation": {"installation_id": "2026-11-22-a", "installed_utc": "2026-11-22T01:00:00Z", "operator": "tester", "photos": []}
@@ -137,11 +159,23 @@ Helvetica，多页）、每页一个 SVG（含中文标签，用于预览/刻绘
 ```
 
 ```powershell
-$measurementFile = 'out/bench_A/measurement.json'
-$measurement = Get-Content -Raw $measurementFile | ConvertFrom-Json
-$measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' | ConvertFrom-Json
-[IO.File]::WriteAllText((Resolve-Path $measurementFile), ($measurement | ConvertTo-Json -Depth 64), [Text.UTF8Encoding]::new($false))
+@'
+import json
+from pathlib import Path
+
+root = Path("out/bench_A")
+def read(name):
+    return json.loads((root / name).read_text(encoding="utf-8-sig"))
+
+data = read("demo-readings.json")
+data["template"] = read("template-reference.json")
+with (root / "demo-measurement.json").open("x", encoding="utf-8") as output:
+    json.dump(data, output, ensure_ascii=False, indent=2)
+'@ | python -
+python -m mirror_cli register --template out/bench_A/template.json --measurement out/bench_A/demo-measurement.json --output out/demo-layouts
 ```
+
+示例命令保留输入，不覆盖已有的 `demo-measurement.json`。日常使用表单可省去此步。
 
 可选：`strips[i].pose.T_L_S`（from `S_<ID>`→`L`）直接给出条带实测位姿。已知玻璃厚度用与边长相同的米制测量对象录入；布局的 `mirror_reference.glass_thickness` 保留米数，`measurement.glass_thickness` 保留工具、分辨率及误差。
 `strips[i].tags.<tag_id>.horizontal_m/vertical_m` 逐枚覆盖边长（未覆盖的轴沿用该条带的记录）。标记边长汇总值取已测轴的平均值；单轴已测时仅取这一轴的读数。
@@ -152,7 +186,9 @@ $measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' |
 **`layout_id = <layout_name>--<installation_id>`**，两段都是受限标识（§3 第 6 步），
 同时就是文件名。新登记的两段均不得含保留分隔符 `--`，单个连字符可用；历史文件可按已存的两段及原 ID 回读。
 
-- **幂等**：同一安装记录、内容一致的重试不会重写文件（CLI 提示“幂等”）。
+- 同一安装记录的内容一致时，重试不会重写原件。旧记录的边长假定按逐枚横纵轴重新统计，原文件保持不变。
+- 布局目录单独保存。`index.json` 和 `index.lock` 留给登记程序。输入文件与它们冲突或已有其他项目的索引时，
+  保留原文件，换一个独立登记目录。若操作中断，请先核对同名布局是否已经存在。
 - **不覆盖历史**：同一 `installation_id` 但内容不同（条带被移动、重贴、重印后复用了旧标识）
   直接拒绝；必须换新的 `installation_id` 登记为新 `layout_id`，旧版本保留。记录文件以
   “不可替换”方式发布（Windows `os.rename`、POSIX `os.link`；不支持时安全失败并可换用支持的文件系统），目标已存在时
@@ -166,8 +202,8 @@ $measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' |
   进程结束由系统自动释放，因此既没有“陈旧锁”也没有误删活锁的风险；同进程内另一线程/句柄同样
   会被阻塞。等待超过 10 s 报契约错误，此时记录本身已安全发布，重试 `register`（幂等）或
   `load_registry(refresh=True)` 即可补齐索引。中断留下的 `*.tmp` 文件无害，可手动删除。
-- `check` 命令重新校验文档与 `layout_id`（必须等于 `layout_name--installation.installation_id`，
-  标识模式不符或被篡改会被拒绝）。
+- `check` 核对保存的布局编号和文件中已有的打印清单、位姿、边长与角点关系。与 `register` 一样显示来源、镜面参考与假定项。
+  旧档缺少的依据不能从角点倒推。遇到不符时，先找回匹配的表单和模板，保留旧布局以便复查。
 - 布局 `template` 随记录保存本次打印配置。每条 `seams` 包含模板中每个接缝及其 `edge_gap_m` 测量对象或 `"unknown"`。重复接缝编号会报错。
 - 打印缩放关于条带顶端均匀作用。各接缝以下的标记累计修正量等于实测边距与预计边距之差。预计边距用缩放后的中心距减去相邻两枚标记各自的半边长。
 - 两条都未登记绝对位姿时，L 原点为两顶端中点，右减左的顶端高差 δ 分别给出左条 −δ/2、右条 +δ/2。L.x 向右、L.y 向上、L.z 朝相机，角点顺序为左上、右上、右下、左下。

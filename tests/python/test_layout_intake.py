@@ -1,0 +1,139 @@
+"""从真实登记命令检查原件保护、来源说明、旧档和分轴回退。"""
+
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from mirror_core import layout, targets
+from mirror_core.contracts import ContractError
+
+from .test_pr05_strip_layout import _measurement
+
+
+class LayoutIntakeTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.template = targets.build_template("bench_A")
+        self.tpl = self.save("template", self.template)
+        self.record = _measurement(self.template)
+        self.record["provenance"] = "synthetic"
+        self.source = self.save("measurement", self.record)
+        self.registry = self.root / "layouts"
+
+    def save(self, stem, doc):
+        return layout.write_json(self.root / (stem + ".json"), doc)
+
+    def command(self, *args, code=0):
+        result = subprocess.run([sys.executable, "-m", "mirror_cli", *args], capture_output=True,
+                                text=True, encoding="utf-8", timeout=30)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def register(self, path, *, template=None, code=0):
+        return self.command("register", "--template", template or self.tpl, "--measurement", path,
+                            "--output", self.registry, code=code)
+
+    def test_protect_both_inputs_and_unrelated_index_before_writing(self):
+        self.registry.mkdir()
+        index = self.registry / "index.json"
+        for source in (self.source, self.tpl):
+            with self.subTest(path=source.name):
+                index.write_bytes(source.read_bytes())
+                self.register(index if source == self.source else self.source,
+                              template=index if source == self.tpl else self.tpl, code=1)
+                self.assertEqual(index.read_bytes(), source.read_bytes())
+                self.assertEqual(list(self.registry.iterdir()), [index])
+        index.write_text('{"name":"other project"}', encoding="utf-8")
+        self.assertIn("index.json", self.register(self.source, code=1))
+        self.assertEqual(list(self.registry.iterdir()), [index])
+        self.assertEqual(json.loads(index.read_text(encoding="utf-8")), {"name": "other project"})
+
+    def test_drafts_damaged_templates_and_zero_count_do_not_start_an_installation(self):
+        draft = self.save("unfinished", {"kind": "mirror_checker.layout_draft", "version": 1})
+        message = self.register(draft, code=1)
+        self.assertIn("草稿", message)
+        self.assertIn("measurement.json", message)
+        for i, broken in enumerate((None, {}, {**self.template, "strips": [{}]})):
+            with self.subTest(i=i):
+                self.register(self.source, template=self.save("bad", broken), code=1)
+        self.command("template", "--tags-per-strip", "0", "--output", self.registry, code=1)
+        self.assertFalse(self.registry.exists())
+
+    def test_check_shows_declared_source_and_does_not_clear_conflicting_corners(self):
+        created = self.register(self.source)
+        path = self.registry / "bench-A-01--inst-01.json"
+        checked = self.command("check", path)
+        for answer in (created, checked):
+            self.assertIn("合成", answer)
+            self.assertIn("inst-01", answer)
+            self.assertIn("right", answer)
+            self.assertIn("未实测", answer)
+            self.assertIn("visibility", answer)
+        doc = json.loads(path.read_bytes())
+        doc["strips"][1]["markers"][2]["corners_layout_m"][2][1] += .03
+        self.assertIn("corners_layout_m", self.command("check", self.save("moved", doc), code=1))
+        device_label = self.save("declared", {**self.record, "provenance": "device",
+                                               "installation": {**self.record["installation"], "installation_id": "inst-02"}})
+        self.assertIn("未核验", self.register(device_label))
+
+    def test_rejects_overlapping_edges_before_registration_and_on_reopen(self):
+        self.record["strips"][0]["tags"] = {"1": {"vertical_m": {"measured": {"value": .2}}}}
+        error = self.register(self.save("overlap", self.record), code=1)
+        self.assertFalse(self.registry.exists())
+        # 旧登记器可能已写出这样的布局。重开也应指出位置，不应认可旧档。
+        archived = self.save("archived", layout.build_layout(self.template, self.record))
+        for result in (error, self.command("check", archived, code=1)):
+            self.assertIn("重叠", result)
+            self.assertIn("#1", result)
+            self.assertNotIn("通过", result)
+
+    def test_invalid_notes_do_not_first_announce_success(self):
+        record = layout.build_layout(self.template, self.record)
+        for notes in (None, ["right.tag_side 未实测的标记数为横向 0/7、纵向 7/7"]):
+            record["measurement"]["assumptions"] = notes
+            message = self.command("check", self.save("wrong", record), code=1)
+            self.assertIn("assumptions", message)
+            self.assertNotIn("通过", message)
+
+    def test_per_tag_coverage_and_historical_retry_do_not_change_originals(self):
+        # 逐枚提供两轴，不填条带均值。旧版在这种情况下仍给出整条未测提示。
+        data = self.record
+        for strip, drawing in zip(data["strips"], self.template["strips"]):
+            strip.pop("tag_side")
+            strip["tags"] = {
+                str(m["tag_id"]): {k: {"measured": {"value": .03}} for k in ("horizontal_m", "vertical_m")}
+                for m in drawing["markers"]
+            }
+        complete = layout.build_layout(self.template, data)
+        notes = complete["measurement"]["assumptions"]
+        self.assertFalse(any("tag_side" in s for s in notes))
+        old = copy.deepcopy(complete)
+        old_notes = old["measurement"]["assumptions"]
+        for sid in ("left", "right"):
+            at = next((i for i, line in enumerate(old_notes) if line.startswith(sid + " 接缝")), len(old_notes))
+            old_notes.insert(at, f"{sid}.tag_side 未实测：按标称边长 × 打印缩放处理（非实测）")
+        path, _, _ = layout.register_layout(old, self.registry)
+        before = path.read_bytes()
+        retry = self.register(self.save("complete", data))
+        self.assertIn("幂等", retry)
+        self.assertNotIn("tag_side 未实测", retry)
+        self.assertNotIn("tag_side 未实测", self.command("check", path))
+        self.assertEqual(path.read_bytes(), before)
+
+        # 明确改成 unknown 的一个方向只回退这一项，仍然是一次内容变化。
+        data["strips"][1]["tags"]["20"]["vertical_m"] = "unknown"
+        partial = layout.build_layout(self.template, data)
+        notes = [line for line in partial["measurement"]["assumptions"] if "tag_side" in line]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("right", notes[0])
+        self.assertIn("纵向 1", notes[0])
+        with self.assertRaisesRegex(ContractError, "不覆盖历史"):
+            layout.register_layout(partial, self.registry)
+        self.assertEqual(path.read_bytes(), before)

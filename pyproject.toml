@@ -23,3 +23,4 @@ packages = ["mirror_core", "mirror_core.optics", "mirror_cli"]
 
 [tool.setuptools.package-data]
 mirror_cli = ["workbench.html"]
+mirror_core = ["measurement_form.html", "measurement_form.js"]

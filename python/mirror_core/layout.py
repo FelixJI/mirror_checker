@@ -317,11 +317,6 @@ def build_layout(template: dict, measurement: dict) -> dict:
         side_in = s.get("tag_side", {})
         if not isinstance(side_in, dict):
             raise ContractError(f"{sw}: tag_side 必须是对象（horizontal_m / vertical_m）")
-        side_measured = _unknown_or_number(side_in.get("horizontal_m"), f"{sw}: tag_side.horizontal_m") is not None or _unknown_or_number(
-            side_in.get("vertical_m"), f"{sw}: tag_side.vertical_m"
-        ) is not None
-        if not side_measured:
-            assumptions.append(f"{sid}.tag_side 未实测：按标称边长 × 打印缩放处理（非实测）")
         tag_ids = [m["tag_id"] for m in tstrip["markers"]]
         center_s_mm = {m["tag_id"]: m["center_s_mm"] for m in tstrip["markers"]}
         # sides[tag_id] = (横向边长, 纵向边长, side_length_m 文档值)
@@ -460,7 +455,59 @@ def build_layout(template: dict, measurement: dict) -> dict:
         },
     }
     validate_layout_document(layout, "layout.json")
+    layout["measurement"]["assumptions"] = review_assumptions(layout)
     return layout
+
+
+def review_assumptions(doc: dict) -> list[str]:
+    """按逐枚分轴记录核对回退。兼容旧登记器按条带均值生成的笼统说明。"""
+    measurement = doc.get("measurement", {})
+    notes = measurement.get("assumptions", []) if isinstance(measurement, dict) else []
+    if not isinstance(notes, list) or not all(isinstance(note, str) for note in notes):
+        raise ContractError("layout.json: measurement.assumptions 必须是文字数组")
+    result = list(notes)
+    for strip in doc["strips"]:
+        sid = strip["strip_id"]
+        total = len(strip["markers"])
+        missing = {"horizontal": 0, "vertical": 0}
+        for marker in strip["markers"]:
+            record = marker.get("side_length_m")
+            if record == UNKNOWN:
+                for key in missing:
+                    missing[key] += 1
+                continue
+            axes = record.get("measured") if isinstance(record, dict) else None
+            if not isinstance(axes, dict) or not all(isinstance(axes.get(k), dict) for k in missing):
+                break  # 旧单一边长或独立角点没有分轴依据，保留原有说明
+            for key in missing:
+                if "source" in axes[key]:
+                    missing[key] += 1
+        else:
+            old = f"{sid}.tag_side 未实测：按标称边长 × 打印缩放处理（非实测）"
+            if old in result:
+                result.remove(old)
+            h, v = missing.values()
+            prefix = f"{sid}.tag_side 未实测的标记数为"
+            label = f"{prefix}横向 {h}/{total}、纵向 {v}/{total}，仅这些分量按标称边长 × 打印缩放计算"
+            if any(note.startswith(prefix) and (note != label or not (h or v)) for note in result):
+                raise ContractError(f"layout.json: measurement.assumptions 与 {sid} 逐枚边长记录不符，请核对原登记表")
+            if (h or v) and label not in result:
+                result.append(label)
+    return result
+
+
+def _same_registration(existing, submitted):
+    if existing == submitted:
+        return True
+    # 仅容许上述旧提示与逐枚记录得出的提示不同。先逐字段核对提示以外的所有内容。
+    if not isinstance(existing, dict) or not isinstance(existing.get("measurement"), dict):
+        return False
+    previous = existing["measurement"]
+    if not isinstance(previous.get("assumptions"), list):
+        return False
+    notes = submitted.get("measurement", {}).get("assumptions")
+    candidate = {**existing, "measurement": {**previous, "assumptions": notes}}
+    return candidate == submitted and review_assumptions(existing) == notes
 
 
 def layout_id_for(layout_name: object, installation_id: object, where: str = "layout") -> str:
@@ -675,7 +722,7 @@ def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool,
             existing = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ContractError(f"{path}: 已存在但无法解析（{exc}）；为保护历史记录不覆盖，请人工核查") from exc
-        if existing != layout:
+        if not _same_registration(existing, layout):
             raise ContractError(
                 f"{path}: 该安装记录已存在且内容不同；登记不覆盖历史，"
                 "条带移动/重贴/重印后请使用新的 installation_id"
@@ -733,6 +780,7 @@ __all__ = [
     "parse_measurement_value",
     "register_layout",
     "resolve_strip_poses",
+    "review_assumptions",
     "rebuild_index",
     "write_json",
 ]

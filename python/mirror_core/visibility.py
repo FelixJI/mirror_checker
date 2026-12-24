@@ -16,8 +16,8 @@ import math
 from dataclasses import dataclass, replace
 
 from .contracts import ContractError, check_number, check_positive_int
-from .layout import load_json_document, load_layout
-from .layout_geometry import check_inventory, check_layout_geometry, check_recorded_size, rigid_pose
+from .layout import load_json_document, load_layout, review_assumptions
+from .layout_geometry import check_inventory, check_layout_geometry, check_nominal_centers, check_recorded_size, rigid_pose
 from .targets import load_template
 from .transforms import Transform
 
@@ -452,28 +452,13 @@ def load_camera(path) -> tuple[CameraModel, dict]:
     return CameraModel.from_mapping(doc, "camera.json"), doc
 
 
-def _check_nominal_centers(template):
-    strips = template.get("strips")
-    if strips is None:  # 旧登记布局只记录模板标识。
-        return
-    if not isinstance(strips, list) or not all(isinstance(s, dict) for s in strips):
-        raise ContractError("template.strips 必须是条带数组")
-    if len(strips) == 2 and "nominal_center_separation_mm" in template:
-        gap = check_number(template["nominal_center_separation_mm"], "nominal_center_separation_mm",
-                           "template", minimum=0)
-        centers = sorted(check_number(s.get("x_center_layout_mm"), "x_center_layout_mm", "template") for s in strips)
-        if abs(centers[0] + gap / 2) > 1e-6 or abs(centers[1] - gap / 2) > 1e-6:
-            raise ContractError("template: x_center_layout_mm 与 nominal_center_separation_mm "
-                                "或双条顶端中点原点不符，请核对打印原件")
-
-
 def _layout_evidence(layout, transform):
     """仅保存实际使用的几何和登记依据，不复制照片、操作者和其他无关资料。"""
     if (transform.from_frame, transform.to_frame) != ("L", "M"):
         raise ContractError("layout.json: mirror_reference.T_M_L 必须从 L 到 M")
     if not isinstance(layout.get("template", {}), dict):
         raise ContractError("layout.json: template 必须是模板引用对象")
-    _check_nominal_centers(layout.get("template", {}))
+    check_nominal_centers(layout.get("template", {}))
     if layout.get("provenance", "unknown") not in ("synthetic", "device", "unknown"):
         raise ContractError("layout.json: provenance 来源须为 synthetic、device 或 unknown")
     strips, seen = [], set()
@@ -505,7 +490,7 @@ def _layout_evidence(layout, transform):
         "strip_relations": layout.get("strip_relations", {}),
         "print_scale": measurement.get("print_scale", {}) if isinstance(measurement, dict) else {},
         "mirror_reference": {k: reference[k] for k in ("T_M_L", "method", "glass_thickness", "uncertainty") if k in reference},
-        "assumptions": measurement.get("assumptions", []) if isinstance(measurement, dict) else [],
+        "assumptions": review_assumptions(layout),
     }
 
 
@@ -783,7 +768,7 @@ def _nominal_strips(template):
                     raise ContractError(f"{field}[{index}] 与标记中心或 tag_side_mm 不符，请使用打印时的原模板")
             markers.append({"tag_id": marker["tag_id"], "corners_layout_m": [[v / 1000 for v in c] for c in corners]})
         strips.append({"strip_id": strip["strip_id"], "markers": markers})
-    _check_nominal_centers(template)
+    check_nominal_centers(template)
     return strips
 
 

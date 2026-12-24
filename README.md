@@ -39,11 +39,14 @@ PYTHONPATH=python python -m mirror_cli make-sample --output sample.zip
 # 执行标准合成案例：正向仿真 + 回放求解 + 解析交叉验证（PR-02）
 PYTHONPATH=python python -m mirror_cli simulate --case sphere_pos --output out/sphere_pos
 
-# 条带模板 → 实测布局登记 → 校验 → 路径可见性检查（PR-05，见 docs/human/h02-h04-strip-template-and-layout.md）
+# 生成本批打印件和本地测量表单，请使用新目录
 PYTHONPATH=python python -m mirror_cli template --preset bench_A --output out/bench_A
-PYTHONPATH=python python -m mirror_cli register --template out/bench_A/template.json --measurement out/bench_A/measurement.json --output out/layouts
-PYTHONPATH=python python -m mirror_cli visibility --layout out/bench_A/template.json --camera out/camera.json --distance 0.6
 ```
+
+首次准备可按[条带与站位指南](docs/human/h02-h04-strip-template-and-layout.md)用合成相机先试算，
+无需打印。准备登记时，打开 `out/bench_A/measurement-form.html` 离线填写，未量完先保存草稿。
+核对后导出 `measurement.json`，按指南用 `register` 登记、`check` 重开、`visibility` 检查站位。
+重印请另用新目录，重贴或移动条带后请重新测量并更换安装编号。
 
 Android/Kotlin（契约与探测模块只需 JDK 17，Gradle wrapper 自动解析；
 `:app` 诊断 APK 需要 Android SDK，无 SDK 时自动跳过）：

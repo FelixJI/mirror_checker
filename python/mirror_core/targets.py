@@ -23,12 +23,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .contracts import SCHEMA_VERSION, ContractError, check_identifier, check_number, check_positive_int
 from .markers import builtin_family, load_codes_file, tag_matrix
+from .measurement_form import render_measurement_form
 
 PAGE_SIZES_MM = {"A4": (210.0, 297.0), "A3": (297.0, 420.0)}
 DEFAULT_SEGMENT_MM = {"A4": 240.0, "A3": 360.0}
@@ -590,26 +592,70 @@ def template_reference(template: dict) -> dict:
     }
 
 
-def write_template(template: dict, out_dir: str | Path, *, svg: bool = True) -> list[Path]:
-    """写出 template.json、template.pdf（多页）及可选的逐页 SVG，返回路径列表。"""
-    out_dir = Path(out_dir)
+_NEW_BATCH = "原资料已保留，请改用新目录生成完整的一套，勿混印。"
+
+
+def _same_output(path: Path, data: bytes) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        return stream.read(len(data) + 1) == data
+
+
+def _publish_template(out_dir: Path, files: dict[str, bytes]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    paths = [out_dir / "template.json", out_dir / "template.pdf"]
-    paths[0].write_text(json.dumps(template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    reference_path = out_dir / "template-reference.json"
-    reference_path.write_text(json.dumps(template_reference(template), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    paths.append(reference_path)
+    # 先看最后发布的 PDF，再列目录，避免把尚未写 SVG 的批次认作 --no-svg。
+    has_pdf = (out_dir / "template.pdf").is_file()
+    existing = set()
+    has_records = False
+    for path in out_dir.iterdir():
+        name = path.name.casefold()
+        if name in files or re.fullmatch(r"template_.+_p[0-9]+\.svg", name):
+            existing.add(path.name)
+        elif re.fullmatch(r"measurement(?:-draft)?(?: \([0-9]+\))?\.json", name):
+            has_records = True
+
+    if existing or has_records:
+        if has_pdf and existing == files.keys() and all(
+            _same_output(out_dir / name, data) for name, data in files.items()
+        ):
+            return
+        raise ContractError(f"{out_dir}: 已有打印件或测量资料，无法确认是相同的完整批次。{_NEW_BATCH}")
+
+    # 所有生成者先排他创建 template.json，只有成功者能继续。后续也不覆盖同名文件。
+    for name in sorted(files, key=lambda name: name == "template.pdf"):
+        with (out_dir / name).open("xb") as stream:
+            stream.write(files[name])
+
+
+def write_template(template: dict, out_dir: str | Path, *, svg: bool = True) -> list[Path]:
+    """先渲染整套打印件，再写到新位置；完整且相同的批次直接返回原文件。"""
+    validate_template(template)
+    strip_ids = [s["strip_id"].casefold() for s in template["strips"]]
+    if len(set(strip_ids)) != len(strip_ids):
+        raise ContractError("strip_id 重复，条带打印页文件名冲突")
+
     pages = draw_template_pages(template)
-    paths[1].write_bytes(write_pdf(pages))
+    files = {
+        "template.json": (json.dumps(template, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        "template.pdf": write_pdf(pages),
+        "template-reference.json": (json.dumps(template_reference(template), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    }
     if svg:
         i = 0
         for strip in template["strips"]:
             for k in range(strip["page_count"]):
-                svg_path = out_dir / f"template_{strip['strip_id']}_p{k + 1:02d}.svg"
-                svg_path.write_text(page_to_svg(pages[i]), encoding="utf-8")
-                paths.append(svg_path)
+                name = f"template_{strip['strip_id']}_p{k + 1:02d}.svg"
+                files[name] = page_to_svg(pages[i]).encode("utf-8")
                 i += 1
-    return paths
+
+    files["measurement-form.html"] = render_measurement_form(template_reference(template)).encode("utf-8")
+    out_dir = Path(out_dir)
+    try:
+        _publish_template(out_dir, files)
+    except OSError as exc:
+        raise ContractError(f"{out_dir}: 无法完成打印套件的检查或写入（{exc}）。{_NEW_BATCH}") from exc
+    return [out_dir / name for name in files]
 
 
 __all__ = [

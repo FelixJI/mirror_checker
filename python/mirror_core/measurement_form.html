@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>条带测量登记 · Mirror Checker</title>
+<style>
+:root{--ink:#132c37;--teal:#09655f;--muted:#4d636c;--edge:#cfdbdb;--paper:#fff;--tint:#e8f3ef;--accent:#bd4c20}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;color:var(--ink);background:#f5f6f2;font:16px/1.6 system-ui,"Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(26px,3vw,36px);letter-spacing:.04em;font-weight:700}
+h2{font-size:22px}
+h3,summary{font-size:17px;font-weight:700}
+small,.note{font-size:14px;color:var(--muted)}
+button,input,select,textarea{font:inherit}
+button,summary,select{cursor:pointer}
+button{border:1px solid #a3b5b7;border-radius:5px;font-size:15px;font-weight:600;color:var(--ink);background:white;padding:9px 16px;min-height:44px}
+button:hover{background:#eef5f5;border-color:var(--teal)}
+button.primary{background:var(--teal);color:white;border-color:var(--teal)}
+button.primary:hover{background:#064e4a}
+button:disabled{opacity:.5;cursor:default}
+button:focus-visible,summary:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid #d47640;outline-offset:2px}
+h2:focus{outline:none}
+.wrap{width:min(1140px,94%);margin:auto}
+header{background:var(--ink);color:white}
+.bar,.actions,.heading,.foot,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.bar,.heading,.foot,.row{justify-content:space-between}
+.bar{padding:15px 0}
+.brand{display:flex;align-items:center;gap:12px;letter-spacing:.12em;font:700 16px/1.25 system-ui}
+.brand svg{height:38px;width:34px}
+.brand small{display:block;letter-spacing:.18em;color:#a7cdca;font-size:11px;margin-top:3px}
+.bar button{background:transparent;color:#fff;border-color:#81969e}
+.bar button:hover{background:#264754}
+.bar .save{color:var(--ink);background:#edf5f0}
+.bar .save:hover{background:#fff}
+.heading{padding:26px 0 22px}
+.heading p{color:var(--muted);font-size:15px}
+.chip{display:inline-flex;align-items:center;gap:8px;font-size:14px;color:var(--teal);font-weight:650}
+.chip::before{content:'';display:block;width:9px;height:9px;border-radius:50%;background:var(--teal)}
+nav{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-bottom:23px}
+nav button{background:none;border:0;border-bottom:3px solid var(--edge);border-radius:0;color:var(--muted);text-align:left;padding:10px 6px;display:flex;align-items:center;gap:10px}
+nav button .compact{display:none}
+nav button span{font:600 15px/1.3 ui-monospace,Consolas,monospace}
+nav button[aria-current]{color:var(--teal);border-color:var(--teal);background:var(--tint)}
+nav button[aria-current] span{color:var(--accent)}
+.workspace{display:grid;grid-template-columns:minmax(0,1fr) 304px;gap:24px;align-items:start}
+main,aside{min-width:0;background:var(--paper);border:1px solid var(--edge);border-radius:8px}
+main{padding:24px 30px 14px}
+aside{padding:17px 20px;background:#fbfcfa;border-top:3px solid var(--teal)}
+aside .ruler{margin:10px 0 12px;height:14px;border-top:1px solid #557976;background:repeating-linear-gradient(90deg,#557976 0 1px,transparent 1px 40px) top left/100% 13px no-repeat,repeating-linear-gradient(90deg,#7f9896 0 1px,transparent 1px 8px) top left/100% 6px no-repeat}
+aside summary{color:var(--teal);font-size:15px}
+#identity{font:700 21px/1.45 ui-monospace,Consolas,monospace;display:block;margin-bottom:6px}
+#pageInfo{font-size:14px;color:var(--muted)}
+.strip{margin-top:17px}
+.strip h3{font-size:15px}
+.page{display:grid;grid-template-columns:44px 1fr;gap:9px;align-items:center;margin-top:6px;font-size:13px}
+.tags{display:flex;gap:4px;flex-wrap:wrap}
+.tags span{position:relative;display:grid;place-items:center;width:27px;height:27px;font:600 13px/1.2 ui-monospace,Consolas,monospace;background:#ebf1ef;color:#1a4146;border-left:2px solid #477476}
+.join{margin:6px 0;border-top:1px dashed #d69779;padding-top:3px;font-size:12px;color:#994122}
+aside .note{font-size:13px;margin-top:16px}
+.lead{margin:4px 0 15px;color:var(--muted);font-size:15px}
+section,.optional{border-top:1px solid var(--edge);padding:17px 0 21px}
+section h3,.optional summary{margin-bottom:3px}
+.optional:not([open]){padding-bottom:14px}
+.optional summary{color:var(--teal)}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px 18px;margin-top:14px}
+.tools,.matrix{grid-template-columns:repeat(3,minmax(0,1fr))}
+.tools{padding:13px 15px 15px;background:#f2f6f5;border-left:3px solid #9cb7b1}
+.tools label{font-size:14px}
+label{min-width:0;display:flex;flex-direction:column;justify-content:end;font-weight:600;font-size:15px;gap:5px}
+em{font-style:normal;color:var(--accent);padding-left:4px}
+.wide{grid-column:1/-1}
+input,select,textarea{color:var(--ink);background:white;min-width:0;width:100%;border-radius:4px;padding:9px 10px;min-height:44px;border:1px solid #9aafb4;font-size:16px;font-weight:400}
+input::placeholder{font-size:14px;color:#617077}
+select{padding-right:7px}
+.unit{position:relative;display:block}
+.unit input{padding-right:42px;font-variant-numeric:tabular-nums}
+.unit b{position:absolute;right:12px;top:11px;color:var(--muted);font-size:14px;font-weight:400}
+[aria-invalid=true]{border-color:#ad3f17;background:#fff8f2}
+.warn{background:#fff4e8;color:#7b361b;border-left:3px solid var(--accent);padding:11px 14px;margin:14px 0;font-size:14px}
+.warn button,.link,.readings button{border:0;background:none;text-align:left;min-height:36px;border-radius:0;text-decoration:underline;text-underline-offset:3px;padding:4px 0;font-weight:500;color:var(--teal)}
+.warn button{display:block;color:#873916}
+.approve{flex-direction:row;justify-content:start;align-items:start;gap:10px;margin:18px 0}
+.approve input{width:20px;min-height:20px;accent-color:var(--teal);flex:0 0 auto}
+.readings{margin-bottom:14px}
+.row{border-bottom:1px solid var(--edge);padding:5px 0;font-size:14px;gap:4px}
+.row strong{font-weight:600}
+ul{padding-left:1.3em}
+#assumptions{font-size:14px}
+pre,textarea{white-space:pre-wrap;font:14px/1.55 ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+pre{padding:15px;border-radius:5px;background:#ecf2ef}
+.foot{border-top:1px solid var(--edge);padding:14px 0 0;margin-top:10px}
+footer{padding:20px 0 36px;font-size:13px;color:var(--muted)}
+dialog{color:inherit;width:min(540px,94vw);border:1px solid var(--edge);border-radius:9px;padding:21px;max-height:92vh}
+dialog::backdrop{background:rgb(9 33 45 / .48)}
+dialog label,dialog .actions,dialog details{margin-top:14px}
+dialog summary{font-size:15px;color:var(--teal)}
+textarea{margin-top:8px}
+dialog p{margin-top:9px}
+#notice{font-size:14px;color:var(--teal);margin-bottom:10px}
+@media(max-width:900px){
+.workspace{grid-template-columns:minmax(0,1fr);gap:15px}
+aside{grid-row:1;padding:12px 17px}
+aside:has(details[open]) #pages{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+nav{margin-bottom:15px}
+nav button{gap:4px;font-size:14px}
+}
+@media(max-width:620px){
+.wrap{width:93%}
+.heading{padding:16px 0 9px;gap:4px}
+.heading p,.lead{font-size:14px}
+.heading .chip{display:none}
+.bar{gap:8px;padding:12px 0}
+.brand{font-size:12px;letter-spacing:.08em;gap:5px}
+.brand svg{width:24px;height:29px}
+.brand small{font-size:10px}
+.actions{gap:7px}
+button{font-size:14px;padding:8px 10px}
+.bar button{font-size:13px;padding:7px}
+nav{gap:3px}
+nav button{line-height:1.4;text-align:center;display:block;font-size:13px;padding:7px 2px}
+nav button span{display:block;margin:0 auto 3px;font-size:12px}
+nav button .full{display:none}
+nav button .compact{display:block}
+h2{font-size:20px}
+main{padding:17px 15px 13px}
+.grid{grid-template-columns:minmax(0,1fr);gap:12px}
+.matrix{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.matrix label{font-size:13px}
+.tools{grid-template-columns:repeat(2,minmax(0,1fr));padding:12px;gap:9px}
+.tools label:first-child{grid-column:1/-1}
+aside:has(details[open]) #pages{display:block}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <div class="brand">
+      <svg aria-hidden="true" viewBox="0 0 34 38" fill="none" stroke="currentColor" stroke-width="2.2">
+        <path d="M12 4H3v30h9M22 4h9v30h-9"/>
+        <path d="M12 10v18M22 10v18" stroke="#82ccc1" stroke-dasharray="4 3"/>
+        <path d="M6 18.5h22" stroke="#f6ac6c"/>
+      </svg>
+      <div>MIRROR<small>CHECKER</small></div>
+    </div>
+    <div class="actions">
+      <button id="restore">继续填写</button>
+      <button id="save" class="save">保存草稿</button>
+    </div>
+  </div>
+</header>
+<div class="wrap">
+  <div class="heading">
+    <div><h1>条带测量登记</h1><p>每次安装单独记录。关闭前请保存草稿，页面不会自动保存。</p></div>
+    <span class="chip">离线填写 · 本机文件</span>
+  </div>
+  <nav id="steps" aria-label="登记步骤"></nav>
+  <noscript>请在浏览器中启用本地脚本后重新打开，或按指南手工填写 measurement.json。</noscript>
+  <div class="workspace">
+    <main>
+      <p id="notice" role="status"></p>
+      <h2 id="title" tabindex="-1"></h2>
+      <p id="lead" class="lead"></p>
+      <div id="inputPages" autocomplete="off"></div>
+      <div id="review" hidden>
+        <div id="issues" class="warn" hidden></div>
+        <div id="readings" class="readings"></div>
+        <h3>未知与计算假设</h3>
+        <ul id="assumptions"></ul>
+        <p class="note">未知项保持未知。登记后部分几何会用标称值或假设补齐，须核对布局中的 assumptions。软件不确认打印质量或实物精度。</p>
+        <div id="ready" hidden>
+          <label class="approve"><input type="checkbox" id="confirm">我已逐项核对本批打印件、安装编号、来源、单位、方向和未知项。</label>
+          <div class="actions">
+            <button class="primary" id="export" disabled>导出测量表</button>
+            <button class="link" id="preview">预览测量 JSON</button>
+          </div>
+          <section style="margin-top:18px">
+            <h3>在电脑上登记和复核</h3>
+            <p class="note" id="commandsNote"></p>
+            <pre id="commands"></pre>
+            <p class="note">只在核对过的同一批模板上登记。重印、移动或重贴后要重新测量并更换安装编号。需要实测双条位姿、不同量具或附加照片时，请按 H02–H04 指南使用完整 JSON。</p>
+          </section>
+        </div>
+      </div>
+      <div class="foot">
+        <button id="back">上一步</button>
+        <span id="progress" class="note"></span>
+        <button id="next" class="primary">下一步</button>
+      </div>
+    </main>
+    <aside>
+      <details id="inventory" open>
+        <summary>核对本批打印件</summary>
+        <div class="ruler"></div>
+        <strong id="identity"></strong>
+        <div id="pageInfo"></div>
+        <div id="pages"></div>
+        <p class="note">上方为标称尺寸与编号示意，不能作为打印尺。逐页核对页眉、标记族、箭头和拼接顺序。纸张来自其他批次时，请先找到原表单。</p>
+      </details>
+    </aside>
+  </div>
+  <footer>Mirror Checker　／　离线测量记录　·　只保留经过你下载或复制的文件，草稿含记录人等信息，请妥善保管。</footer>
+</div>
+<dialog id="loadDialog" aria-labelledby="loadTitle">
+  <h2 id="loadTitle">从草稿继续填写</h2>
+  <p class="note">选取 measurement-draft.json，或粘贴完整的草稿文字。正式测量记录请直接交给 register。</p>
+  <label>选择本机草稿<input id="file" type="file" accept=".json,application/json"></label>
+  <details id="pasteArea">
+    <summary>粘贴草稿文字</summary>
+    <textarea rows="4" id="paste" aria-label="草稿文字" maxlength="4000000"></textarea>
+    <button id="checkDraft">核对草稿</button>
+  </details>
+  <p id="feedback" role="status" class="warn" hidden></p>
+  <div class="actions"><button id="resume" class="primary" disabled>用草稿替换当前填写</button><button id="cancelLoad">取消</button></div>
+</dialog>
+<dialog id="saveDialog" aria-labelledby="saveTitle">
+  <h2 id="saveTitle"></h2>
+  <p class="note" id="helpSave"></p>
+  <details id="sourceArea">
+    <summary>查看或复制完整 JSON</summary>
+    <textarea readonly rows="9" id="contents" aria-label="完整 JSON"></textarea>
+    <button id="select">全选文字</button>
+  </details>
+  <p id="saved" role="status" class="note"></p>
+  <div class="actions"><button id="download" class="primary">下载文件</button><button id="cancelSave">返回填写</button></div>
+</dialog>
+<script type="application/json" id="template">%%REFERENCE%%</script>
+<script>
+%%MODEL%%
+
+const byId=id=>document.getElementById(id);
+const sheet=measurementSheet(byId('template').textContent,'%%SCHEMA_VERSION%%');
+const {ref,fields,sections,steps,sides}=sheet;
+const inputs=new Map(), screens=[], tabs=[];
+let active=0;
+const leads=[
+  '先核对纸型、页号和标记族。带 * 的项目为必填项，演练时请选择合成来源。',
+  '按毫米填写读数，留空表示未知。每组读数共用下方量具、分辨率和估计误差，后两项请填正数。',
+  '先核对坐标方向，再填位置与角度。未测量的值请留空，不要用 0 表示未知。镜面参考为必填项。',
+  '点击项目名称可返回修改。请特别核对来源、检查线实测长度、角度和正负号。',
+];
+function add(parent,tag,content,css) {
+  const node=document.createElement(tag);
+  if (content!=null) node.textContent=content;
+  if (css) node.className=css;
+  parent.append(node);
+  return node;
+}
+function action(parent,text,run) {
+  const b=add(parent,'button',text);
+  b.type='button';
+  b.onclick=run;
+  return b;
+}
+function inventory() {
+  byId('identity').textContent=ref.template_id+' · v'+ref.template_version;
+  const count=ref.strips.reduce((s,v)=>s+v.pages.length,0);
+  const note=byId('pageInfo');
+  add(note,'p',ref.page.size+'　'+count+' 页　'+ref.marker_family.family);
+  add(note,'p','标记边长 '+ref.strip.tag_side_mm+' mm · 节距 '+ref.strip.pitch_mm+' mm');
+  if (ref.strips.length===2) add(note,'p','两条中线间距 '+ref.nominal_center_separation_mm+' mm');
+  for (const strip of ref.strips) {
+    const box=add(byId('pages'),'div',null,'strip');
+    add(box,'h3',(sides[strip.strip_id]||'条带')+' · '+strip.strip_id.toUpperCase()+' ↑');
+    for (const page of strip.pages) {
+      const row=add(box,'div',null,'page');
+      add(row,'span','第'+(page.page_index+1)+'页');
+      const tags=add(row,'div',null,'tags');
+      for (const id of page.tag_ids) add(tags,'span',id);
+      const seam=strip.seams.find(s=>s.seam_index===page.bottom_seam_index);
+      if (seam) add(box,'p','接缝 '+seam.seam_index+'　#'+seam.tag_above+' → #'+seam.tag_below+
+        '　标称 '+seam.nominal_edge_gap_mm+' mm','join');
+    }
+  }
+  byId('inventory').open=!matchMedia('(max-width:900px)').matches;
+  if (!byId('inventory').open) {
+    byId('inventory').querySelector('summary').textContent=ref.template_id+' · '+ref.page.size+' · '+count+' 页　核对打印件';
+  }
+}
+function renderField(container,spec) {
+  const label=add(container,'label',null,spec.wide?'wide':'');
+  const text=add(label,'span',spec.title);
+  if (spec.required) add(text,'em','*');
+  const box=add(label,'span',null,spec.unit?'unit':'');
+  const input=add(box,spec.choices?'select':'input');
+  input.id='field-'+spec.key;
+  input.autocomplete='off';
+  input.required=!!spec.required;
+  if (spec.choices) {
+    input.add(new Option(spec.required?'请选择':'未知',''));
+    for (const [value,name] of Object.entries(spec.choices)) input.add(new Option(name,value));
+  } else {
+    input.type='text';
+    input.maxLength=500;
+    if (spec.numeric && !spec.signed) input.inputMode='decimal';
+    if (spec.placeholder) input.placeholder=spec.placeholder;
+    if (spec.unit) add(box,'b',spec.unit);
+  }
+  input.addEventListener('input',()=>{
+    input.removeAttribute('aria-invalid');
+    input.removeAttribute('aria-describedby');
+    const err=byId('error-'+spec.key);
+    if (err) err.remove();
+    invalidate();
+    if (spec.key==='rotation') showMatrix();
+  });
+  inputs.set(spec.key,input);
+}
+function build() {
+  for (const [i,step] of steps.entries()) {
+    const tab=action(byId('steps'),'',()=>show(i));
+    add(tab,'span','0'+(i+1));
+    add(tab,'b',step,'full');
+    add(tab,'b',['安装记录','打印拼缝','位置关系','复核导出'][i],'compact');
+    tabs.push(tab);
+  }
+  for (const groups of sections) {
+    const page=add(byId('inputPages'),'div');
+    screens.push(page);
+    for (const g of groups) {
+      const box=add(page,g.fold?'details':'section',null,g.fold?'optional':'');
+      if (g.matrix) box.id='matrixBox';
+      add(box,g.fold?'summary':'h3',g.title);
+      add(box,'p',g.note,'note');
+      const grid=add(box,'div',null,g.matrix?'matrix grid':'grid');
+      g.fields.forEach(f=>renderField(grid,f));
+      if (g.tools) {
+        const tools=add(box,'div',null,'grid tools');
+        g.tools.forEach(f=>renderField(tools,f));
+      }
+    }
+  }
+}
+const values=()=>Object.fromEntries([...inputs].map(([k,input])=>[k,input.value]));
+function showMatrix() {
+  const hasReadings=sections[2].find(group=>group.matrix).fields.some(f=>inputs.get(f.key).value.trim());
+  byId('matrixBox').hidden=inputs.get('rotation').value!=='matrix' && !hasReadings;
+}
+function invalidate() {
+  byId('confirm').checked=false;
+  byId('export').disabled=true;
+  byId('notice').textContent='';
+  byId('contents').value='';
+  reviewedText=null;
+}
+function show(i,focus=true) {
+  active=i;
+  invalidate();
+  tabs.forEach((tab,n)=>n===i?tab.setAttribute('aria-current','step'):tab.removeAttribute('aria-current'));
+  screens.forEach((page,n)=>page.hidden=n!==i);
+  byId('title').textContent=steps[i];
+  byId('lead').textContent=leads[i];
+  byId('progress').textContent=(i+1)+' / '+steps.length;
+  byId('back').disabled=i===0;
+  byId('next').hidden=i===3;
+  byId('next').textContent=i===2?'复核填写 →':'下一步 →';
+  byId('review').hidden=i!==3;
+  showMatrix();
+  if (i===3) review();
+  if (focus) {
+    byId('title').focus({preventScroll:true});
+    byId('steps').scrollIntoView({block:'start'});
+  }
+}
+function jump(key) {
+  show(fields.get(key).step,false);
+  const input=inputs.get(key);
+  const fold=input.closest('details');
+  if (fold) fold.open=true;
+  input.focus({preventScroll:true});
+  input.scrollIntoView({block:'center'});
+}
+function clearErrors() {
+  for (const [key,el] of inputs) {
+    el.removeAttribute('aria-invalid');
+    el.removeAttribute('aria-describedby');
+    byId('error-'+key)?.remove();
+  }
+}
+function review() {
+  const v=values(), state=sheet.collect(v);
+  clearErrors();
+  const warnings=byId('issues'), items=byId('readings'), notes=byId('assumptions');
+  for (const block of [warnings,items,notes]) block.replaceChildren();
+  warnings.hidden=!state.issues.length;
+  byId('ready').hidden=!warnings.hidden;
+  if (!warnings.hidden) {
+    add(warnings,'strong','还有 '+state.issues.length+' 项需要核对。可先保存草稿。');
+    for (const {key,message} of state.issues) {
+      const field=fields.get(key), input=inputs.get(key);
+      input.setAttribute('aria-invalid','true');
+      const error=add(input.closest('label'),'small',message);
+      error.style.color='#9a3514';
+      error.id='error-'+key;
+      input.setAttribute('aria-describedby',error.id);
+      action(warnings,field.group+' · '+field.title+'　'+message,()=>jump(key));
+    }
+  }
+  for (const {key,label,value} of state.readings) {
+    const row=add(items,'div',null,'row');
+    action(row,label,()=>jump(key));
+    add(row,'strong',value);
+  }
+  for (const note of state.unknown) add(notes,'li',note);
+  reviewedText=state.json;
+  if (state.json) {
+    const filename=v.layout.trim()+'--'+v.installation.trim()+'.json';
+    byId('commandsNote').textContent='从源码根目录运行，按指南设置 PYTHONPATH。以下假设模板和导出文件放在 out/batch，请按实际目录、文件名和相机参数调整。';
+    byId('commands').textContent=[
+      'python -m mirror_cli register --template out/batch/template.json --measurement out/batch/measurement.json --output out/layouts',
+      'python -m mirror_cli check out/layouts/'+filename,
+      'python -m mirror_cli visibility --layout out/layouts/'+filename+' --camera out/camera.json --output out/visibility.json',
+    ].join('\n\n');
+  }
+}
+
+let draft=null, loadNumber=0;
+function prepareDraft(message) {
+  draft=null;
+  byId('resume').disabled=true;
+  byId('feedback').hidden=!message;
+  byId('feedback').textContent=message;
+  return ++loadNumber;
+}
+function inspectDraft(text) {
+  try {
+    const checked=sheet.readDraft(text);
+    const v=checked.values;
+    prepareDraft('找到安装 '+(v.installation||'（未命名）')+' · '+(v.operator||'未填记录人')+' · '+
+      steps[checked.step]+'。确认后会替换当前填写，尚未保存的内容将丢失。');
+    draft=checked;
+    byId('resume').disabled=false;
+  } catch (e) {prepareDraft(e.message)}
+}
+byId('restore').onclick=()=>{
+  prepareDraft('');
+  byId('paste').value='';
+  byId('file').value='';
+  byId('pasteArea').open=false;
+  byId('loadDialog').showModal();
+};
+byId('file').onchange=async event=>{
+  const file=event.target.files[0];
+  byId('paste').value='';
+  const id=prepareDraft(file?'正在核对文件…':'');
+  if (!file) return;
+  if (file.size>4000000) {prepareDraft('文件过大。请选择本页保存的测量草稿。');return}
+  try {
+    const raw=await file.text();
+    if (id===loadNumber) inspectDraft(raw);
+  } catch {
+    if (id===loadNumber) prepareDraft('无法读取这个文件，请检查本机草稿。');
+  }
+};
+byId('paste').oninput=()=>{byId('file').value='';prepareDraft('')};
+byId('checkDraft').onclick=()=>inspectDraft(byId('paste').value);
+byId('resume').onclick=()=>{
+  if (!draft) return;
+  const saved=draft;
+  for (const fold of byId('inputPages').querySelectorAll('details')) fold.open=false;
+  for (const [key,el] of inputs) {
+    el.value=saved.values[key];
+    const fold=el.closest('details');
+    if (fold && el.value) fold.open=true;
+  }
+  clearErrors();
+  byId('loadDialog').close();
+  show(saved.step);
+  byId('notice').textContent='已恢复草稿。更换安装场次后请重新核对并更新记录。';
+};
+byId('cancelLoad').onclick=()=>byId('loadDialog').close();
+byId('loadDialog').onclose=()=>prepareDraft('');
+
+let savingDraft=false, reviewedText=null;
+function prepareSave(isDraft,preview=false) {
+  const v=values();
+  const text=isDraft?sheet.saveDraft(v,active):sheet.collect(v).json;
+  if (!isDraft && (!text || text!==reviewedText || (!preview && !byId('confirm').checked))) {
+    show(3);
+    byId('notice').textContent='当前内容需要重新复核。';
+    return;
+  }
+  savingDraft=isDraft;
+  byId('saveTitle').textContent=isDraft?'保存草稿':(preview?'预览测量记录':'导出测量记录');
+  byId('helpSave').textContent=isDraft
+    ?'measurement-draft.json 仅用于继续填写，不能登记。请与打印套件一起保留。'
+    :'measurement.json 用于电脑登记。请将它与本次的 template.json 和草稿分开命名，保留原件。';
+  byId('contents').value=text;
+  byId('download').hidden=preview;
+  byId('sourceArea').open=preview;
+  byId('saved').textContent='';
+  byId('saveDialog').showModal();
+}
+byId('download').onclick=()=>{
+  const data=savingDraft?sheet.saveDraft(values(),active):sheet.collect(values()).json;
+  if (!data || data!==byId('contents').value ||
+      (!savingDraft && (reviewedText!==data || !byId('confirm').checked))) {
+    byId('saveDialog').close();
+    show(3);
+    byId('notice').textContent='内容已更改，请重新核对后再下载。';
+    return;
+  }
+  const name=savingDraft?'measurement-draft.json':'measurement.json';
+  const link=add(document.body,'a');
+  link.download=name;
+  try {
+    const url=URL.createObjectURL(new Blob([data],{type:'application/json;charset=utf-8'}));
+    link.href=url;
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),30000);
+    byId('saved').textContent='已请求下载 '+name+'。请核对实际文件名。浏览器未保存时可复制完整 JSON，另存为 UTF-8 文件。';
+  } catch {
+    byId('saved').textContent='当前浏览器无法下载。请复制上方完整 JSON 并另存为 UTF-8 文件。';
+  } finally {link.remove()}
+};
+byId('select').onclick=()=>{byId('contents').focus();byId('contents').select()};
+byId('save').onclick=()=>prepareSave(true);
+byId('cancelSave').onclick=()=>byId('saveDialog').close();
+byId('preview').onclick=()=>prepareSave(false,true);
+byId('confirm').onchange=event=>{byId('export').disabled=!event.target.checked};
+byId('export').onclick=()=>prepareSave(false);
+byId('next').onclick=()=>show(Math.min(3,active+1));
+byId('back').onclick=()=>show(Math.max(0,active-1));
+
+inventory();
+build();
+show(0,false);
+</script>
+</body>
+</html>

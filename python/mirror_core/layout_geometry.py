@@ -160,6 +160,9 @@ def _check_along_strip(strip, ref, local, scale_y):
         points = local[tag]
         y = sum(p[1] for p in points) / 4
         gap = gaps.pop((previous, tag), None)
+        if previous is not None and local[previous][3][1] - points[0][1] < -_TOL:
+            raise ContractError(f"{strip['strip_id']} #{previous} 与 #{tag} 黑边重叠，请核对纵向边长、"
+                                "print_scale.y、接缝和毫米/米单位")
         error = ((last_y - y) - (s - last_s) * scale_y / 1000 if gap is None else
                  (local[previous][3][1] - points[0][1]) - gap)
         if abs(error) > _TOL:
@@ -295,10 +298,31 @@ def check_recorded_size(marker, where, nominal=None):
                 raise ContractError(f"{where}: {label} 与 corners_layout_m 不符，请核对原登记表和布局版本")
 
 
+def check_nominal_centers(template):
+    strips = template.get("strips")
+    if strips is None:  # 旧登记布局只记录模板标识。
+        return
+    if not isinstance(strips, list) or not all(isinstance(s, dict) for s in strips):
+        raise ContractError("template.strips 必须是条带数组")
+    if len(strips) == 2 and "nominal_center_separation_mm" in template:
+        gap = check_number(template["nominal_center_separation_mm"], "nominal_center_separation_mm",
+                           "template", minimum=0)
+        centers = sorted(check_number(s.get("x_center_layout_mm"), "x_center_layout_mm", "template") for s in strips)
+        if abs(centers[0] + gap / 2) > 1e-6 or abs(centers[1] - gap / 2) > 1e-6:
+            raise ContractError("template: x_center_layout_mm 与 nominal_center_separation_mm "
+                                "或双条顶端中点原点不符，请核对打印原件")
+
+
 def check_layout_geometry(doc):
     """仅在读文件时比对冗余声明，不要求手工提供的独立角点或旧档补全历史信息。"""
     template = doc.get("template", {})
     source = check_inventory(template, doc["strips"])
+    if doc.get("provenance", "unknown") not in ("synthetic", "device", "unknown"):
+        raise ContractError("layout.json: provenance 来源须为 synthetic、device 或 unknown")
+    mirror = rigid_pose(doc["mirror_reference"]["T_M_L"], "layout.json: mirror_reference.T_M_L")
+    if (mirror.from_frame, mirror.to_frame) != ("L", "M"):
+        raise ContractError("layout.json: mirror_reference.T_M_L 必须从 L 到 M")
+    check_nominal_centers(template)
     reference = {s["strip_id"]: s for s in template.get("strips", [])}
     measurement = doc.get("measurement", {})
     if not isinstance(measurement, dict):
