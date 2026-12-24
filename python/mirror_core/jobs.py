@@ -15,7 +15,7 @@ import zipfile
 from contextlib import closing
 
 from .canonical import canonical_json_bytes, canonical_sha256, sha256_hex
-from .comparison import archived_report, report_summary
+from .comparison import archived_report, check_report_paths, compare_reports, report_summary
 from .contracts import ContractError
 from .session import SessionPackage
 
@@ -139,6 +139,15 @@ class Jobs:
             return jobs
 
     def report(self, job_id):
+        report = self._bound_report(job_id)
+        check_report_paths(report)
+        return report
+
+    def compare(self, baseline, current):
+        # 两份均需核对光路，同时保留可核实的条件差异。
+        return compare_reports(self._bound_report(baseline), self._bound_report(current))
+
+    def _bound_report(self, job_id):
         with closing(sqlite3.connect(self.db)) as db:
             row = db.execute("SELECT status,inputs,params,created,report FROM jobs WHERE id=?", (job_id,)).fetchone()
         if not row:

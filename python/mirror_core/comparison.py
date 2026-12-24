@@ -159,14 +159,17 @@ def archived_report(job_id, inputs, parameters, created, data):
                             "或在新任务目录中用原包复算。") from exc
 
 
-def _check_paths(report):
-    """只有可比的 local-angular-1 任务才以归档拟合核对光路，不读帧或重新拟合。"""
+def check_report_paths(report):
+    """单份报告和差值都要核对支持的光路，不读帧或重新拟合。"""
+    obs = report.get("observation")
+    if not obs or obs["status"] != "model_inference" or obs["metric_version"] != "local-angular-1":
+        return
     from .observation import Scene, angular_derivative_at, station_surfaces
     from .optics.solve import DEFAULT_POLY_ORDER, _integrate_surface_fit, poly_terms
     from .station import _pose
 
     try:
-        obs, fit = report["observation"], report["fit"]
+        fit = report["fit"]
         order = DEFAULT_POLY_ORDER
         size = len(poly_terms(order))
         if fit["poly_order"] != order:
@@ -178,7 +181,10 @@ def _check_paths(report):
         if fit["height_coefs"] != list(map(list, model.height_coefs)):
             raise ValueError("面形和斜率系数不符")
         plane, scene = obs["reference_plane"], obs["scene"]
-        surfaces = station_surfaces(_pose(obs), (plane["point_m"], plane["normal"]), model)
+        pose = _pose(obs)
+        if tuple(plane["point_m"]) != pose.translation_m:
+            raise ValueError("模拟站点的参考点必须对应 P 系原点")
+        surfaces = station_surfaces(pose, (plane["point_m"], plane["normal"]), model)
         recorded = Scene(scene["eye_m"], scene["target_m"], scene["distance_step_m"])
         for name, surface in zip(("actual", "ideal"), surfaces):
             image = obs["metrics"][name]
@@ -214,19 +220,26 @@ def compare_reports(baseline, current):
     changes = [key for key in before if before[key] != after[key]]
     kinds = (before["status"], after["status"])
     delta = None
+    incompatible = set(changes) - {"eye_distance_m", "target_distance_m"}
+    try:
+        check_report_paths(baseline)
+        check_report_paths(current)
+    except ContractError as exc:
+        if not incompatible:
+            raise
+        # 保留可核实的条件差异，但不把单独读取时会拒绝的数字再放回并列表。
+        return dict(baseline=None, current=None, changes=changes, delta=None, reason=str(exc))
     if "inspection_only" in kinds:
         reason = "会话仅检查采集契约，没有成像指标。请选择同一模拟原包的两次有效回放。"
     elif "unavailable" in kinds:
         reason = "观察不可用，无法计算差值。请查看观察原因并调整距离，或换选有效的模拟回放。"
     elif "session_sha256" in changes:
         reason = "两次回放的原包不同，同名也无法直接比较。请用同一原包复算。"
-    elif set(changes) - {"eye_distance_m", "target_distance_m"}:
+    elif incompatible:
         reason = "计算版本、参考或坐标条件不一致。请核对差异项，在同一版本下用同一原包复算。"
     elif before["metric_version"] != "local-angular-1":
         reason = "当前工作台无法核对该指标版本。请用支持该版本的工作台，或在同一版本下重新回放。"
     else:
-        _check_paths(baseline)
-        _check_paths(current)
         a, b = (report["observation"]["metrics"] for report in (baseline, current))
         delta = {"Mx": b["Mx"] - a["Mx"], "My": b["My"] - a["My"],
                  "ratio_change_pp": (b["ratio_change"] - a["ratio_change"]) * 100}

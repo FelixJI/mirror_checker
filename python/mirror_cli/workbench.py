@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit, parse_qs
 
-from mirror_core.comparison import compare_reports
 from mirror_core.jobs import Jobs, LIMIT, example, inspect_input, report_zip
 from mirror_core.optics.cases import CASES
 
@@ -48,7 +47,7 @@ class Handler(BaseHTTPRequestHandler):
             if not match:
                 return self._reply({"error": "任务编号无效，请从历史中重新选择基准和当前任务。"}, status=400)
             try:
-                return self._reply(compare_reports(jobs.report(match[1]), jobs.report(match[2])))
+                return self._reply(jobs.compare(match[1], match[2]))
             except ValueError as exc:
                 return self._reply({"error": str(exc)}, status=400)
         if self.path == "/cases":

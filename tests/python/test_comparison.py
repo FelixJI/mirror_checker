@@ -134,6 +134,10 @@ class ComparisonTest(unittest.TestCase):
                 pair = self.get(f"/compare/{self.baseline}/{self.current}")
                 self.assertIn(key, pair["changes"])
                 self.assertIsNone(pair["delta"])
+                if key in ("reference_plane", "T_M_P"):
+                    self.assertIsNone(pair["current"])
+                    self.assertIn("复算", pair["reason"])
+                    self.rejected(f"/{self.current}/report.json")
 
     def test_corrupt_or_contradictory_report_never_supplies_numbers(self):
         self.addCleanup(self.replace_report, self.original)
@@ -192,6 +196,8 @@ class ComparisonTest(unittest.TestCase):
         report["observation"]["metrics"] = pair["baseline"]["observation"]["metrics"]
         self.replace_report(json.dumps(report).encode(), other)
         self.rejected(f"/compare/{self.baseline}/{other}")
+        self.rejected(f"/{other}/report.json")
+        self.rejected(f"/{other}/report.zip")
 
     def test_tilted_station_needs_the_recorded_eye_for_both_rays(self):
         doc = json.loads(read_entries(self.data)["station.json"])

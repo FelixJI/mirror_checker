@@ -188,17 +188,24 @@ function syncForm() {
   const j=selected(active);
   const archived=mode==='archive';
   const checkOnly=archived && j && inspection(j);
+  const missing=archived && !j;
   $('archive').disabled=!j || busy;
   $('refresh').disabled=$('sample').disabled=$('upload').disabled=busy;
-  $('distances').hidden=$('distanceNote').hidden=!!checkOnly;
+  $('distances').hidden=$('distanceNote').hidden=missing || !!checkOnly;
   $('file').required=mode==='upload';
   $('file').disabled=mode!=='upload' || busy;
   $('scene').disabled=busy;
-  $('eye').disabled=$('target').disabled=!!checkOnly || busy;
-  $('run').disabled=busy || (archived && !j);
+  $('eye').disabled=$('target').disabled=missing || !!checkOnly || busy;
+  $('run').disabled=busy || missing;
   $('restore').hidden=true;
   $('run').textContent=busy?'正在提交…':checkOnly?'重新检查此包':modes[mode];
-  if (!j || !archived) return;
+  if (!j) {
+    $('sourceName').textContent='原任务不在当前任务库中';
+    $('sourceHint').textContent='请核对启动目录或重新选择本地任务。';
+    if (missing) $('run').textContent='原包不可用';
+    return;
+  }
+  if (!archived) return;
   $('sourceName').textContent=(j.source_label?label(j):'任务')+' · '+short(active);
   if (checkOnly) {
     $('sourceHint').textContent='只检查会话记录。观察距离不参与检查。';
@@ -259,8 +266,15 @@ function render() {
   panel.replaceChildren();
   $('comparison').replaceChildren();
   $('supplement').replaceChildren();
+  if (active) history.replaceState(null,'','#'+active+(baseline?'/'+baseline:''));
   if (!j) {
     const guide=add(panel,'div','','empty');
+    if (active) {
+      add(guide,'h2','找不到任务 '+short(active));
+      add(guide,'p','当前任务库中没有这条记录。请用原任务目录启动工作台，再点「刷新列表」，或重新选择本地任务。','note');
+      if (baseline) button(guide,'取消基准 '+short(baseline),()=>pin(null));
+      return;
+    }
     add(guide,'h2','先用平面镜试一次');
     add(guide,'p','用默认的理想平面镜开始模拟，横向和纵向倍率应接近 1。把结果设为基准，再用同一原包调整观察距离。');
     add(guide,'h3','已有采集记录？');
@@ -268,7 +282,6 @@ function render() {
     return;
   }
   const id=j.job_id;
-  history.replaceState(null,'','#'+id+(baseline?'/'+baseline:''));
   const heading=add(panel,'div','','line');
   add(heading,'h2',kind(j)+' · '+short(id));
   if (baseline) {
@@ -290,6 +303,13 @@ function render() {
     if (revision!==turn) return;
     loading.remove();
     const report=comparing?data.current:data;
+    if (!report) {
+      add(panel,'p',describeChanges(data.changes));
+      add(panel,'output',data.reason);
+      link(panel,'下载当前原始包','/'+id+'/source.zip');
+      link(panel,'下载基准原始包','/'+baseline+'/source.zip');
+      return;
+    }
     showSummary(panel,report);
     if (comparing) showComparison(data);
     showDetails(report,comparing?data:null);
@@ -317,7 +337,8 @@ async function refresh(options={}) {
   if (options.initial) {
     if (initialBase && selected(initialBase)?.status==='succeeded') baseline=initialBase;
     if (initialJob && !selected(initialJob)) {
-      fail(Error('原任务不在此任务库中，请核对启动目录或从历史重新选择。'));
+      if (/^[0-9a-f]{32}$/.test(initialJob)) active=initialJob;
+      else fail(Error('地址中的任务编号无效，请从历史重新选择。'));
     } else if (jobs.length) {
       choose(initialJob || jobs[0].job_id);
       if (initialBase && !baseline) fail(Error('基准记录不可用，请重新选择。'));
@@ -331,7 +352,7 @@ async function refresh(options={}) {
   }
 }
 async function submit() {
-  if (!ready || busy || !$('form').reportValidity()) return;
+  if (!ready || busy || (mode==='archive' && !selected(active)) || !$('form').reportValidity()) return;
   // 在发起异步请求前冻结原包和参数，切换历史不会改变本次提交。
   const j=selected(active);
   const original=mode==='archive';
@@ -411,10 +432,13 @@ const fieldNames={
   scene:'观察场景',status:'结果类别',source_label:'来源名称',T_M_P:'安装变换',target_axes:'目标轴',
   angular_metric:'视角度量',interval_method:'区间算法',bounds_m:'局部范围'
 };
+function describeChanges(changes) {
+  return changes.length?'发生变化的条件 · '+changes.map(k=>fieldNames[k]||k).join('、'):'已记录的条件一致';
+}
 function showComparison({baseline:a,current:b,changes,delta,reason}) {
   const panel=$('comparison');
   add(panel,'h3','基准 '+short(a.job_id)+' → 当前 '+short(b.job_id));
-  add(panel,'p',changes.length?'发生变化的条件 · '+changes.map(k=>fieldNames[k]||k).join('、'):'已记录的条件一致');
+  add(panel,'p',describeChanges(changes));
   add(panel,'p',reason,delta?'focus':'note');
   const both=[a,b];
   const rows=[
