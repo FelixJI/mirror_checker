@@ -54,6 +54,23 @@ async function open(hash, initial) {
 }
 
 async function verify() {
+  // 异版本的中断任务保留原状态，不把它当作正在本机运行的任务。
+  for (const status of ['queued', 'running']) {
+    const input = {code_commit: '4'.repeat(40), dependency_lock_sha256: '5'.repeat(64)};
+    const held = {...jobs[0], status, input, result_kind: null, needs_original_runtime: true};
+    const page = await open('#' + a, [held]);
+    const content = element => [element.textContent, ...element.children.map(content)].join(' ');
+    assert.match(content(page.controls.rows), /需原版本/);
+    const message = content(page.controls.summary);
+    assert.ok(message.includes(input.code_commit) && message.includes(input.dependency_lock_sha256));
+    assert.match(message, /同一任务目录/);
+    assert.match(page.controls.sourceHint.textContent, /当前版本/);
+    assert.doesNotMatch(page.controls.sourceHint.textContent, /复用/);
+    assert.match(page.controls.run.textContent, /另算/);
+    await page.submit();
+    assert.deepEqual(page.requests.find(([url]) => url.startsWith('/jobs?')),
+      ['/jobs?eye=1.5&target=1', '/' + a + '/source.zip']);
+  }
   // 先遇到空库、只有当前任务、只有基准或完整库。后续操作不应静默切到示例。
   for (const initial of [[], [jobs[0]], [jobs[1]], jobs]) {
     for (const hash of ['#' + a, '#' + a + '/' + b]) {

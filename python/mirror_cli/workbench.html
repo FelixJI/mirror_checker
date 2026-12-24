@@ -226,7 +226,12 @@ function syncForm() {
     const p=j.parameters;
     const changed=Number($('eye').value)!==p.eye_distance_m || Number($('target').value)!==p.target_distance_m;
     $('restore').hidden=!changed || busy;
-    $('sourceHint').textContent='存档为'+distances(p)+'。'+(changed?'已修改距离，原任务保留。':'使用存档距离。同版本同输入可复用任务。');
+    if (j.needs_original_runtime) {
+      $('sourceHint').textContent='存档为'+distances(p)+'。当前版本只能另算，原任务留给原启动包续算。';
+      if (!busy) $('run').textContent='用当前版本另算';
+    } else {
+      $('sourceHint').textContent='存档为'+distances(p)+'。'+(changed?'已修改距离，原任务保留。':'使用存档距离。同版本同输入可复用任务。');
+    }
   }
 }
 function setMode(next) {
@@ -339,7 +344,7 @@ function render() {
       add(panel,'code',j.input?.code_commit || '未记录');
       add(panel,'p','所需依赖锁');
       add(panel,'code',j.input?.dependency_lock_sha256 || '未记录');
-      add(panel,'p','也可先下载原包。用当前版本重算会另存一条记录。');
+      add(panel,'p','也可先下载原包。用当前版本另算不会改动这条任务。');
       link(panel,'下载原始包','/'+id+'/source.zip');
       return;
     }
