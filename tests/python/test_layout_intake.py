@@ -55,6 +55,33 @@ class LayoutIntakeTests(unittest.TestCase):
         self.assertEqual(list(self.registry.iterdir()), [index])
         self.assertEqual(json.loads(index.read_text(encoding="utf-8")), {"name": "other project"})
 
+    def test_registry_preserves_similarly_named_documents_and_recovers_a_stale_index(self):
+        self.registry.mkdir()
+        index = self.registry / "index.json"
+        original = {"schema_version": self.record["schema_version"], "layouts": []}
+        for extra in ({"layouts": [{"layout_id": "fiction", "path": "other.json", "notes": "only copy"}]},
+                      {"unreadable": "preserve this original"}, {"unreadable": ["../../notes.json"]}):
+            before = json.dumps({**original, **extra})
+            index.write_text(before, encoding="utf-8")
+            self.assertIn("index.json", self.register(self.source, code=1))
+            self.assertEqual(index.read_text(encoding="utf-8"), before)
+            self.assertEqual(list(self.registry.iterdir()), [index])
+        index.write_text(json.dumps(original), encoding="utf-8")
+        (self.registry / "partial.json").write_text("{", encoding="utf-8")
+        self.register(self.source)
+        self.register(self.source)
+        rebuilt = json.loads(index.read_text(encoding="utf-8"))
+        self.assertEqual(rebuilt["unreadable"], ["partial.json"])
+        self.assertEqual(len(rebuilt["layouts"]), 1)
+        index.write_bytes(b"{torn")
+        self.register(self.source)
+        self.assertEqual((self.registry / "index.json.damaged").read_bytes(), b"{torn")
+        self.assertEqual(json.loads(index.read_text(encoding="utf-8")), rebuilt)
+        index.write_bytes(b"{other")
+        self.register(self.source, code=1)
+        self.assertEqual(index.read_bytes(), b"{other")
+        self.assertEqual((self.registry / "index.json.damaged").read_bytes(), b"{torn")
+
     def test_drafts_damaged_templates_and_zero_count_do_not_start_an_installation(self):
         draft = self.save("unfinished", {"kind": "mirror_checker.layout_draft", "version": 1})
         message = self.register(draft, code=1)
@@ -122,6 +149,39 @@ class LayoutIntakeTests(unittest.TestCase):
         ):
             with self.subTest(name=name):
                 doc = copy.deepcopy(registered)
+                mutate(doc)
+                answer = self.command("check", self.save(name, doc), code=1)
+                self.assertIn(field, answer)
+                self.assertNotIn("通过", answer)
+
+    def test_reopen_uses_each_surviving_source_of_geometry(self):
+        self.record["mirror_reference"]["glass_thickness"] = {"measured": {"value": .0055}}
+        record = layout.build_layout(self.template, self.record)
+        # 旧资料缺原始缩放和条带关系，并不妨碍从已有角点验证接缝，或从两份位姿验证平面。
+        record["measurement"]["print_scale"].pop("y")
+        record["measurement"].pop("strip_relations")
+        self.command("check", self.save("partial", record))
+
+        def seam(doc):
+            return doc["strips"][0]["seams"][0]
+
+        def axis(doc):
+            return doc["strips"][0]["markers"][0]["side_length_m"]["measured"]["horizontal"]
+
+        for name, mutate, field in (
+            ("index-bad", lambda r: seam(r).update(seam_index=51, between_pages=[50, 51]), "seam_index"),
+            ("page", lambda r: seam(r).update(between_pages=[0, 2]), "between_pages"),
+            ("above", lambda r: r["template"]["strips"][0]["seams"][0].update(tag_above=1), "tag_above"),
+            ("gap", lambda r: seam(r)["edge_gap_m"]["measured"].update(value=.1), "edge_gap_m"),
+            ("plane", lambda r: r["strip_relations"].update(coplanar_assumption=True), "coplanar_assumption"),
+            ("axis", lambda r: axis(r).update(error_estimate_m=-1), "error_estimate_m"),
+            ("ruler", lambda r: r["measurement"]["print_scale"]["x"]["measured"].update(resolution_m=-1),
+             "resolution_m"),
+            ("seam", lambda r: seam(r)["edge_gap_m"]["measured"].update(resolution_m=-1), "resolution_m"),
+            ("glass", lambda r: r["mirror_reference"].update(glass_thickness=2.), "glass_thickness"),
+        ):
+            with self.subTest(mistake=name):
+                doc = copy.deepcopy(record)
                 mutate(doc)
                 answer = self.command("check", self.save(name, doc), code=1)
                 self.assertIn(field, answer)

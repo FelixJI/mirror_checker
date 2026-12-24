@@ -710,6 +710,44 @@ def rebuild_index(registry_dir: str | Path) -> dict:
     return index
 
 
+def _check_registry_files(folder: Path, retry: bool) -> bytes | None:
+    """仅允许替换登记器产生的索引。记录集合可能因中断而与索引不同。"""
+    index, lock = folder / INDEX_NAME, folder / LOCK_NAME
+    if index.is_symlink() or lock.is_symlink() or (lock.exists() and (not lock.is_file() or lock.stat().st_size)):
+        raise ContractError(f"{folder}: index.json 或 index.lock 不是普通登记文件，请保留原件并换目录")
+    if not index.exists():
+        return
+
+    def filename(name):
+        return (isinstance(name, str) and name.lower().endswith(".json") and name.lower() != INDEX_NAME
+                and not any(c in name for c in ("/", "\\", "\0")))
+
+    fields = _index_entry({}, "").keys()
+
+    def entry(row):
+        return (isinstance(row, dict) and row.keys() == fields and filename(row["path"])
+                and isinstance(row["layout_id"], str)
+                and all(v is None or type(v) is (int if k == "template_version" else str)
+                        for k, v in row.items()))
+
+    try:
+        original = index.read_bytes()
+        prior = json.loads(original.decode("utf-8"))
+    except json.JSONDecodeError as exc:
+        # 原登记器允许原样重试来修复坏缓存。仅在已有登记目录、同一记录重试时保留此路径。
+        if retry and lock.exists():
+            return original
+        raise ContractError(f"{index}: 索引损坏，请保留原件并核对登记目录") from exc
+    except (OSError, UnicodeError) as exc:
+        raise ContractError(f"{index}: 不能读取原索引（{exc}）") from exc
+    if (not isinstance(prior, dict) or prior.get("schema_version") != SCHEMA_VERSION
+            or prior.keys() - {"layouts", "schema_version", "unreadable"}
+            or not isinstance(prior.get("layouts"), list) or not all(map(entry, prior["layouts"]))
+            or not isinstance(prior.get("unreadable", []), list)
+            or not all(map(filename, prior.get("unreadable", [])))):
+        raise ContractError(f"{index}: 不能确认为布局索引，请保留原件并换用独立登记目录")
+
+
 def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool, dict]:
     """把布局发布为 ``<registry_dir>/<layout_id>.json`` 并重建 ``index.json``。
 
@@ -723,6 +761,7 @@ def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool,
     registry_dir = Path(registry_dir)
     registry_dir.mkdir(parents=True, exist_ok=True)
     path = registry_dir / f"{layout['layout_id']}.json"
+    _check_registry_files(registry_dir, retry=path.is_file())
     try:
         created = _publish_no_replace(path, _json_bytes(layout))
     except OSError as exc:
@@ -738,6 +777,11 @@ def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool,
                 "条带移动/重贴/重印后请使用新的 installation_id"
             )
     with _registry_lock(registry_dir):
+        damaged = _check_registry_files(registry_dir, retry=not created)
+        if damaged is not None:
+            backup = registry_dir / (INDEX_NAME + ".damaged")
+            if not _publish_no_replace(backup, damaged):
+                raise ContractError(f"{backup} 已存在，请先保留原索引和旧备份，未替换索引")
         index = rebuild_index(registry_dir)
         _atomic_write(registry_dir / INDEX_NAME, _json_bytes(index))
     return path, created, index

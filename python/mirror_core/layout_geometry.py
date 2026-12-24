@@ -4,7 +4,7 @@ from bisect import bisect_right
 import math
 
 from .contracts import ContractError, check_number
-from .layout import resolve_strip_poses, strip_planes
+from .layout import parse_measurement_value, resolve_strip_poses, strip_planes
 from .transforms import Transform
 
 
@@ -55,14 +55,56 @@ def _check_pages(strip, ids, where):
         tags = page.get("tag_ids") if isinstance(page, dict) else None
         if not isinstance(tags, list) or not all(type(tag) is int for tag in tags):
             raise ContractError(f"{where}.pages[{i}].tag_ids 应列出本页编号")
+        page_id = page.get("page_index", i)
+        if type(page_id) is not int or page_id != i:
+            raise ContractError(f"{where}.pages[{i}].page_index 与页序不符")
+        for key, expected in (("top_seam_index", i or None),
+                              ("bottom_seam_index", i + 1 if i + 1 < len(pages) else None)):
+            if key in page and (type(page[key]) is not type(expected) or page[key] != expected):
+                raise ContractError(f"{where}.pages[{i}].{key} 与相邻页不符")
         for tag in tags:
             if tag in printed:
                 raise ContractError(f"{where}.markers 在打印页中重复标记 #{tag}")
-            printed[tag] = page.get("page_index", i)
+            printed[tag] = page_id
     if ids != printed.keys() or any(
-        "page_index" in m and printed[m["tag_id"]] != m["page_index"] for m in strip["markers"]
+        "page_index" in m and (type(m["page_index"]) is not int or printed[m["tag_id"]] != m["page_index"]) for m in strip["markers"]
     ):
         raise ContractError(f"{where}.markers 与打印页 tag_ids 或页号不符，请找回完整模板")
+    if all("center_s_mm" in m for m in strip["markers"]):
+        centers = sorted((check_number(m["center_s_mm"], "center_s_mm", where), m["tag_id"])
+                         for m in strip["markers"])
+        if list(printed) != [tag for _, tag in centers]:
+            raise ContractError(f"{where}.pages 的标记次序与 center_s_mm 不符")
+    return printed
+
+
+def _seams(strip, where, printed=None):
+    """接缝号从 1 开始，页号从 0 开始。按页上的实际编号检查接缝两侧。"""
+    seams = strip.get("seams", [])
+    if not isinstance(seams, list):
+        raise ContractError(f"{where}.seams 必须是数组")
+    found = {}
+    for seam in seams:
+        index = seam.get("seam_index") if isinstance(seam, dict) else None
+        if type(index) is not int or index < 1 or index in found:
+            raise ContractError(f"{where}.seams 的 seam_index 无效或重复")
+        pair = (seam.get("tag_above"), seam.get("tag_below"))
+        pages = seam.get("between_pages", [index - 1, index])
+        if (not all(type(t) is int for t in pair) or pair[0] == pair[1]
+                or pages != [index - 1, index] or not all(type(p) is int for p in pages)):
+            raise ContractError(f"{where}.seams[{index}] 的相邻编号或 between_pages 不符")
+        if printed:
+            above = next((t for t in reversed(printed) if printed[t] < index), None)
+            below = next((t for t in printed if printed[t] >= index), None)
+            if pair != (above, below):
+                raise ContractError(f"{where}.seams[{index}] 的 tag_above、tag_below 与打印页不符")
+        for key in ("s_mm", "nominal_edge_gap_mm"):
+            if key in seam and check_number(seam[key], key, where) < 0:
+                raise ContractError(f"{where}.seams[{index}].{key} 不能为负")
+        found[index] = seam
+    if printed and "seams" in strip and found.keys() != set(range(1, len(strip["pages"]))):
+        raise ContractError(f"{where}.seams 的 seam_index 与页数不符")
+    return found
 
 
 def check_inventory(template, strips, *, nominal=False):
@@ -81,10 +123,18 @@ def check_inventory(template, strips, *, nominal=False):
             ids = _marker_ids(item, where)
             if _marker_ids(actual[sid], f"layout.strips[{sid}]") != ids:
                 raise ContractError(f"layout.strips[{sid}].markers 与模板编号不符，请查找缺失或放错的标记")
-            if "pages" in item:
-                _check_pages(item, ids, where)
-            else:
+            printed = _check_pages(item, ids, where) if "pages" in item else None
+            if not printed:
                 pages = False
+            expected = _seams(item, where, printed)
+            if not nominal and "seams" in actual[sid] and "seams" in item:
+                saved = _seams(actual[sid], f"layout.strips[{sid}]")
+                if saved.keys() != expected.keys():
+                    raise ContractError(f"layout.strips[{sid}].seams 的 seam_index 与模板不符")
+                for i, seam in saved.items():
+                    for key in ("tag_above", "tag_below", "s_mm", "nominal_edge_gap_mm"):
+                        if key in seam and key in expected[i] and seam[key] != expected[i][key]:
+                            raise ContractError(f"layout.strips[{sid}].seams[{i}].{key} 与模板不符")
         if pages:
             source = "printed_pages"
         elif not nominal:
@@ -101,12 +151,8 @@ def check_inventory(template, strips, *, nominal=False):
 
 
 def _measured(value, where, default=None):
-    if value == "unknown":
-        return default
-    meta = value.get("measured") if isinstance(value, dict) else None
-    if not isinstance(meta, dict):
-        raise ContractError(f"{where} 需要测量记录或 unknown")
-    return check_number(meta.get("value"), "value", where)
+    record = parse_measurement_value(value, where)
+    return default if record == "unknown" else record["measured"]["value"]
 
 
 # 角点分量保留到 1 μm。变回局部坐标后，两点相减的舍入误差至多约 1.74 μm。
@@ -144,36 +190,33 @@ def _check_along_strip(strip, ref, local, scale_y):
         if local[a][3][1] - local[b][0][1] < -_TOL:
             raise ContractError(f"{strip['strip_id']} #{a} 与 #{b} 黑边重叠，请核对纵向边长、"
                                 "print_scale.y、接缝和毫米/米单位")
-    # 从顶端沿条带向下。没有实测拼缝时，中心距按打印缩放；有实测拼缝时，直接核对两条黑边。
-    if not ref or scale_y is None or not all("center_s_mm" in m for m in ref["markers"]):
-        return
-    gaps = {}
-    seams = strip.get("seams", [])
-    if not isinstance(seams, list):
-        raise ContractError("layout.strips.seams 必须是数组")
-    for seam in seams:
-        if not isinstance(seam, dict):
-            raise ContractError("layout.strips.seams 需要接缝对象")
+    # 拼缝是两条相邻黑边的直接测距，不依赖标称中心距或纵向打印比例。
+    adjacent = set(zip(ordered, ordered[1:]))
+    gaps = set()
+    for index, seam in _seams(strip, f"layout.strips[{strip['strip_id']}]").items():
+        pair = seam["tag_above"], seam["tag_below"]
+        if pair not in adjacent:
+            raise ContractError(f"{strip['strip_id']} 接缝 {index} 的相邻编号与角点顺序不符")
         gap = _measured(seam.get("edge_gap_m", "unknown"), "edge_gap_m")
         if gap is not None:
-            pair = (seam.get("tag_above"), seam.get("tag_below"))
-            if any(type(tag) is not int or tag not in local for tag in pair) or pair in gaps:
-                raise ContractError("layout.strips.seams 的相邻编号不符")
-            gaps[pair] = gap
+            a, b = pair
+            if gap < 0 or pair in gaps or abs(local[a][3][1] - local[b][0][1] - gap) > _TOL:
+                raise ContractError(f"{strip['strip_id']} 接缝 {index} 的 edge_gap_m 与 corners_layout_m 不符")
+            gaps.add(pair)
+    if not ref or not all("center_s_mm" in m for m in ref["markers"]):
+        return
     centers = sorted((check_number(m["center_s_mm"], "center_s_mm", "template"), m["tag_id"])
                      for m in ref["markers"])
+    if ordered != [tag for _, tag in centers]:
+        raise ContractError(f"{strip['strip_id']} 的 corners_layout_m 与模板标记顺序不符")
+    if scale_y is None:
+        return
     previous, last_s, last_y = None, 0.0, 0.0
     for s, tag in centers:
-        points = local[tag]
-        y = sum(p[1] for p in points) / 4
-        gap = gaps.pop((previous, tag), None)
-        error = ((last_y - y) - (s - last_s) * scale_y / 1000 if gap is None else
-                 (local[previous][3][1] - points[0][1]) - gap)
-        if abs(error) > _TOL:
+        y = sum(p[1] for p in local[tag]) / 4
+        if (previous, tag) not in gaps and abs((last_y - y) - (s - last_s) * scale_y / 1000) > _TOL:
             raise ContractError(f"{strip['strip_id']} #{tag}: corners_layout_m 与条带位置、print_scale.y 或接缝不符")
         previous, last_s, last_y = tag, s, y
-    if gaps:
-        raise ContractError("layout.strips.seams 的边距未对应相邻标记")
 
 
 def _check_between_strips(strips, poses):
@@ -231,16 +274,23 @@ def _check_resolved_tilt(tilt, pair):
 
 def _check_relations(doc, reference, poses, readings):
     """按登记时的同一规则复算，无需由已舍入的角点反推相对旋转。"""
+    resolved = doc.get("strip_relations", {})
+    raw = readings.get("strip_relations")
+    if not isinstance(resolved, dict) or (raw is not None and not isinstance(raw, dict)):
+        raise ContractError("layout.json: strip_relations 应为条带关系对象")
+    plane = resolved.get("coplanar_assumption", "unknown")
+    if plane != "unknown":
+        if type(plane) is not bool:
+            raise ContractError("layout.json: coplanar_assumption 应为布尔值或 unknown")
+        if len(poses) == 2 and plane != strip_planes(*poses.values())[1]:
+            raise ContractError("layout.json: coplanar_assumption 与两条 T_L_S 的实际平面不符")
+
     if not reference or len(reference) != len(poses) or len(poses) > 2:
         return
     template = doc["template"]
     order = sorted(reference, key=lambda k: check_number(reference[k].get("x_center_layout_mm"),
                                                         "x_center_layout_mm", "template"))
     strips = {s["strip_id"]: s for s in doc["strips"]}
-    resolved = doc.get("strip_relations", {})
-    raw = readings.get("strip_relations")
-    if not isinstance(resolved, dict) or (raw is not None and not isinstance(raw, dict)):
-        raise ContractError("layout.json: strip_relations 应为条带关系对象")
 
     if len(order) == 2:
         left, right = (poses[sid].translation_m for sid in order)
@@ -284,6 +334,19 @@ def _check_relations(doc, reference, poses, readings):
             raise ContractError(f"layout.json: strip_relations.{key} 与位姿或原测量不符")
 
 
+def _check_thickness(mirror, measurement):
+    known = "glass_thickness" in mirror
+    value = mirror.get("glass_thickness", "unknown")
+    if value != "unknown":
+        check_number(value, "glass_thickness", "mirror_reference", minimum=0)
+    if "glass_thickness" in measurement:
+        original = _measured(measurement["glass_thickness"], "measurement.glass_thickness", "unknown")
+        if original != "unknown":
+            check_number(original, "glass_thickness", "measurement", minimum=0)
+        if known and value != original:
+            raise ContractError("mirror_reference.glass_thickness 与 measurement.glass_thickness 不符")
+
+
 def _print_scales(measurement):
     record = measurement.get("print_scale", {})
     if not isinstance(record, dict):
@@ -317,6 +380,7 @@ def check_recorded_size(marker, where, nominal=None):
     meta = {} if record == "unknown" else record.get("measured") if isinstance(record, dict) else None
     if not isinstance(meta, dict):
         raise ContractError(f"{where} 需要 measured 或 unknown")
+    parse_measurement_value(record, where)
     corners = marker["corners_layout_m"]
     detailed = "horizontal" in meta or "vertical" in meta
     lengths, measured, all_edges = [], [], []
@@ -327,6 +391,7 @@ def check_recorded_size(marker, where, nominal=None):
         if detailed:
             if not isinstance(detail, dict):
                 raise ContractError(f"{where}: {axis} 必须是分轴测量或标称回退记录")
+            parse_measurement_value({"measured": detail}, f"{where}.{axis}")
             values[axis] = check_number(detail.get("value"), f"{axis}.value", where, minimum=0)
             if "source" in detail:
                 if detail["source"] != f"nominal tag_side_mm × print_scale.{dim}（非实测）":
@@ -401,6 +466,7 @@ def check_layout_geometry(doc):
     measurement = doc.get("measurement", {})
     if not isinstance(measurement, dict):
         raise ContractError("layout.json: measurement 必须是测量记录对象")
+    _check_thickness(doc["mirror_reference"], measurement)
     scales = _print_scales(measurement)
     nominal = _nominal_sides(template, scales)
     poses = {}

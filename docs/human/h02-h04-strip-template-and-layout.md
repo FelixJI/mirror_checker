@@ -198,7 +198,9 @@ python -m mirror_cli register --template out/bench_A/template.json --measurement
 - **索引是派生缓存**：`index.json` 在锁内由目录内的记录文件重建并原子写入。若记录文件集合与
   索引不一致（例如进程在发布记录后、刷新索引前被中断），`load_registry` 直接按记录文件返回
   结果而不写回；索引损坏则报错，`load_registry(refresh=True)` 重建；无法解析的记录列入
-  `unreadable` 而不被删除。
+  `unreadable` 而不被删除。同一安装用相同内容重试时，如果登记目录中的索引 JSON 已经截断，
+  先把损坏内容另存为 `index.json.damaged`，再重建索引。已有同名备份、索引含陌生字段或类型不符时，
+  保留原件，先将整个目录复制到别处核对。
 - **并发/中断安全**：索引刷新由操作系统在常驻的 `index.lock` 上加锁串行化（Windows
   `msvcrt.locking`、POSIX `fcntl.flock`）。锁文件是 0 字节、始终存在、**不按时间清理**：锁随持锁
   进程结束由系统自动释放，因此既没有“陈旧锁”也没有误删活锁的风险；同进程内另一线程/句柄同样

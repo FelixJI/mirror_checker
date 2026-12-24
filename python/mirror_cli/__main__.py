@@ -86,17 +86,6 @@ def _guard_registry(args, layout):
     index = folder / records.INDEX_NAME
     lock = folder / records.LOCK_NAME
     _check_output_paths((args.template, args.measurement), (index, lock, folder / (layout["layout_id"] + ".json")))
-    # 登记器只会替换派生索引。确认目录未被另一项工作用于存放同名资料。
-    if index.is_symlink() or lock.is_symlink() or (lock.exists() and (not lock.is_file() or lock.stat().st_size)):
-        raise ContractError(f"{folder}: index.json 或 index.lock 不是普通登记文件，请保留原件并换目录")
-    if index.exists():
-        prior = records.load_json_document(index, str(index))
-        if (not isinstance(prior, dict) or not isinstance(prior.get("layouts"), list)
-                or prior.get("schema_version") != layout["schema_version"]
-                or set(prior) - {"layouts", "schema_version", "unreadable"}
-                or not all(isinstance(row, dict) and "layout_id" in row and "path" in row for row in prior["layouts"])):
-            raise ContractError(f"{index}: 不能确认为布局索引，请保留原件并换用独立登记目录")
-
 
 def _cmd_layout_register(args: argparse.Namespace) -> int:
     from mirror_core import layout as records
