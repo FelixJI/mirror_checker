@@ -9,11 +9,16 @@ from .transforms import Transform
 
 def rigid_pose(mapping, where):
     transform = Transform.from_mapping(mapping, where)
-    # inverse() 用转置求逆。长度、正交和右手性都成立才是这里需要的刚体旋转。
+    # 旋转矩阵各分量保留 6 位小数时，舍入矩阵 E 的 Frobenius 范数至多为
+    # 3 × 0.5e-6。故 ||RRᵀ - I|| ≤ 2||E|| + ||E||²。另查行列式的符号以排除反射。
     a, b, c = transform.rotation
     cross = (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
-    if (not all(abs(math.hypot(*row) - 1) <= 1e-6 for row in transform.rotation)
-            or abs(sum(x*y for x, y in zip(a, b))) > 1e-6 or math.dist(cross, c) > 1e-6):
+    determinant = sum(x*y for x, y in zip(cross, c))
+    error = math.hypot(*(sum(x*y for x, y in zip(row, other)) - (i == j)
+                         for i, row in enumerate(transform.rotation)
+                         for j, other in enumerate(transform.rotation)))
+    rounding = 1.5e-6
+    if not (determinant > 0 and error <= 2 * rounding + rounding**2):
         raise ContractError(f"{where}.rotation 必须是右手正交旋转，请核对轴向、行列顺序与缩放")
     return transform
 
@@ -110,9 +115,17 @@ _TOL = 2e-6
 def _local_corners(strip, pose):
     local = {}
     inverse = pose.inverse()
+
+    # 输入旋转也可能经过舍入。用原变换的残差再校正一次转置近似，
+    # 防止误差随条带长度累积；不放宽角点容差。
+    def to_local(point):
+        estimate = inverse.apply_point(point)
+        residual = tuple(x - y for x, y in zip(point, pose.apply_point(estimate)))
+        return tuple(x + d for x, d in zip(estimate, inverse.apply_vector(residual)))
+
     for marker in strip["markers"]:
         tag = marker["tag_id"]
-        points = [inverse.apply_point(p) for p in marker["corners_layout_m"]]
+        points = [to_local(p) for p in marker["corners_layout_m"]]
         a, b, c, d = points
         if (any(abs(p[2]) > _TOL for p in points)
                 or any(abs(l[0] + r[0]) > _TOL or abs(l[1] - r[1]) > _TOL for l, r in ((a, b), (d, c)))
@@ -170,7 +183,9 @@ def _check_resolved_tilt(tilt, pair):
     _, _, actual = resolve_strip_poses(observed, {}, {}, [])
     target = actual["relative_tilt"]
     angle = check_number(tilt.get("angle_rad"), "angle_rad", "relative_tilt")
-    rotation = rigid_pose({**pair[0]["T_L_S"], "rotation": tilt["rotation"]}, "relative_tilt").rotation
+    # R_right · R_left^T 已包含两次舍入。核对维度、有限性和重算值，
+    # 不把派生矩阵的舍入误差当作原始位姿的误差。
+    rotation = Transform.from_mapping({**pair[0]["T_L_S"], "rotation": tilt["rotation"]}, "relative_tilt").rotation
     if (abs(angle - target["angle_rad"]) > 1e-8
             or any(math.dist(a, b) > 1e-8 for a, b in zip(rotation, target["rotation"]))):
         raise ContractError("layout.json: relative_tilt 与两条 T_L_S 不符")

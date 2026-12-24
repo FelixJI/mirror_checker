@@ -198,7 +198,8 @@ $measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' |
   `--distance` 给出所选坐标系的 z 坐标，单位为米。相机朝向该系的负 z 方向。
   自定义姿态用 `--path path.json`，根对象的 `stations` 数组逐站记录 `station_id`、`frame` 和
   完整的 `T`（C → L 或 C → M，按行的右手正交旋转与米制平移）。相机系 C 为 x 右、y 下、z 沿光轴向前。
-  M 系站位通过布局的 `T_M_L` 换算，须先核对镜面参考。过长路径请分段检查。
+  M 系站位通过布局的 `T_M_L` 换算，须先核对镜面参考。变换必须为右手正交旋转。
+  保留原始精度，手工传递旋转矩阵建议至少保留六位小数，不要把显示时取整的角度或矩阵用于复算。过长路径请分段检查。
 
 ### 先读当前路径，再看候选
 

@@ -330,6 +330,55 @@ class PathPlanningTests(unittest.TestCase):
         self.assertEqual(report["layout_evidence"]["inventory_source"], "listed_markers")
         self.assertIn("仅按输入所列", "\n".join(vis.summarize_lines(report)))
 
+    def test_rounded_pose_still_checks_the_composed_rotation_and_far_end(self):
+        # 同一次绕 z 轴 1°、各分量保留 6 位。R·R^T 的偏差会大于任一输入的偏差。
+        z = [[.999848, -.017452, 0], [.017452, .999848, 0], [0, 0, 1]]
+        # 三轴姿态保留 6 位时，转置反投影的位置误差还随离顶端的距离累积。
+        tilted = [[.999513, .000974, .031196], [.000974, .998051, -.062392], [-.031196, .062392, .997564]]
+        for name, matrix, count in (("bench_A", z, 2), ("channel_B", tilted, 1)):
+            with self.subTest(template=name):
+                template = targets.build_template(name)
+                data = self._record()
+                data["template"] = targets.template_reference(template)
+                data["strip_relations"] = {}
+                for strip, x in zip(data["strips"][:count], (-.1, .1)):
+                    transform = Transform.from_pose("S_" + strip["strip_id"].upper(), "L", matrix, (x, 0, 0))
+                    strip["pose"] = {"T_L_S": transform.to_mapping()}
+                doc = layout.build_layout(template, data)
+                report = self.sweep(.8, y=-.21 if count == 2 else -.57, arrangement=self.nominal_layout(doc))
+                if count == 2:
+                    self.assertEqual(report["summary"]["ok"], 5)
+                    doc["strip_relations"]["relative_tilt"]["rotation"][1][1] -= 1e-5
+                    with self.assertRaisesRegex(ContractError, "relative_tilt"):
+                        self.nominal_layout(doc)
+                else:
+                    self.assertAlmostEqual(report["summary"]["worst_min_tag_px"], 55.30764, places=4)
+                    for p in doc["strips"][0]["markers"][-1]["corners_layout_m"]:
+                        p[0] += .00001
+                    with self.assertRaisesRegex(ContractError, "T_L_S"):
+                        self.nominal_layout(doc)
+
+    def test_six_decimal_rotations_keep_both_pose_and_custom_station_usable(self):
+        # 绕 (1, 1, 0) 旋转 2°，独立舍入到 6 位小数。
+        r = [[.999695, .000305, .024678], [.000305, .999695, -.024678], [-.024678, .024678, .999391]]
+        pose = Transform.from_pose("S_LEFT", "L", r, (-.1, 0, 0))
+        data = self._record()
+        data["strip_relations"] = {}
+        data["strips"][0]["pose"] = {"T_L_S": pose.to_mapping()}
+        with self.subTest(path="layout"):
+            doc = self.nominal_layout(layout.build_layout(self.template, data))
+            self.assertEqual(self.sweep(.8, arrangement=doc)["summary"]["ok"], 5)
+        st = vis.facing_transform("C", "L", 0, -.21, .8).to_mapping()
+        st["rotation"] = [[x, -y, -z] for x, y, z in r]
+        with self.subTest(path="station"):
+            report = vis.evaluate_path(self.nominal, self.camera, [{"T": st}])
+            self.assertEqual(report["summary"]["ok"], 1)
+        for delta in (.00001, -.00001):
+            changed = copy.deepcopy(st)
+            changed["rotation"][0][0] += delta
+            with self.assertRaisesRegex(ContractError, "rotation"):
+                vis.evaluate_path(self.nominal, self.camera, [{"T": changed}])
+
     def test_invalid_rotation_and_identity_collisions_cannot_look_like_success(self):
         stations = vis.raster_stations(0, .1, .1, -.21, .8)
         for value in (-1, 2):
