@@ -112,6 +112,76 @@ class SessionPackageTest {
         assertTrue(pkg.manifestFileCount > 0)
     }
 
+    @Test
+    fun `会话和已登记的元数据都拒绝非 JSON 字面值与未转义控制符`() {
+        val entries = readEntries(fixtureFile())
+        fun extra(path: String, value: String): ByteArray {
+            val source = entries.getValue(path).decodeToString()
+            return source.replaceFirst("{", "{\"extra\":[$value],").encodeToByteArray()
+        }
+        for (invalid in listOf("UNKNOWN", "True", "01", "+1", "-.2", "1.", "3e-", "NaN", "\"a\tb\"", "\"a\u0000b\"")) {
+            rewritten(mapOf("session.json" to extra("session.json", invalid)), fixManifest = false) { file ->
+                val error = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+                assertTrue(error.message, error.message!!.contains("session.json"))
+            }
+        }
+        // 同步更新既有文件登记，以验证即便文件字节与清单一致也要检查正文。
+        rejects(mapOf("experiment.json" to extra("experiment.json", "3e-")), "experiment.json", "JSON")
+    }
+
+    @Test
+    fun `会话头及坐标说明必须是非空字符串`() {
+        fun reject(session: ByteArray, key: String) {
+            rewritten(mapOf("session.json" to session), fixManifest = false) { file ->
+                val error = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+                assertTrue(error.message, error.message!!.contains(key))
+            }
+        }
+        for (key in listOf("session_id", "created_utc", "provenance", "transfer_status")) {
+            reject(editSessionJson { JsonObject(it - key) }, key)
+        }
+        for (bad in listOf(null, JsonPrimitive("ms"), JsonPrimitive(1))) {
+            reject(editSessionJson { session ->
+                val units = session.getValue("units") as JsonObject
+                withObject(session, "units", if (bad == null) JsonObject(units - "time") else withObject(units, "time", bad))
+            }, "time")
+        }
+        for (key in listOf("image_coordinates", "screen_coordinates", "mirror_frame")) {
+            for (bad in listOf(JsonPrimitive(""), JsonPrimitive(0), JsonPrimitive(false))) {
+                reject(editSessionJson { session ->
+                    val conv = session.getValue("coordinate_conventions") as JsonObject
+                    withObject(session, "coordinate_conventions", withObject(conv, key, bad))
+                }, key)
+            }
+        }
+    }
+
+    @Test
+    fun `元数据同样限制容器深度并给出超限位置`() {
+        val original = readEntries(fixtureFile()).getValue("experiment.json").decodeToString()
+        val extra = "{\"nested\":".repeat(64) + "null" + "}".repeat(64)
+        val changed = original.replaceFirst("{", "{\"extra\":$extra,")
+        rejects(mapOf("experiment.json" to changed.encodeToByteArray()), "experiment.json", "嵌套", "64")
+    }
+
+    @Test
+    fun `旧清单可以省略配方编号，显式登记时必须为与正文相同的非空白字符串`() {
+        fun changed(value: JsonPrimitive?): ByteArray = editSessionJson { session ->
+            val ref = session.getValue("recipe") as JsonObject
+            val recipe = if (value == null) JsonObject(ref - "recipe_id") else withObject(ref, "recipe_id", value)
+            withObject(session, "recipe", recipe)
+        }
+        rewritten(mapOf("session.json" to changed(null)), fixManifest = false) { file ->
+            assertEquals(18, SessionPackage.open(file).totalFrames)
+        }
+        for (bad in listOf(JsonPrimitive(" "), JsonPrimitive("unrelated"), JsonPrimitive(false))) {
+            rewritten(mapOf("session.json" to changed(bad)), fixManifest = false) { file ->
+                val error = assertThrows(ContractException::class.java) { SessionPackage.open(file) }
+                assertTrue(error.message, error.message!!.contains("recipe_id"))
+            }
+        }
+    }
+
     private val attemptDir = "patches/P0001/attempts/A001"
     private val attemptPath = "$attemptDir/attempt.json"
 

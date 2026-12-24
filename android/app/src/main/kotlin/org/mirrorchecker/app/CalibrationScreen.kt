@@ -45,7 +45,6 @@ import org.mirrorchecker.probe.CalibrationProfileArchive
 import org.mirrorchecker.probe.CalibrationProfileStore
 import org.mirrorchecker.probe.CaptureNotes
 import org.mirrorchecker.probe.ControlClassifier
-import org.mirrorchecker.probe.DiagnosticSessionStore
 import org.mirrorchecker.probe.MeasuredScreenSize
 import org.mirrorchecker.probe.ProbeReport
 import org.mirrorchecker.probe.calibrationCaptureNotes
@@ -74,11 +73,8 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
     var cameras by remember { mutableStateOf<List<CaptureSelection>>(emptyList()) }
     var listing by remember { mutableStateOf(CalibrationProfileStore.Listing(emptyList(), emptyList())) }
     var selected by remember { mutableStateOf<CalibrationProfile?>(null) }
-    var completed by remember { mutableStateOf<List<DiagnosticSessionStore.Completed>>(emptyList()) }
-    var sessionHashes by remember { mutableStateOf<Map<String, String?>>(emptyMap()) }
+    val history = rememberSessionHistory(activity)
     var message by remember { mutableStateOf<String?>(null) }
-    var exporting by remember { mutableStateOf(false) }
-    var exportId by rememberSaveable { mutableStateOf<String?>(null) }
     var capture by remember { mutableStateOf<CalibrationCapture?>(null) }
     // 「确认同一实物设备」动作：选用 preliminary 档案后，点按开始采集先弹出证据核对，确认后才进入采集。
     var pendingCamera by remember { mutableStateOf<CaptureSelection?>(null) }
@@ -118,23 +114,6 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
         }
     }
 
-    fun refreshSessions() {
-        scope.launch {
-            try {
-                val loaded = withContext(Dispatchers.IO) {
-                    val list = sessions.completed()
-                    list.map { it.id to sessions.configHashOf(it) }.toMap() to list
-                }
-                sessionHashes = loaded.first
-                completed = loaded.second
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                message = "读取本地会话失败：${error.message}"
-            }
-        }
-    }
-
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         granted = it
         if (!it) message = "未授予相机权限：仍可导入与管理档案。"
@@ -142,32 +121,9 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch { importProfile(activity, profiles, uri) { result -> message = result; refreshProfiles() } }
     }
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        val id = exportId
-        exportId = null
-        if (uri != null && id != null) {
-            exporting = true
-            scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        val session = sessions.completed().single { it.id == id }
-                        exportSession(activity, sessions, session, uri)
-                    }
-                    message = "会话 ZIP 已保存。"
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    message = "导出失败：${error.message}。设备上的完整会话仍可用。"
-                } finally {
-                    exporting = false
-                }
-            }
-        }
-    }
 
     LaunchedEffect(Unit) {
         refreshProfiles()
-        refreshSessions()
     }
     LaunchedEffect(granted) {
         if (granted) {
@@ -189,8 +145,7 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
             sameDeviceConfirmed = active.profile != null,
         ) { result, status ->
             if (result != null) {
-                completed = listOf(result) + completed.filterNot { it.id == result.id }
-                refreshSessions()
+                history.refresh()
                 runLabel = ""
                 purpose = null
                 poseLabel = ""
@@ -248,7 +203,7 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
         )
     }
 
-    BackHandler(enabled = !exporting, onBack = onExit)
+    BackHandler { if (!history.busy) onExit() }
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -260,7 +215,7 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
                     "应用不在端上解算，绑定档案的会话仍为 diagnostic，不自动获得定量资格。",
                 style = MaterialTheme.typography.bodySmall,
             )
-            OutlinedButton(onClick = onExit, enabled = !exporting) { Text("返回探测") }
+            OutlinedButton(onClick = onExit, enabled = !history.busy) { Text("返回探测") }
         }
         message?.let { item { Text(it) } }
 
@@ -268,7 +223,7 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
         item {
             Text("离线档案", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) }) {
+                Button(enabled = !history.busy, onClick = { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) }) {
                     Text("导入档案 ZIP")
                 }
                 OutlinedButton(onClick = { refreshProfiles() }) { Text("刷新") }
@@ -278,15 +233,13 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
             }
             listing.problems.forEach { Text("问题：$it", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
-        items(listing.profiles, key = { it.calibrationId }) { profile ->
-            val latestHash = completed.firstOrNull()?.let { sessionHashes[it.id] }
+        items(listing.profiles, key = { "profile-${it.calibrationId}" }) { profile ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(profile.calibrationId, style = MaterialTheme.typography.titleMedium)
                     Text("条目：${profile.summary()} · 配置 ${profile.shortHash()}", style = MaterialTheme.typography.bodySmall)
                     Text(
-                        if (latestHash == null) "尚无已完成会话可对照；配置在开始采集时核对。"
-                        else profile.matchMessage(latestHash) + "（对照最近会话 ${completed.first().createdUtc}）",
+                        history.comparison(profile),
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Text(
@@ -366,7 +319,7 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Button(
                         onClick = { if (selected != null) pendingCamera = camera else beginCapture(camera, null) },
-                        enabled = readyToCapture && !exporting && exportId == null,
+                        enabled = readyToCapture && !history.busy,
                     ) {
                         val tag = selected?.let { " · 绑定 ${it.calibrationId}" } ?: " · 不绑定档案"
                         Text("前摄 ${camera.camera.cameraId} · ${camera.stream.size.widthPx} × ${camera.stream.size.heightPx}$tag · 开始采集")
@@ -379,29 +332,7 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
             }
         }
 
-        // ---------------- 已完成会话回显
-        item { Text("已完成的本地采集", style = MaterialTheme.typography.titleMedium) }
-        if (completed.isEmpty()) item { Text("暂无完成的采集组。") }
-        items(completed, key = { it.id }) { session ->
-            val hash = sessionHashes[session.id]
-            val matches = listing.profiles.filter { it.matches(hash) }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(session.createdUtc, style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    "配置 ${hash?.take(12) ?: "不可读"} · 标定：${session.calibrationId ?: "无（诊断）"} · " +
-                        (if (matches.isEmpty()) "无匹配档案" else "匹配档案 ${matches.joinToString { it.calibrationId }}"),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                session.bindingNote?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                OutlinedButton(
-                    onClick = {
-                        exportId = session.id
-                        export.launch(session.fileName)
-                    },
-                    enabled = !exporting && exportId == null,
-                ) { Text("导出 ZIP") }
-            }
-        }
+        sessionHistory(history, listing.profiles)
     }
 }
 

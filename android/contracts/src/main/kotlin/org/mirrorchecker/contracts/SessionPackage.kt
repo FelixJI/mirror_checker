@@ -6,7 +6,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.zip.ZipInputStream
 
@@ -30,20 +29,73 @@ class SessionPackage private constructor(
     val captureStatus: String = session.requireString("capture_status", Contracts.SESSION_MANIFEST_NAME)
     val manifestFileCount: Int = session.requireArray("files", Contracts.SESSION_MANIFEST_NAME).size
 
+    /** 由 session.json 中的 files 解析而来。ZIP 读包与本地分阶段读取使用同一份校验约定。 */
+    class RegisteredFile internal constructor(val path: String, val size: Int, private val sha256: String) {
+        fun verify(data: ByteArray) {
+            if (data.size != size) {
+                throw ContractException("$path: 文件大小与清单不一致（清单 $size 字节，实际 ${data.size} 字节）")
+            }
+            if (JsonUtil.sha256Hex(data) != sha256) {
+                throw ContractException("$path: 文件 SHA-256 与清单不一致")
+            }
+        }
+    }
+
+    /** 元数据通过契约核对。原帧路径、登记大小已检查，原帧内容仍需在导出时逐个核对。 */
+    class Metadata internal constructor(
+        val files: Collection<RegisteredFile>,
+        val experiment: JsonObject,
+        val recipeId: String,
+        val calibrationId: String?,
+        val deviceConfigHash: String,
+        val singleAttemptId: String?,
+        val attemptCount: Int,
+        val totalFrames: Int,
+    )
+
     companion object {
         private const val RECOVERY = "请保留原包，重新导出同次记录。若源记录仍冲突，请新建尝试整组重采，不要拼帧。"
         private val pathSegment = Regex("[A-Za-z0-9._-]+")
+        // 1.0 清单的 patches/attempts 和正文的 frames 等结构只需数层。保留扩展余量，
+        // 在建树前限制容器深度，以免解析、比较清单和导出时递归耗尽线程栈。
+        private const val MAX_JSON_DEPTH = 64
+        private const val TOKEN_BOUNDARIES = " \t\r\n{}[]:,\""
+        private val jsonLiteral = Regex("""true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
 
         fun open(file: File): SessionPackage {
             val entries = readZipEntries(file)
             val sessionBytes = entries[Contracts.SESSION_MANIFEST_NAME]
                 ?: throw ContractException("$file: 会话缺少 ${Contracts.SESSION_MANIFEST_NAME}")
-            val session = parseJson(sessionBytes, Contracts.SESSION_MANIFEST_NAME)
-            val result = validate(session, entries, file)
+            val session = parseSessionManifest(sessionBytes)
+            validateHeader(session)
+            val files = parseManifest(session)
+            validateArchive(files, entries)
+            val result = validate(session, Contents(files) { entries.getValue(it.path) })
             return SessionPackage(file, session, result.attemptCount, result.totalFrames)
         }
 
-        private class ValidationResult(val attemptCount: Int, val totalFrames: Int)
+        /**
+         * 本地目录只按需读取有引用的元数据，原帧用清单中的路径和字节数比对。
+         * [read] 按调用方的本地空间和大小限制提供内容，校验通过的字节可直接用于本次导出。
+         */
+        fun validateMetadata(session: JsonObject, read: (RegisteredFile) -> ByteArray): Metadata {
+            validateHeader(session)
+            return validate(session, Contents(parseManifest(session)) { file -> read(file).also(file::verify) })
+        }
+
+        private class Contents(
+            val files: Map<String, RegisteredFile>,
+            private val read: (RegisteredFile) -> ByteArray,
+        ) {
+            private val metadata = mutableMapOf<String, JsonObject>()
+
+            fun json(path: String): JsonObject = metadata.getOrPut(path) {
+                val file = files[path] ?: throw ContractException("$path: 契约要求的文件不在包内")
+                parseJson(read(file), path)
+            }
+        }
+
+        private class ValidationResult(val attemptCount: Int, val totalFrames: Int, val singleAttemptId: String?)
 
         private fun readZipEntries(file: File): Map<String, ByteArray> {
             val entries = LinkedHashMap<String, ByteArray>()
@@ -62,9 +114,45 @@ class SessionPackage private constructor(
             return entries
         }
 
+        /** ZIP 与本地目录的 session.json 都走与关联元数据相同的严格 JSON 入口。 */
+        fun parseSessionManifest(data: ByteArray): JsonObject = parseJson(data, Contracts.SESSION_MANIFEST_NAME)
+
+        // kotlinx 的树解析会保留未加引号的任意字面值，并接受字符串中的原始控制符。
+        // 扫描时仅统计字符串外的容器。结构和转义仍由原解析器处理，数字不转成浮点数。
+        private fun checkJsonTokens(text: String) {
+            var depth = 0
+            var quoted = false
+            var escaped = false
+            var i = 0
+            while (i < text.length) {
+                val ch = text[i++]
+                when {
+                    quoted && ch < ' ' -> throw IllegalArgumentException("字符串中有未转义的控制符")
+                    escaped -> escaped = false
+                    quoted && ch == '\\' -> escaped = true
+                    ch == '"' -> quoted = !quoted
+                    !quoted && (ch == '{' || ch == '[') -> {
+                        depth++
+                        require(depth <= MAX_JSON_DEPTH) { "位置 ${i - 1} 的 JSON 嵌套超过 $MAX_JSON_DEPTH 层上限" }
+                    }
+                    !quoted && (ch == '}' || ch == ']') -> {
+                        require(depth > 0) { "位置 ${i - 1} 的 JSON 容器结束符多余" }
+                        depth--
+                    }
+                    !quoted && ch !in TOKEN_BOUNDARIES -> {
+                        val start = i - 1
+                        while (i < text.length && text[i] !in TOKEN_BOUNDARIES) i++
+                        require(jsonLiteral.matches(text.substring(start, i))) { "位置 $start 的 JSON 字面值无效" }
+                    }
+                }
+            }
+        }
+
         private fun parseJson(data: ByteArray, where: String): JsonObject {
             val element = try {
-                Json.parseToJsonElement(data.decodeToString())
+                val text = data.decodeToString(throwOnInvalidSequence = true)
+                checkJsonTokens(text)
+                Json.parseToJsonElement(text)
             } catch (exc: Exception) {
                 throw ContractException("$where: JSON 解析失败（${exc.message}）")
             }
@@ -72,27 +160,18 @@ class SessionPackage private constructor(
                 ?: throw ContractException("$where: 根节点必须是对象")
         }
 
-        private fun requireEntry(entries: Map<String, ByteArray>, path: String): ByteArray =
-            entries[path] ?: throw ContractException("$path: 契约要求的文件不在包内")
-
-        // ------------------------------------------------------------------
-        // 校验（与 python/mirror_core/session.py 相同的顺序与规则）
-        // ------------------------------------------------------------------
-
-        private fun validate(session: JsonObject, entries: Map<String, ByteArray>, file: File): ValidationResult {
-            validateHeader(session)
-            validateManifest(session, entries)
+        private fun validate(session: JsonObject, entries: Contents): Metadata {
             val device = validateDevice(session, entries)
             val recipe = validateRecipe(session, entries, device)
             val calibrationId = validateCalibration(session, entries, device)
             validateLayout(session, entries)
-            validateExperiment(entries)
+            val experiment = validateExperiment(entries)
 
             val stream = device.requireObject("camera", Contracts.DEVICE_PATH)
                 .requireObject("stream", "device.json: camera")
             val streamW = stream.requirePositiveInt("width_px", "device.json: camera.stream")
             val streamH = stream.requirePositiveInt("height_px", "device.json: camera.stream")
-            return try {
+            val result = try {
                 validatePatches(
                     session, entries, recipe, calibrationId, device,
                     streamW, streamH,
@@ -100,6 +179,11 @@ class SessionPackage private constructor(
             } catch (error: ContractException) {
                 throw ContractException("${error.message}。$RECOVERY").apply { initCause(error) }
             }
+            return Metadata(
+                entries.files.values, experiment, recipe.requireString("recipe_id", Contracts.RECIPE_PATH),
+                calibrationId, device.requireString("device_config_hash", Contracts.DEVICE_PATH),
+                result.singleAttemptId, result.attemptCount, result.totalFrames,
+            )
         }
 
         private fun captureStatus(obj: JsonObject, where: String): String =
@@ -113,38 +197,42 @@ class SessionPackage private constructor(
                     "$where: package_kind 不被支持（本契约只描述 ${Contracts.PACKAGE_KIND_CAPTURE_SESSION}）"
                 )
             }
-            Contracts.checkEnum(session["provenance"]?.jsonPrimitive?.contentOrNull, Contracts.PROVENANCES, "provenance", where)
+            session.requireString("session_id", where)
+            session.requireString("created_utc", where)
+            Contracts.checkEnum(session.requireString("provenance", where), Contracts.PROVENANCES, "provenance", where)
             captureStatus(session, where)
-            Contracts.checkEnum(session["transfer_status"]?.jsonPrimitive?.contentOrNull, Contracts.TRANSFER_STATUSES, "transfer_status", where)
+            Contracts.checkEnum(session.requireString("transfer_status", where), Contracts.TRANSFER_STATUSES, "transfer_status", where)
 
             if (session.containsKey("support_status")) {
                 Contracts.checkEnum(
-                    (session["support_status"] as? JsonPrimitive)?.contentOrNull,
+                    session.requireString("support_status", where),
                     setOf("diagnostic"), "support_status", where,
                 )
             }
             val units = session.requireObject("units", where)
-            if (units["length"]?.jsonPrimitive?.contentOrNull != Contracts.UNIT_LENGTH) {
+            if (units["length"] != JsonPrimitive(Contracts.UNIT_LENGTH)) {
                 throw ContractException(
                     "$where: units.length: 未知长度单位 ${units["length"]}（契约只允许 '${Contracts.UNIT_LENGTH}'，米）"
                 )
             }
-            if (units["angle"]?.jsonPrimitive?.contentOrNull != Contracts.UNIT_ANGLE) {
+            if (units["angle"] != JsonPrimitive(Contracts.UNIT_ANGLE)) {
                 throw ContractException(
                     "$where: units.angle: 未知角度单位 ${units["angle"]}（契约只允许 '${Contracts.UNIT_ANGLE}'，弧度）"
                 )
             }
 
+            if (units["time"] != JsonPrimitive("s")) {
+                throw ContractException("$where: units.time: 时间单位必须是 's'（秒）")
+            }
             val conv = session.requireObject("coordinate_conventions", where)
-            if (conv["transform"]?.jsonPrimitive?.contentOrNull != Contracts.TRANSFORM_CONVENTION) {
+            if (conv["transform"] != JsonPrimitive(Contracts.TRANSFORM_CONVENTION)) {
                 throw ContractException(
                     "$where: coordinate_conventions.transform: 变换方向约定错误，必须声明为 '${Contracts.TRANSFORM_CONVENTION}'" +
                         "（from_frame 坐标变换到 to_frame）"
                 )
             }
             for (key in listOf("image_coordinates", "screen_coordinates", "mirror_frame")) {
-                conv[key]?.jsonPrimitive?.contentOrNull
-                    ?: throw ContractException("$where: coordinate_conventions.$key 必须是非空字符串说明")
+                conv.requireString(key, "$where: coordinate_conventions")
             }
         }
 
@@ -159,10 +247,10 @@ class SessionPackage private constructor(
             return value
         }
 
-        private fun validateManifest(session: JsonObject, entries: Map<String, ByteArray>) {
+        private fun parseManifest(session: JsonObject): Map<String, RegisteredFile> {
             val where = "${Contracts.SESSION_MANIFEST_NAME}: files"
             val files = session.requireArray("files", Contracts.SESSION_MANIFEST_NAME)
-            val manifest = LinkedHashMap<String, JsonObject>()
+            val manifest = LinkedHashMap<String, RegisteredFile>()
             files.forEachIndexed { i, element ->
                 val entryWhere = "$where[$i]"
                 val entry = element as? JsonObject
@@ -181,10 +269,15 @@ class SessionPackage private constructor(
                 if (!Contracts.isSha256(sha)) {
                     throw ContractException("$entryWhere: sha256 必须是 64 位小写十六进制 SHA-256 字符串")
                 }
-                entry.requireInt("size_bytes", entryWhere)
-                manifest[path] = entry
+                val size = entry.requireInt("size_bytes", entryWhere)
+                if (size < 0) throw ContractException("$entryWhere: size_bytes 不能为负")
+                manifest[path] = RegisteredFile(path, size, sha)
             }
+            return manifest
+        }
 
+        private fun validateArchive(manifest: Map<String, RegisteredFile>, entries: Map<String, ByteArray>) {
+            val where = "${Contracts.SESSION_MANIFEST_NAME}: files"
             val zipNames = entries.keys - Contracts.SESSION_MANIFEST_NAME
             val missing = (manifest.keys - zipNames).sorted()
             if (missing.isNotEmpty()) {
@@ -195,25 +288,15 @@ class SessionPackage private constructor(
                 throw ContractException("$where: 包内存在未登记文件: ${extra.take(3)}")
             }
 
-            for ((path, entry) in manifest) {
-                val data = entries.getValue(path)
-                val size = entry.requireInt("size_bytes", path)
-                if (data.size != size) {
-                    throw ContractException("$path: 文件大小与清单不一致（清单 $size 字节，实际 ${data.size} 字节）")
-                }
-                val actual = JsonUtil.sha256Hex(data)
-                if (actual != entry.requireString("sha256", path)) {
-                    throw ContractException("$path: 文件 SHA-256 与清单不一致")
-                }
-            }
+            for ((path, entry) in manifest) entry.verify(entries.getValue(path))
         }
 
-        private fun validateDevice(session: JsonObject, entries: Map<String, ByteArray>): JsonObject {
+        private fun validateDevice(session: JsonObject, entries: Contents): JsonObject {
             val ref = session.requireObject("device", Contracts.SESSION_MANIFEST_NAME)
             if (ref.requireString("path", "session.json: device") != Contracts.DEVICE_PATH) {
                 throw ContractException("${Contracts.SESSION_MANIFEST_NAME}: device.path 必须是 '${Contracts.DEVICE_PATH}'")
             }
-            val device = parseJson(requireEntry(entries, Contracts.DEVICE_PATH), Contracts.DEVICE_PATH)
+            val device = entries.json(Contracts.DEVICE_PATH)
             Contracts.checkSchemaVersion(device, Contracts.DEVICE_PATH)
             device.requireString("device_id", Contracts.DEVICE_PATH)
 
@@ -268,16 +351,21 @@ class SessionPackage private constructor(
 
         private fun validateRecipe(
             session: JsonObject,
-            entries: Map<String, ByteArray>,
+            entries: Contents,
             device: JsonObject,
         ): JsonObject {
             val ref = session.requireObject("recipe", Contracts.SESSION_MANIFEST_NAME)
             if (ref.requireString("path", "session.json: recipe") != Contracts.RECIPE_PATH) {
                 throw ContractException("${Contracts.SESSION_MANIFEST_NAME}: recipe.path 必须是 '${Contracts.RECIPE_PATH}'")
             }
-            val recipe = parseJson(requireEntry(entries, Contracts.RECIPE_PATH), Contracts.RECIPE_PATH)
+            val recipe = entries.json(Contracts.RECIPE_PATH)
             Contracts.checkSchemaVersion(recipe, Contracts.RECIPE_PATH)
-            recipe.requireString("recipe_id", Contracts.RECIPE_PATH)
+            val recipeId = recipe.requireString("recipe_id", Contracts.RECIPE_PATH)
+            if (recipeId.isBlank()) throw ContractException("${Contracts.RECIPE_PATH}: recipe_id 不能全为空白")
+            // 旧清单可能不含 recipe_id。只要键存在，就必须明确登记正文中的同一编号。
+            if ("recipe_id" in ref && ref.requireString("recipe_id", "session.json: recipe") != recipeId) {
+                throw ContractException("session.json: recipe.recipe_id 与 ${Contracts.RECIPE_PATH} 的 recipe_id 不一致")
+            }
 
             val registered = recipe.requireString("recipe_hash", Contracts.RECIPE_PATH)
             if (!Contracts.isSha256(registered)) {
@@ -362,7 +450,7 @@ class SessionPackage private constructor(
 
         private fun validateCalibration(
             session: JsonObject,
-            entries: Map<String, ByteArray>,
+            entries: Contents,
             device: JsonObject,
         ): String? {
             val ref = session["calibration"] as? JsonObject
@@ -378,7 +466,7 @@ class SessionPackage private constructor(
             if (ref.requireString("path", "session.json: calibration") != Contracts.CALIBRATION_INDEX_PATH) {
                 throw ContractException("${Contracts.SESSION_MANIFEST_NAME}: calibration.path 必须是 '${Contracts.CALIBRATION_INDEX_PATH}'")
             }
-            val index = parseJson(requireEntry(entries, Contracts.CALIBRATION_INDEX_PATH), Contracts.CALIBRATION_INDEX_PATH)
+            val index = entries.json(Contracts.CALIBRATION_INDEX_PATH)
             Contracts.checkSchemaVersion(index, Contracts.CALIBRATION_INDEX_PATH)
             val calibrationId = index.requireString("calibration_id", Contracts.CALIBRATION_INDEX_PATH)
             val items = index.requireArray("items", Contracts.CALIBRATION_INDEX_PATH)
@@ -388,10 +476,10 @@ class SessionPackage private constructor(
                     ?: throw ContractException("$itemWhere: 必须是对象")
                 val file = requireSegment(item, "file", itemWhere)
                 val itemPath = "calibration/$file"
-                if (itemPath !in entries) {
+                if (itemPath !in entries.files) {
                     throw ContractException("$itemWhere: 标定条目文件 $itemPath 不在包内")
                 }
-                parseJson(entries.getValue(itemPath), itemPath)
+                entries.json(itemPath)
             }
             val conditions = index.requireObject("applicable_conditions", Contracts.CALIBRATION_INDEX_PATH)
             if (conditions.requireString("device_config_hash", Contracts.CALIBRATION_INDEX_PATH) !=
@@ -404,17 +492,17 @@ class SessionPackage private constructor(
             return calibrationId
         }
 
-        private fun validateLayout(session: JsonObject, entries: Map<String, ByteArray>) {
+        private fun validateLayout(session: JsonObject, entries: Contents) {
             val ref = session.requireObject("layout", Contracts.SESSION_MANIFEST_NAME)
             if (ref["present"] == JsonPrimitive(false)) {
                 if (session["support_status"] != JsonPrimitive("diagnostic") || ref.size != 1 ||
-                    Contracts.LAYOUT_PATH in entries
+                    Contracts.LAYOUT_PATH in entries.files
                 ) {
                     throw ContractException("session.json: 仅诊断会话可声明 layout.present=false 并省略 layout.json")
                 }
                 return
             }
-            val layout = parseJson(requireEntry(entries, Contracts.LAYOUT_PATH), Contracts.LAYOUT_PATH)
+            val layout = entries.json(Contracts.LAYOUT_PATH)
             Contracts.checkSchemaVersion(layout, Contracts.LAYOUT_PATH)
             if ((ref.containsKey("present") && ref["present"] != JsonPrimitive(true)) ||
                 ref["path"] != JsonPrimitive(Contracts.LAYOUT_PATH) ||
@@ -457,15 +545,16 @@ class SessionPackage private constructor(
             Transform.fromMapping(mirrorRef["T_M_L"], "${Contracts.LAYOUT_PATH}: mirror_reference.T_M_L")
         }
 
-        private fun validateExperiment(entries: Map<String, ByteArray>) {
-            val experiment = parseJson(requireEntry(entries, Contracts.EXPERIMENT_PATH), Contracts.EXPERIMENT_PATH)
+        private fun validateExperiment(entries: Contents): JsonObject {
+            val experiment = entries.json(Contracts.EXPERIMENT_PATH)
             Contracts.checkSchemaVersion(experiment, Contracts.EXPERIMENT_PATH)
             experiment.requireArray("entries", Contracts.EXPERIMENT_PATH)
+            return experiment
         }
 
         private fun validatePatches(
             session: JsonObject,
-            entries: Map<String, ByteArray>,
+            entries: Contents,
             recipe: JsonObject,
             calibrationId: String?,
             device: JsonObject,
@@ -483,6 +572,7 @@ class SessionPackage private constructor(
             }
             val referenced = HashSet<String>()
             var attemptCount = 0
+            var singleAttemptId: String? = null
             var totalFrames = 0
             for ((p, element) in patches.withIndex()) {
                 val patchWhere = "${Contracts.SESSION_MANIFEST_NAME}: patches[$p]"
@@ -506,7 +596,7 @@ class SessionPackage private constructor(
                         throw ContractException("$attWhere: 重复登记尝试 $ajPath")
                     }
                     val indexedStatus = captureStatus(attRef, attWhere)
-                    val attempt = parseJson(requireEntry(entries, ajPath), ajPath)
+                    val attempt = entries.json(ajPath)
                     val status = captureStatus(attempt, ajPath)
                     if (complete && status != "complete") {
                         throw ContractException(
@@ -523,20 +613,21 @@ class SessionPackage private constructor(
                         recipeHash, calibrationId, deviceHash, cycle, repeats, streamW, streamH,
                         diagnostic = session["support_status"] == JsonPrimitive("diagnostic"),
                     )
+                    singleAttemptId = if (attemptCount == 0) attemptId else null
                     attemptCount++
                 }
             }
-            val orphan = entries.keys.firstOrNull { it.startsWith("patches/") && it !in referenced }
+            val orphan = entries.files.keys.firstOrNull { it.startsWith("patches/") && it !in referenced }
             if (orphan != null) {
                 throw ContractException("$orphan: patches/ 下的文件未被任何已登记尝试引用")
             }
-            return ValidationResult(attemptCount, totalFrames)
+            return ValidationResult(attemptCount, totalFrames, singleAttemptId)
         }
 
         private fun validateAttempt(
             attempt: JsonObject,
             ajPath: String,
-            entries: Map<String, ByteArray>,
+            entries: Contents,
             referenced: MutableSet<String>,
             patchId: String,
             attemptId: String,
@@ -631,11 +722,11 @@ class SessionPackage private constructor(
                 if (!referenced.add(framePath)) {
                     throw ContractException("$frameWhere: file=$file 重复引用同一原始帧文件")
                 }
-                val data = entries[framePath]
+                val frameFile = entries.files[framePath]
                     ?: throw ContractException("$frameWhere: 帧文件 $framePath 不在包内（缺帧）")
                 val pixels = w.toLong() * h
-                if (format == "raw8" && data.size.toLong() != pixels) {
-                    throw ContractException("$framePath: raw8 帧数据字节数 ${data.size} 与 ${w}x${h}=$pixels 不一致")
+                if (format == "raw8" && frameFile.size.toLong() != pixels) {
+                    throw ContractException("$framePath: raw8 帧数据字节数 ${frameFile.size} 与 ${w}x${h}=$pixels 不一致")
                 }
                 val timestamp = Contracts.checkNsTimestamp(frame["sensor_timestamp_ns"], "sensor_timestamp_ns", frameWhere)
                 if (previousTimestamp != null && !isLater(timestamp, previousTimestamp)) {
@@ -659,7 +750,7 @@ class SessionPackage private constructor(
             }
             val obsPath = "$baseDir/observations.json"
             referenced.add(obsPath)
-            validateObservations(parseJson(requireEntry(entries, obsPath), obsPath), obsPath)
+            validateObservations(entries.json(obsPath), obsPath)
             return frames.size
         }
 
