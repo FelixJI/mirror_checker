@@ -57,6 +57,7 @@ from pathlib import Path
 from statistics import fmean, median, pstdev
 from typing import Any
 
+from .calibration_items import INDEX_NAME, ITEM_STATUSES, validate_items
 from .contracts import (
     PROVENANCES,
     SCHEMA_VERSION,
@@ -66,13 +67,13 @@ from .contracts import (
     check_positive_int,
     check_schema_version,
     check_sha256,
+    json_object,
 )
 from .layout import load_json_document, parse_measurement_value
 from .session import SessionPackage
 from .transforms import Transform
 
 MEASUREMENT_WHERE = "measurement.json"
-INDEX_NAME = "index.json"
 
 KIND_CAMERA_INTRINSICS = "camera_intrinsics"
 KIND_SCREEN_EXTRINSICS = "screen_extrinsics"
@@ -88,7 +89,6 @@ ANALYZED_FILES = {
     "display_exposure_timing": "display_exposure_timing.json",
 }
 ALL_KINDS = tuple(GEOMETRY_FILES) + tuple(ANALYZED_FILES)
-ITEM_STATUSES = ("synthetic", "preliminary", "validated")
 #: 拟合响应曲线 γ 所需的最少灰阶数；诊断 APK 的黑/白/128 只有 3 级，不够。
 MIN_GAMMA_LEVELS = 6
 MIN_ROI_SIDE_PX = 8
@@ -336,7 +336,7 @@ def _gamma_conditions(package: SessionPackage, frames: list[dict]) -> tuple[dict
         result = frame.get("capture_result")
         if not isinstance(result, dict):
             return None, "部分灰阶帧缺少 CaptureResult"
-        exposure = _ns(frame.get("exposure_time_ns"))
+        exposure = _ns(frame.get("exposure_time_ns"), f"灰阶帧 {frame['frame_index']}.exposure_time_ns")
         iso = result.get("sensitivity_iso", result.get("sensor_sensitivity_iso"))
         if exposure is None or exposure <= 0 or type(iso) is not int or iso <= 0:
             return None, "部分灰阶帧缺少实际曝光或 ISO"
@@ -463,19 +463,22 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
     }
 
 
-def _ns(value: Any) -> int | None:
+def _ns(value: Any, where: str) -> int | None:
     if value is None:
         return None
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
-        raise ContractError(f"时间戳或时长必须为十进制纳秒字符串，实际 {value!r}")
-    return int(value)
+        raise ContractError(f"{where}: 时间戳或时长必须为十进制纳秒字符串")
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ContractError(f"{where}: 纳秒值超出本机标定计算范围。请核对采集时钟和单位，保留原包并重新导出。") from exc
 
 
 def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
     """汇总逐帧曝光与时间戳证据，明示时钟域限制；不以回调时刻证明稳定窗口。"""
     recipe = package.recipe
     wait = recipe.get("wait_strategy") if isinstance(recipe.get("wait_strategy"), dict) else {}
-    min_gap_ns = _ns(wait.get("min_gap_ns"))
+    min_gap_ns = _ns(wait.get("min_gap_ns"), "recipe.json: wait_strategy.min_gap_ns")
     confirmed = timing_input["clock_domain_relation_verified"]
     verified = confirmed and all(
         frame.get("timestamp_source") == "REALTIME" for attempt in package.attempts for frame in attempt["frames"]
@@ -489,7 +492,9 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
         frames = attempt["frames"]
         records, timestamps, waits = [], [], []
         for frame in frames:
-            ts, exposure = _ns(frame.get("sensor_timestamp_ns")), _ns(frame.get("exposure_time_ns"))
+            where = f"{attempt['_path']}: frames[{frame['frame_index']}]"
+            ts = _ns(frame.get("sensor_timestamp_ns"), f"{where}.sensor_timestamp_ns")
+            exposure = _ns(frame.get("exposure_time_ns"), f"{where}.exposure_time_ns")
             source = frame.get("timestamp_source")
             all_sources.add(str(source))
             timestamps.append(ts)
@@ -497,7 +502,8 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
                 exposures_known = False
             else:
                 exposures.append(exposure)
-            post, submit = _ns(frame.get("surface_buffer_post_elapsed_realtime_ns")), _ns(frame.get("request_submit_elapsed_realtime_ns"))
+            post = _ns(frame.get("surface_buffer_post_elapsed_realtime_ns"), f"{where}.surface_buffer_post_elapsed_realtime_ns")
+            submit = _ns(frame.get("request_submit_elapsed_realtime_ns"), f"{where}.request_submit_elapsed_realtime_ns")
             wait_ns = submit - post if post is not None and submit is not None else None
             if wait_ns is not None:
                 waits.append(wait_ns)
@@ -507,7 +513,7 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
                 after = ts >= submit
                 after_submit.append(after)
             result = frame.get("capture_result")
-            duration = _ns(result.get("frame_duration_ns")) if isinstance(result, dict) else None
+            duration = _ns(result.get("frame_duration_ns"), f"{where}.capture_result.frame_duration_ns") if isinstance(result, dict) else None
             records.append(
                 {
                     "frame_index": frame["frame_index"],
@@ -523,13 +529,19 @@ def analyze_timing(package: SessionPackage, timing_input: dict) -> dict:
             frames_total += 1
         sources = sorted({str(f["timestamp_source"]) for f in frames})
         intervals = [b - a for a, b in zip(timestamps, timestamps[1:])] if len(sources) == 1 else []
+        try:
+            interval_stats = {"min": min(intervals), "max": max(intervals), "median": median(intervals)} if intervals else None
+        except OverflowError as exc:
+            raise ContractError(
+                f"{attempt['_path']}: sensor_timestamp_ns 帧间隔超出标定计算范围。请核对采集时钟和单位，保留原包并重新导出。"
+            ) from exc
         attempts_out.append(
             {
                 "attempt": f"{attempt['_patch_id']}/{attempt['attempt_id']}",
                 "capture_status": attempt.get("capture_status"),
                 "n_frames": len(frames),
                 "timestamp_sources": sources,
-                "frame_interval_ns": {"min": min(intervals), "max": max(intervals), "median": median(intervals)} if intervals else None,
+                "frame_interval_ns": interval_stats,
                 "callback_wait_ns": {"min": min(waits), "max": max(waits)} if waits else None,
                 "frames": records,
             }
@@ -787,6 +799,7 @@ def build_profile(
     package: SessionPackage, measurement: dict, geometry: dict[str, bytes] | None = None, *, roi_override: dict | None = None
 ) -> tuple[dict, dict[str, bytes]]:
     """从已验证会话包与实测输入生成标定档：返回 ``(index, files)``，几何条目原样转发。"""
+    package.check_provenance()
     measurement = parse_measurement(measurement)
     if measurement["provenance"] != package.provenance:
         raise ContractError(
@@ -804,8 +817,10 @@ def build_profile(
         previous_timestamp = -1
         for frame in attempt["frames"]:
             path = frame["file"]
-            timestamp = int(frame["sensor_timestamp_ns"])
             where = f"{attempt['_path']}: frames[{frame['frame_index']}]"
+            timestamp = _ns(frame.get("sensor_timestamp_ns"), f"{where}.sensor_timestamp_ns")
+            if timestamp is None:
+                raise ContractError(f"{where}: 标定帧缺少 sensor_timestamp_ns")
             if path in paths:
                 raise ContractError(f"{where}: 标定帧重复引用原始文件 {path!r}")
             if timestamp <= previous_timestamp:
@@ -1175,16 +1190,6 @@ def geometry_summary(data: bytes) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _json_object(data: bytes, where: str) -> dict:
-    try:
-        doc = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ContractError(f"{where}: JSON 解析失败（{exc}）") from exc
-    if not isinstance(doc, dict):
-        raise ContractError(f"{where}: 根节点必须是对象")
-    return doc
-
-
 def write_profile_zip(path: str | Path, index: dict, files: dict[str, bytes]) -> Path:
     """写出自包含标定 ZIP（平铺 index.json + 条目；无目录条目，同输入字节级可复现）。
 
@@ -1307,15 +1312,12 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
     entries = read_archive(path)
     if INDEX_NAME not in entries:
         raise ContractError(f"{where}: 缺少 {INDEX_NAME}")
-    index = _json_object(entries[INDEX_NAME], f"{where}/{INDEX_NAME}")
+    index = json_object(entries[INDEX_NAME], f"{where}/{INDEX_NAME}")
     iw = f"{where}/{INDEX_NAME}"
     check_schema_version(index.get("schema_version"), iw)
-    provenance = check_enum(index.get("provenance"), PROVENANCES, "provenance", iw)
+    check_enum(index.get("provenance"), PROVENANCES, "provenance", iw)
     check_identifier(index.get("calibration_id"), "calibration_id", iw)
     _text(index.get("created_utc"), iw, "created_utc")
-    items = index.get("items")
-    if not isinstance(items, list) or not items:
-        raise ContractError(f"{iw}: items 必须是非空数组")
     conditions = index.get("applicable_conditions")
     if not isinstance(conditions, dict):
         raise ContractError(f"{iw}: applicable_conditions 必须是对象")
@@ -1333,37 +1335,7 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
         raise ContractError(f"{iw}: missing_kinds 必须是字符串数组")
     if conditions.get("notes") is not None and not isinstance(conditions["notes"], str):
         raise ContractError(f"{iw}: notes 必须是字符串")
-    statuses: dict[str, str] = {}
-    listed: set[str] = set()
-    for i, item in enumerate(items):
-        if not isinstance(item, dict):
-            raise ContractError(f"{iw}: items[{i}] 必须是对象")
-        item_where = f"{iw}: items[{i}]"
-        kind, status, file_name = item.get("kind"), item.get("status"), item.get("file")
-        if not isinstance(kind, str) or not kind:
-            raise ContractError(f"{item_where}: kind 必须是非空字符串")
-        if kind in statuses:
-            raise ContractError(f"{item_where}: kind={kind!r} 重复")
-        check_enum(status, ITEM_STATUSES, "status", item_where)
-        if (provenance == "synthetic") != (status == "synthetic"):
-            raise ContractError(f"{item_where}: status={status!r} 与 provenance={provenance!r} 不一致")
-        if not isinstance(file_name, str) or not SAFE_FILE.fullmatch(file_name):
-            raise ContractError(f"{item_where}: file={file_name!r} 必须是根目录下的安全文件名（不含路径分隔或 ..）")
-        if file_name == INDEX_NAME or file_name in listed:
-            raise ContractError(f"{item_where}: 条目文件名重复或与 {INDEX_NAME} 冲突：{file_name}")
-        if file_name not in entries:
-            raise ContractError(f"{item_where}: 条目文件 {file_name} 不在 ZIP 内")
-        listed.add(file_name)
-        statuses[kind] = status
-        body = _json_object(entries[file_name], f"{where}/{file_name}")
-        bindings = {"kind": kind, "status": status, "provenance": provenance, "device_config_hash": bound,
-                    "calibration_id": index["calibration_id"], "schema_version": index["schema_version"]}
-        for key, expected in bindings.items():
-            if key in body and body[key] != expected:
-                raise ContractError(f"{where}/{file_name}: {key}={body[key]!r} 与索引登记的 {expected!r} 不一致（档案损坏）")
-    extra = sorted(set(entries) - listed - {INDEX_NAME})
-    if extra:
-        raise ContractError(f"{where}: ZIP 内存在未登记条目 {extra}（每个文件都必须列在 index.items 中）")
+    statuses = validate_items(index, entries, where)
     return {"index": index, "entries": entries, "statuses": statuses}
 
 
@@ -1385,7 +1357,7 @@ def _fmt(value: Any, spec: str = ".4g") -> str:
 
 def _item_lines(item: dict, data: bytes) -> list[str]:
     kind = item["kind"]
-    doc = _json_object(data, item["file"])
+    doc = json_object(data, item["file"])
     if kind == "gray_response" and "roi" in doc and "distinct_levels" in doc:
         g = doc.get("gamma_fit")
         fit = f"γ={g['gamma']:.3f}（rms {g['rms_residual_y']:.2f} Y）" if g is not None else "γ 未拟合（详见条目原因）"

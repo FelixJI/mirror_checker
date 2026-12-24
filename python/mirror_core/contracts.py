@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 #: 当前契约版本。主版本不一致即拒绝解析；次版本向后兼容。
@@ -95,6 +96,31 @@ class ContractError(ValueError):
     消息格式约定为 ``<位置>: <说明>``，位置是包内文件路径（可含字段路径），
     例如 ``patches/P0001/attempts/A001/attempt.json: frames[3]: ...``。
     """
+
+
+def json_object(data: bytes, where: str) -> dict:
+    """会话和标定档案的 UTF-8 对象。标准 JSON 不接受 NaN 或 Infinity。"""
+    def invalid_constant(token):
+        raise ValueError(token)
+
+    try:
+        doc = json.loads(data.decode("utf-8"), parse_constant=invalid_constant)
+    except json.JSONDecodeError as exc:
+        raise ContractError(f"{where}: JSON 解析失败（第 {exc.lineno} 行，第 {exc.colno} 列）") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ContractError(f"{where}: JSON 解析失败，请核对 UTF-8 编码、数字和嵌套层数") from exc
+    if not isinstance(doc, dict):
+        raise ContractError(f"{where}: 根节点必须是对象")
+    # 与安卓读取会话清单和关联文件的上限一致，不能在一端接受另一端无法安全重开的嵌套。
+    def check_depth(container, depth):
+        if depth > 64:
+            raise ContractError(f"{where}: JSON 对象或数组嵌套超过 64 层上限")
+        for value in container.values() if isinstance(container, dict) else container:
+            if isinstance(value, (dict, list)):
+                check_depth(value, depth + 1)
+
+    check_depth(doc, 1)
+    return doc
 
 
 def check_schema_version(value: object, where: str) -> str:

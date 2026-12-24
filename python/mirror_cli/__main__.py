@@ -120,6 +120,10 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     print(f"  schema_version: {summary['schema_version']}")
     print(f"  会话 ID: {summary['session_id']}")
     print(f"  来源: {summary['provenance']}")
+    recipe = package.session["recipe"].get("recipe_id", "旧清单未登记编号")
+    calibration = repr(package.calibration_id) if package.calibration_id is not None else "未绑定"
+    print(f"  配方: {recipe!r} / 标定: {calibration}")
+    print(f"  device_config_hash: {package.device['device_config_hash']}")
     if summary.get("support_status") == "diagnostic":
         print("  支持状态: diagnostic（诊断原始数据）")
     print(f"  采集状态: {summary['capture_status']} / 传输状态: {summary['transfer_status']}")
@@ -128,6 +132,13 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         f"，帧合计 {summary['frames']}"
     )
     print(f"  清单文件: {summary['manifest_files']} 个，SHA-256 与大小全部一致")
+    print("  仅核对包内记录。不能证明实物来源、画面质量或镜面定量资格。")
+    if package.capture_status != "complete":
+        print("  会话未完成，不能标定。请等待保存或找回同次完整记录。")
+    elif package.provenance == "synthetic":
+        print("  合成样本仅供回归，请勿将档案用于真机。")
+    else:
+        print("  请核对同一台设备与配置，按 H03 检查原帧的亮暗、混帧和稳定性。")
     return 0
 
 

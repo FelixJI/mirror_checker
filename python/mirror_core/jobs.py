@@ -13,6 +13,7 @@ import tempfile
 import uuid
 import zipfile
 from contextlib import closing
+from functools import cached_property
 
 from .canonical import canonical_json_bytes, canonical_sha256, sha256_hex
 from .comparison import archived_report, check_report_paths, compare_reports, report_summary
@@ -91,13 +92,17 @@ def report_zip(report):
 
 class Jobs:
     def __init__(self, directory):
-        directory = Path(directory)
-        directory.mkdir(parents=True, exist_ok=True)
-        self.db = directory / "jobs.sqlite"
+        self.directory = Path(directory)
         self.commit = subprocess.check_output(
             ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
         self.lock = sha256_hex((ROOT / "python/requirements-lock.txt").read_bytes())
-        with closing(sqlite3.connect(self.db)) as db, db:
+
+    @cached_property
+    def db(self) -> Path:
+        # 首次提交先核对输入。错误包不创建空输出目录，历史查询与恢复仍按需打开任务库。
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / "jobs.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS sources (digest TEXT PRIMARY KEY, data BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -105,6 +110,7 @@ class Jobs:
                     status TEXT, error TEXT, report BLOB, result BLOB
                 );
             """)
+        return path
 
     def submit(self, data, eye=1.0, target=1.0):
         if not all(math.isfinite(x) and 0.01 <= x <= 100 for x in (eye, target)):

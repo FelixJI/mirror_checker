@@ -154,11 +154,25 @@ def _rewrite_full(data: bytes, changes: dict[str, bytes | None], *, session_patc
 
 
 def device_provenance(data: bytes) -> bytes:
-    """把会话顶层 provenance 改为 device（模拟真机诊断包的来源字段）。"""
-    return _rewrite_full(data, {}, session_patch=lambda s: s.update(provenance="device"))
+    """用纯合成帧模拟设备格式的无档诊断包。单改顶层来源另有拒绝测试。"""
+    entries = read_entries(data)
+    device = json.loads(entries["device.json"])
+    recipe = json.loads(entries["recipe.json"])
+    attempt = json.loads(entries[f"{BASE_DIR}/attempt.json"])
+    device["provenance"] = "device"
+    recipe.update(provenance="device", applicable_calibration_id=None)
+    recipe["recipe_hash"] = hash_object_excluding(recipe, "recipe_hash")
+    attempt.update(calibration_id=None, recipe_hash=recipe["recipe_hash"])
 
+    def patch(session):
+        session.update(provenance="device", support_status="diagnostic", layout={"present": False},
+                       calibration={"present": False, "calibration_id": None})
+        session["recipe"]["recipe_hash"] = recipe["recipe_hash"]
 
-"""按几何工具（calibration_geometry.solve_geometry）的真实输出结构手工构造条目，供失败路径测试。"""
+    changes = {name: None for name in entries if name.startswith("calibration/")}
+    changes.update({"device.json": _dumps(device), "recipe.json": _dumps(recipe),
+                    f"{BASE_DIR}/attempt.json": _dumps(attempt), "layout.json": None})
+    return _rewrite_full(data, changes, session_patch=patch)
 
 
 def geometry_bytes(kind, *, provenance="synthetic", status="synthetic", device_hash=None, image_size=None, width_m=0.2, height_m=0.135, **extra) -> bytes:
@@ -540,6 +554,28 @@ class FailurePathTests(TempCase):
         with self.assertRaises(ContractError) as ctx:
             cal.build_profile(package, measurement if measurement is not None else measurement_doc(), **kw)
         return str(ctx.exception)
+
+    def test_top_level_origin_cannot_relabel_synthetic_capture(self):
+        data = _rewrite_full(fixture_bytes(), {}, session_patch=lambda s: s.update(provenance="device"))
+        with self.assertRaisesRegex(ContractError, "device.json.*provenance.*重新导出"):
+            SessionPackage.open(_write(data, self.tmp / "mixed.zip"))
+        package = SessionPackage.open(FIXTURE)
+        package.session["provenance"] = "device"
+        with self.assertRaisesRegex(ContractError, "provenance"):
+            cal.build_profile(package, measurement_doc("device"))
+
+    def test_extreme_sensor_time_is_ordered_but_not_silently_truncated_for_calibration(self):
+        data = gray_session([0, 128, 255])
+        name = f"{BASE_DIR}/attempt.json"
+        attempt = json.loads(read_entries(data)[name])
+        for i, frame in enumerate(attempt["frames"]):
+            frame["sensor_timestamp_ns"] = str(i + 1) + "0" * 5000
+        source = _rewrite_full(data, {name: _dumps(attempt)})
+        package = SessionPackage.open(_write(source, self.tmp / "source.zip"))
+        self.assertEqual(package.attempts[0]["frames"][2]["sensor_timestamp_ns"], "3" + "0" * 5000)
+        with self.assertRaisesRegex(ContractError, "attempt.json.*sensor_timestamp_ns.*重新导出") as error:
+            cal.build_profile(package, measurement_doc())
+        self.assertNotIn("set_int_max_str_digits", str(error.exception))
 
     def test_provenance_isolation(self):
         message = self.build_expect(fixture_bytes(), measurement_doc("device"))

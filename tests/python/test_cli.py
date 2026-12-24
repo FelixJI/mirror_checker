@@ -37,6 +37,11 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("契约校验通过", result.stdout)
         self.assertIn("synthetic", result.stdout)
+        manifest = json.loads(read_entries(fixture_bytes())["session.json"])
+        self.assertIn("device_config_hash: " + manifest["device"]["config_hash"], result.stdout)
+        self.assertIn(manifest["recipe"]["recipe_id"], result.stdout)
+        self.assertIn(manifest["calibration"]["calibration_id"], result.stdout)
+        self.assertIn("合成样本仅供回归", result.stdout)
 
     def test_validate_corrupt_package_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
