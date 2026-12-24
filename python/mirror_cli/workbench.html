@@ -144,6 +144,8 @@ const kinds = {simulation:'模拟推断',inspection_only:'仅检查',unavailable
 const modes = {sample:'开始模拟回放',upload:'导入并检查',archive:'用此包重算'};
 const [initialJob,initialBase] = location.hash.slice(1).split('/');
 let jobs=[], active, baseline, mode='sample', ready=false, busy=false, timer, selection=0, revision=0, listRequest=0, shown='';
+let pendingArchive=false;
+const validId = value => /^[0-9a-f]{32}$/.test(value);
 const selected = id => jobs.find(j=>j.job_id===id);
 const short = id => id.slice(0,8);
 const sourceName = r => r.source.station_id || r.source.session_id?.trim() || '任务 '+short(r.job_id);
@@ -223,8 +225,10 @@ function setMode(next) {
     $(key+'Panel').hidden=key!==mode;
   }
   $('error').textContent='';
-  if (mode==='archive') {
-    const p=selected(active).parameters;
+  const j=selected(active);
+  pendingArchive=mode==='archive' && !j;
+  if (mode==='archive' && j) {
+    const p=j.parameters;
     $('eye').value=p.eye_distance_m;
     $('target').value=p.target_distance_m;
   }
@@ -284,9 +288,14 @@ function render() {
   const id=j.job_id;
   const heading=add(panel,'div','','line');
   add(heading,'h2',kind(j)+' · '+short(id));
+  const baseReady=selected(baseline)?.status==='succeeded';
   if (baseline) {
     button(heading,'取消基准 '+short(baseline),()=>pin(null));
-    if (baseline===id) add(panel,'p','已设为基准。可改距离后用此包重算，或从本地任务中选择另一条记录。','focus');
+    if (!baseReady) {
+      add(panel,'p','基准未完成或不在当前任务库中，暂不比较。请核对启动目录并刷新列表，或取消基准后重新选择。','note');
+    } else if (baseline===id) {
+      add(panel,'p','已设为基准。可改距离后用此包重算，或从本地任务中选择另一条记录。','focus');
+    }
   } else if (j.status==='succeeded') {
     button(heading,'设为对照基准',()=>pin(id),'');
   }
@@ -298,7 +307,7 @@ function render() {
     return;
   }
   const loading=add(panel,'p','正在核对任务与报告…');
-  const comparing=baseline && baseline!==id;
+  const comparing=baseReady && baseline!==id;
   readJSON(comparing?'/compare/'+baseline+'/'+id:'/'+id+'/report.json').then(data=>{
     if (revision!==turn) return;
     loading.remove();
@@ -335,16 +344,18 @@ async function refresh(options={}) {
   if (ticket!==listRequest) return;
   jobs=list;
   if (options.initial) {
-    if (initialBase && selected(initialBase)?.status==='succeeded') baseline=initialBase;
-    if (initialJob && !selected(initialJob)) {
-      if (/^[0-9a-f]{32}$/.test(initialJob)) active=initialJob;
-      else fail(Error('地址中的任务编号无效，请从历史重新选择。'));
-    } else if (jobs.length) {
+    if (initialJob && !validId(initialJob)) {
+      fail(Error('地址中的任务编号无效，请从历史重新选择。'));
+    } else if (initialJob || jobs.length) {
+      // 目录可能暂时不对。保留有效的地址，不能把找不到的历史原包切成默认示例。
+      if (initialJob && validId(initialBase)) baseline=initialBase;
       choose(initialJob || jobs[0].job_id);
-      if (initialBase && !baseline) fail(Error('基准记录不可用，请重新选择。'));
+      if (initialBase && !baseline) fail(Error('地址中的基准编号无效，请重新选择。'));
     }
   } else if (options.submitted && options.turn===selection && selected(options.submitted)) {
     choose(options.submitted);
+  } else if (pendingArchive && selected(active)) {
+    setMode('archive');
   }
   render();
   if (jobs.some(j=>['queued','running'].includes(j.status))) {

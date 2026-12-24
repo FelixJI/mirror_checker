@@ -2,7 +2,10 @@
 from contextlib import closing
 import json
 import math
+from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -14,6 +17,13 @@ from mirror_cli.workbench import Handler, Workbench
 from mirror_core.jobs import Jobs, example, pack
 
 from .util import fixture_bytes, read_entries, rewrite
+
+
+class WorkbenchStateTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "页面交互测试需要 Node.js")
+    def test_restore_original_and_baseline_after_switching_directory(self):
+        script = Path(__file__).resolve().parents[1] / "workbench_restore.cjs"
+        subprocess.run(["node", str(script)], check=True, timeout=15)
 
 
 class ComparisonTest(unittest.TestCase):
