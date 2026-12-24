@@ -41,7 +41,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             return self._reply(Path(__file__).with_name("workbench.html").read_bytes(), "text/html; charset=utf-8")
         if self.path == "/jobs":
-            return self._reply(jobs.list())
+            return self._reply(jobs.list(summaries=True))
+        if self.path.startswith("/compare/"):
+            match = re.fullmatch(r"/compare/([0-9a-f]{32})/([0-9a-f]{32})", self.path)
+            if not match:
+                return self._reply({"error": "任务编号无效，请从历史中重新选择基准和当前任务。"}, status=400)
+            try:
+                return self._reply(jobs.compare(match[1], match[2]))
+            except ValueError as exc:
+                return self._reply({"error": str(exc)}, status=400)
         if self.path == "/cases":
             return self._reply({name: case.description for name, case in CASES.items()})
         match = re.fullmatch(r"/example/([a-z_]+)\.zip", self.path)
@@ -59,9 +67,12 @@ class Handler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/([0-9a-f]{32})/(source.zip|report.zip|report.json|result.json)", self.path)
         if match:
             try:
-                data = jobs.read(match[1], match[2].split(".")[0])
+                if match[2] == "report.json":
+                    return self._reply(jobs.report(match[1]))
                 if match[2] == "report.zip":
-                    data = report_zip(json.loads(data))
+                    data = report_zip(jobs.report(match[1]))
+                else:
+                    data = jobs.read(match[1], match[2].split(".")[0])
                 return self._reply(data, "application/zip" if self.path.endswith(".zip") else "application/json")
             except ValueError as exc:
                 return self._reply({"error": str(exc)}, status=404)

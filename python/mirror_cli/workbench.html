@@ -2,54 +2,521 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>镜面工作台</title>
+<title>回放与对照 · 镜面工作台</title>
 <style>
-*{box-sizing:border-box}body{background:#f2f4f1;color:#172c32;font:15px/1.6 system-ui;margin:0}
-header{background:#102d33;color:white}header div,main{width:min(1120px,92%);margin:auto}
-header div,.line{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
-header div{height:68px}header b{font-size:19px}header span{color:#a4ded1}
-h1{font-size:30px;letter-spacing:-1px;margin:36px 0 22px}h2{font-size:18px;margin:0 0 20px}
-section,form{background:white;border:1px solid #d4deda;border-radius:12px;padding:24px}
-.layout{display:grid;grid-template-columns:minmax(280px,340px) minmax(0,1fr);gap:22px;align-items:start}
-label{display:block;color:#496064;font-size:14px;margin:12px 0}
-input,select,button{font:inherit;width:100%;border:1px solid #b5c8c6;padding:10px;border-radius:6px;background:white;color:inherit}
-input,select{margin-top:6px}button{cursor:pointer;background:#006c61;color:white;border:0;font-weight:600}
-button:disabled{opacity:.55}a,.link{color:#006c61;text-decoration:underline;text-underline-offset:4px;cursor:pointer}
-.link{background:none;width:auto;padding:0;font-size:14px}
-small,p{color:#536c70}article{padding:18px 0;border-top:1px solid #dce4e3;overflow-wrap:anywhere}
-article:first-child{border-top:none}article a{margin-right:15px}output{display:block;color:#a64626}
-.metrics{display:flex;flex-wrap:wrap;gap:20px;margin:16px 0;background:#eaf5f0;padding:16px}
-.metrics b{display:block;font:600 22px ui-monospace,monospace}
-#history{margin:22px 0 48px}#history button{text-align:left}canvas{display:block;width:100%;image-rendering:pixelated;background:#122f37;border-radius:6px}
-@media(max-width:780px){.layout{grid-template-columns:1fr}h1{font-size:25px}section,form{padding:18px}}
+:root{--ink:#103539;--muted:#50696b;--line:#cfddda;--teal:#006b60;--pale:#e5f4ee;--warm:#96431b}
+*{box-sizing:border-box}
+body{margin:0;background:#f0f4f2;color:var(--ink);font:15px/1.6 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#103539;color:white}
+header div,main{width:min(1216px,94%);margin:auto}
+header div,.line,.actions,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header div,.line{justify-content:space-between}
+header div{min-height:66px;padding:12px 0}
+header b{display:flex;gap:12px;align-items:center;font-size:19px;letter-spacing:.05em}
+header span{color:#a9e8d4;font-size:14px}
+h1{font-size:28px;letter-spacing:.03em;margin:26px 0 18px}
+h2,h3,p{margin:0}
+h2{font-size:19px}h3{font-size:16px}
+p,small,.hint,label{color:var(--muted)}
+small,.hint,label{font-size:14px}
+.layout{display:grid;grid-template-columns:330px minmax(0,1fr);gap:22px;align-items:start;margin-bottom:44px}
+aside,section,form,.stack{display:grid;gap:16px;min-width:0}
+section,form{background:white;border:1px solid var(--line);border-radius:12px;padding:22px;overflow-wrap:anywhere}
+input,select,button{color:inherit;background:white;font:inherit;border:1px solid #acc1bd;border-radius:7px;padding:9px 10px;min-width:0}
+select,input{display:block;width:100%;margin-top:5px;font-size:16px;color:var(--ink)}
+input[type=file]{font-size:14px}
+input[type=range]{padding:0;accent-color:var(--teal)}
+button,summary{cursor:pointer}
+button{color:var(--teal);font-weight:600}
+button:hover:not(:disabled),button[aria-pressed=true]{background:var(--pale)}
+:focus-visible{outline:3px solid #bf7500;outline-offset:3px}
+button:disabled{opacity:.55;cursor:default}
+#run{border:0;background:var(--teal);color:white;padding:11px}
+#run:hover:not(:disabled){background:#00534b}
+a,.link,summary{color:var(--teal);text-underline-offset:4px}
+.link{border:none;background:none;padding:0;font-size:14px;text-decoration:underline}
+nav{gap:0;padding:3px;background:#edf3f1;border-radius:8px}
+nav button{flex:1;border:none;padding:6px 2px;font-size:14px;background:none;color:var(--muted)}
+nav button[aria-pressed=true]{background:white;color:var(--teal);box-shadow:0 1px 3px #123a3326}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;min-width:0}
+.pair>*{min-width:0}
+#rows{max-height:485px;overflow:auto;margin:0 -8px;padding:3px}
+.row{display:block;text-align:left;width:100%;padding:12px;border:1px solid transparent;border-bottom-color:#dce4e3;font-size:14px;color:var(--ink)}
+.row small{display:block;font-weight:400;font-size:13px}
+.row[aria-current=true]{background:var(--pale);border-color:#70b6a4}
+#detail{min-width:0}
+#detail h2{font-size:21px}
+.note,.focus{padding:14px 16px;border-left:3px solid var(--teal);background:var(--pale);color:var(--ink)}
+.note{background:#fff3e6;border-color:#c16a2e}
+.note strong,output{color:var(--warm)}
+output:empty,[hidden]{display:none!important}
+.actions{gap:10px 18px}
+.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.metrics div{display:grid;align-content:start;gap:4px;background:#f6faf8;padding:14px}
+.metrics b{font:600 clamp(17px,2vw,26px)/1.4 Consolas,monospace;letter-spacing:-.04em;color:#005b53}
+.metrics small{font-size:13px}
+details{border-top:1px solid var(--line);padding-top:12px;min-width:0}
+summary{font-weight:600}
+details[open] summary{margin-bottom:12px}
+canvas{display:block;width:100%;image-rendering:pixelated;background:#122f37;border-radius:6px;margin:6px 0}
+table{border-collapse:collapse;width:100%;font-size:14px;table-layout:fixed}
+th,td{text-align:left;padding:9px 6px;vertical-align:top;border-bottom:1px solid var(--line)}
+th:first-child{width:23%}
+thead{background:#edf3f1;color:#34565a}
+tr.changed{background:#fff5df}
+td{font-family:Consolas,system-ui,monospace}
+#comparison{display:grid;gap:12px;min-width:0}
+#comparison:empty{display:none}
+#comparison h3{border-top:1px solid var(--line);padding-top:16px}
+.empty{padding:12px 0;display:grid;gap:16px}
+.empty p{max-width:38em}
+@media(max-width:1000px){.layout{grid-template-columns:292px minmax(0,1fr);gap:14px}section,form{padding:16px}.metrics div{padding:9px}}
+@media(max-width:830px){
+  .layout,aside{display:contents}
+  main{display:grid;gap:14px;padding-bottom:30px}
+  h1{font-size:23px;margin:16px 0 0}
+  #history{order:1}
+  header div{min-height:58px;gap:6px}
+}
+@media(max-width:570px){
+  header b{font-size:17px}header span{font-size:12px}
+  .metrics,.viewer{grid-template-columns:1fr}
+  .metrics div{grid-template-columns:1fr auto;align-items:center;padding:10px 14px}
+  .metrics small{grid-column:1/-1}
+  table{font-size:13px}th,td{padding:8px 3px}
+  .values th:first-child{width:22%}
+  .values td{font-size:clamp(11px,3vw,14px);letter-spacing:-.04em}
+  #detail h2{font-size:18px}
+}
 </style>
-<header><div><b>镜面工作台</b><span>本机 · 诊断模式</span></div></header>
-<main><h1>单站回放</h1><div class="layout">
-<form id="form"><h2>输入与观察条件</h2>
-<label>模拟场景<select id="scene"></select></label>
+<header><div><b>
+<svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+<rect x="4" y="3" width="24" height="26" rx="5"/><path d="M16 7v18M8 11l8 5-8 5" stroke="#7de1bc"/><path d="m24 11-8 5 8 5" stroke-dasharray="3 2"/>
+</svg>镜面工作台</b><span>本机离线 · 仅供诊断</span></div></header>
+<main>
+<h1>回放与对照</h1>
+<div class="layout">
+<aside>
+<form id="form">
+<h2>输入与观察条件</h2>
+<nav aria-label="选择输入来源">
+<button type="button" id="sample" aria-pressed="true" disabled>模拟示例</button>
+<button type="button" id="upload" aria-pressed="false" disabled>导入 ZIP</button>
+<button type="button" id="archive" aria-pressed="false" disabled>历史原包</button>
+</nav>
+<div id="samplePanel">
+<label>模拟场景<select id="scene" disabled></select></label>
 <a id="download" download>下载模拟原始包</a>
-<label>或导入本地 ZIP<input type="file" id="file" accept=".zip"></label>
-<small>选择文件后优先使用文件。设备包仅检查采集记录。</small>
-<label>眼点距离（米）<input type="number" id="eye" value="1" min=".01" max="100" step="any" required></label>
-<label>目标距离（米）<input type="number" id="target" value="1" min=".01" max="100" step="any" required></label>
-<button id="run">开始分析</button><output id="error"></output></form>
-<section><h2>分析结果</h2><div id="detail">选择模拟场景或导入会话包，开始分析。</div></section></div>
-<section id="history"><h2>本地任务</h2><div id="rows"></div></section></main>
+</div>
+<div id="uploadPanel" hidden>
+<label>选择本地采集或模拟 ZIP<input type="file" id="file" accept=".zip"></label>
+<small>使用原始 ZIP，无需解压。采集会话只检查记录，不计算倍率。文件和展开内容各限 128 MiB。</small>
+</div>
+<div id="archivePanel" hidden>
+<strong id="sourceName"></strong>
+<p class="hint" id="sourceHint"></p>
+</div>
+<div class="pair" id="distances">
+<label>眼点距离（米）<input type="number" id="eye" disabled value="1" min=".01" max="100" step="any" required></label>
+<label>目标距离（米）<input type="number" id="target" disabled value="1" min=".01" max="100" step="any" required></label>
+</div>
+<div id="distanceNote" class="hint">模拟观察取中心目标点。距离是眼点和目标在 M 系中的 Z 坐标，与相机采集距离不同。</div>
+<button type="button" class="link" id="restore" hidden>恢复存档距离</button>
+<button id="run" disabled>正在读取本地任务…</button>
+<output id="error" role="alert"></output>
+</form>
+<section id="history">
+<div class="line"><h2>本地任务</h2><button class="link" id="refresh" disabled>刷新列表</button></div>
+<div id="rows"></div>
+</section>
+</aside>
+<section id="detail" aria-label="回放结果">
+<div id="summary" class="stack" aria-live="polite"></div>
+<div id="comparison"></div>
+<div id="supplement" class="stack"></div>
+</section>
+</div>
+</main>
 <script>
 const $ = id => document.getElementById(id);
-let active, rendered, source;
-const states = {queued:'排队中', running:'分析中', succeeded:'已完成', failed:'失败'};
-function add(parent, tag, text, css='') {
-  const el = document.createElement(tag);
-  el.textContent = text;
-  el.className = css;
+const states = {queued:'排队中',running:'分析中',succeeded:'已完成',failed:'失败',cancelled:'已取消'};
+const kinds = {simulation:'模拟推断',inspection_only:'仅检查',unavailable:'无法判断'};
+const modes = {sample:'开始模拟回放',upload:'导入并检查',archive:'用此包重算'};
+const [initialJob,initialBase] = location.hash.slice(1).split('/');
+let jobs=[], active, baseline, mode='sample', ready=false, busy=false, timer, selection=0, revision=0, listRequest=0, shown='';
+let pendingArchive=false;
+const validId = value => /^[0-9a-f]{32}$/.test(value);
+const selected = id => jobs.find(j=>j.job_id===id);
+const short = id => id.slice(0,8);
+const sourceName = r => r.source.station_id || r.source.session_id?.trim() || '任务 '+short(r.job_id);
+const label = j => j.source_label?.trim() || '名称为空白';
+const kind = j => kinds[j.result_kind] || states[j.status];
+const distances = p => '眼点 '+p.eye_distance_m+' m · 目标 '+p.target_distance_m+' m';
+const inspection = j => j.result_kind==='inspection_only';
+const fmt = (x,digits=6) => Number.isFinite(x) ? x.toFixed(digits).replace(/^-0(\.0+)?$/,'0$1') : '—';
+function signed(x,digits=6) {
+  const value=fmt(x,digits);
+  if (x!==0 && Number(value)===0) return (x>0?'+':'')+x.toExponential(2);
+  return (x>0?'+':'')+value;
+}
+const pct = change => signed(change*100,4)+'%';
+function add(parent,tag,text='',css='') {
+  const el=document.createElement(tag);
+  el.textContent=text;
+  el.className=css;
   parent.append(el);
   return el;
 }
-async function request(url, options) {
-  const response = await fetch(url, options);
-  if (!response.ok) throw Error((await response.json()).error);
+function link(parent,title,url) {
+  add(parent,'a',title).href=url;
+}
+function button(parent,title,action,css='link') {
+  const b=add(parent,'button',title,css);
+  b.type='button';
+  b.onclick=action;
+  return b;
+}
+async function request(url,options) {
+  const response=await fetch(url,options);
+  if (!response.ok) {
+    const problem=await response.json().catch(()=>null);
+    throw Error(problem?.error || '读取失败，请确认工作台正在运行、文件完整后重试。');
+  }
   return response;
+}
+const readJSON=async url=>(await request(url)).json();
+function fail(e) { $('error').textContent=e.message; }
+function syncForm() {
+  const j=selected(active);
+  const archived=mode==='archive';
+  const checkOnly=archived && j && inspection(j);
+  const missing=archived && !j;
+  $('archive').disabled=!j || busy;
+  $('refresh').disabled=$('sample').disabled=$('upload').disabled=busy;
+  $('distances').hidden=$('distanceNote').hidden=missing || !!checkOnly;
+  $('file').required=mode==='upload';
+  $('file').disabled=mode!=='upload' || busy;
+  $('scene').disabled=busy;
+  $('eye').disabled=$('target').disabled=missing || !!checkOnly || busy;
+  $('run').disabled=busy || missing;
+  $('restore').hidden=true;
+  $('run').textContent=busy?'正在提交…':checkOnly?'重新检查此包':modes[mode];
+  if (!j) {
+    $('sourceName').textContent='原任务不在当前任务库中';
+    $('sourceHint').textContent='请核对启动目录或重新选择本地任务。';
+    if (missing) $('run').textContent='原包不可用';
+    return;
+  }
+  if (!archived) return;
+  $('sourceName').textContent=(j.source_label?label(j):'任务')+' · '+short(active);
+  if (checkOnly) {
+    $('sourceHint').textContent='只检查会话记录。观察距离不参与检查。';
+  } else {
+    const p=j.parameters;
+    const changed=Number($('eye').value)!==p.eye_distance_m || Number($('target').value)!==p.target_distance_m;
+    $('restore').hidden=!changed || busy;
+    $('sourceHint').textContent='存档为'+distances(p)+'。'+(changed?'已修改距离，原任务保留。':'使用存档距离。同版本同输入可复用任务。');
+  }
+}
+function setMode(next) {
+  mode=next;
+  for (const key of Object.keys(modes)) {
+    $(key).setAttribute('aria-pressed',key===mode);
+    $(key+'Panel').hidden=key!==mode;
+  }
+  $('error').textContent='';
+  const j=selected(active);
+  pendingArchive=mode==='archive' && !j;
+  if (mode==='archive' && j) {
+    const p=j.parameters;
+    $('eye').value=p.eye_distance_m;
+    $('target').value=p.target_distance_m;
+  }
+  syncForm();
+}
+function renderRows() {
+  const rows=$('rows');
+  rows.replaceChildren();
+  if (!jobs.length) add(rows,'small','还没有任务。回放后可在这里重开原包。');
+  for (const j of jobs) {
+    const id=j.job_id;
+    const row=button(rows,'',()=>choose(id),'row');
+    if (id===active) row.setAttribute('aria-current','true');
+    add(row,'span',(id===baseline?'基准 · ':'')+kind(j)+' · '+short(id));
+    if (j.source_label) add(row,'small',label(j));
+    if (!inspection(j)) add(row,'small',distances(j.parameters));
+    add(row,'small',new Date(j.created_utc).toLocaleString());
+  }
+}
+function choose(id) {
+  ++selection;
+  active=id;
+  setMode('archive');
+  render();
+}
+function pin(id) {
+  baseline=id;
+  render();
+}
+function render() {
+  renderRows();
+  syncForm();
+  const j=selected(active);
+  const key=[active,j?.status,baseline,selected(baseline)?.status].join(':');
+  if (shown===key) return;
+  shown=key;
+  const turn=++revision;
+  const panel=$('summary');
+  panel.replaceChildren();
+  $('comparison').replaceChildren();
+  $('supplement').replaceChildren();
+  if (active) history.replaceState(null,'','#'+active+(baseline?'/'+baseline:''));
+  if (!j) {
+    const guide=add(panel,'div','','empty');
+    if (active) {
+      add(guide,'h2','找不到任务 '+short(active));
+      add(guide,'p','当前任务库中没有这条记录。请用原任务目录启动工作台，再点「刷新列表」，或重新选择本地任务。','note');
+      if (baseline) button(guide,'取消基准 '+short(baseline),()=>pin(null));
+      return;
+    }
+    add(guide,'h2','先用平面镜试一次');
+    add(guide,'p','用默认的理想平面镜开始模拟，横向和纵向倍率应接近 1。把结果设为基准，再用同一原包调整观察距离。');
+    add(guide,'h3','已有采集记录？');
+    add(guide,'p','选择「导入 ZIP」，导入安卓导出的完整会话。检查通过只说明记录符合契约，不能判断镜面成像。');
+    return;
+  }
+  const id=j.job_id;
+  const heading=add(panel,'div','','line');
+  add(heading,'h2',kind(j)+' · '+short(id));
+  const baseReady=selected(baseline)?.status==='succeeded';
+  if (baseline) {
+    button(heading,'取消基准 '+short(baseline),()=>pin(null));
+    if (!baseReady) {
+      add(panel,'p','基准未完成或不在当前任务库中，暂不比较。请核对启动目录并刷新列表，或取消基准后重新选择。','note');
+    } else if (baseline===id) {
+      add(panel,'p','已设为基准。可改距离后用此包重算，或从本地任务中选择另一条记录。','focus');
+    }
+  } else if (j.status==='succeeded') {
+    button(heading,'设为对照基准',()=>pin(id),'');
+  }
+  if (j.status!=='succeeded') {
+    add(panel,'p',distances(j.parameters));
+    if (j.error) add(panel,'output',j.error);
+    add(panel,'p',j.status==='failed'?'原包已保留。先核对失败原因。缺帧或标记异常时请换用完整的模拟包，勿拼接两次采集。':'结果尚未生成，暂不比较。');
+    link(panel,'下载原始包','/'+id+'/source.zip');
+    return;
+  }
+  const loading=add(panel,'p','正在核对任务与报告…');
+  const comparing=baseReady && baseline!==id;
+  readJSON(comparing?'/compare/'+baseline+'/'+id:'/'+id+'/report.json').then(data=>{
+    if (revision!==turn) return;
+    loading.remove();
+    const report=comparing?data.current:data;
+    if (!report) {
+      add(panel,'p',describeChanges(data.changes));
+      add(panel,'output',data.reason);
+      link(panel,'下载当前原始包','/'+id+'/source.zip');
+      link(panel,'下载基准原始包','/'+baseline+'/source.zip');
+      return;
+    }
+    showSummary(panel,report);
+    if (comparing) showComparison(data);
+    showDetails(report,comparing?data:null);
+  }).catch(error=>{
+    if (revision!==turn) return;
+    loading.remove();
+    shown='';
+    add(panel,'output',error.message);
+    link(panel,'下载原始包','/'+id+'/source.zip');
+    button(panel,'重新加载',()=>refresh().catch(fail));
+  });
+}
+async function refresh(options={}) {
+  const ticket=++listRequest;
+  clearTimeout(timer);
+  let list;
+  try {
+    list=await readJSON('/jobs');
+  } catch(e) {
+    if (ticket!==listRequest) return;
+    throw e;
+  }
+  if (ticket!==listRequest) return;
+  jobs=list;
+  if (options.initial) {
+    if (initialJob && !validId(initialJob)) {
+      fail(Error('地址中的任务编号无效，请从历史重新选择。'));
+    } else if (initialJob || jobs.length) {
+      // 目录可能暂时不对。保留有效的地址，不能把找不到的历史原包切成默认示例。
+      if (initialJob && validId(initialBase)) baseline=initialBase;
+      choose(initialJob || jobs[0].job_id);
+      if (initialBase && !baseline) fail(Error('地址中的基准编号无效，请重新选择。'));
+    }
+  } else if (options.submitted && options.turn===selection && selected(options.submitted)) {
+    choose(options.submitted);
+  } else if (pendingArchive && selected(active)) {
+    setMode('archive');
+  }
+  render();
+  if (jobs.some(j=>['queued','running'].includes(j.status))) {
+    timer=setTimeout(()=>refresh().catch(fail),900);
+  }
+}
+async function submit() {
+  if (!ready || busy || (mode==='archive' && !selected(active)) || !$('form').reportValidity()) return;
+  // 在发起异步请求前冻结原包和参数，切换历史不会改变本次提交。
+  const j=selected(active);
+  const original=mode==='archive';
+  const upload=mode==='upload';
+  const file=upload?$('file').files[0]:null;
+  const url=original?'/'+j.job_id+'/source.zip':$('download').href;
+  if (upload ? !file : !url) return fail(Error('请重新选择输入，或刷新页面后重试。'));
+  const {eye_distance_m:eye,target_distance_m:target}=original && inspection(j)?j.parameters:
+      {eye_distance_m:Number($('eye').value),target_distance_m:Number($('target').value)};
+  const start=selection;
+  ++listRequest;
+  clearTimeout(timer);
+  busy=true;
+  syncForm();
+  $('error').textContent='';
+  try {
+    const body=upload?file:await (await request(url)).blob();
+    const response=await request('/jobs?eye='+eye+'&target='+target,
+      {method:'POST',body,headers:{'Content-Type':'application/zip'}});
+    const id=(await response.json()).job_id;
+    await refresh({submitted:id, turn:start});
+  } catch(e) {
+    if (selection===start) fail(e);
+    if (jobs.some(j=>['queued','running'].includes(j.status))) refresh().catch(fail);
+  }
+  finally {busy=false;syncForm()}
+}
+function showSummary(panel,r) {
+  const src=r.source;
+  if (r.status==='inspection_only') {
+    add(panel,'strong',(src.provenance==='synthetic'?'合成会话 ':'设备会话 ')+sourceName(r));
+    add(panel,'p',src.patches+' 个区域 · '+src.attempts+' 次尝试 · '+src.frames+' 帧');
+    add(panel,'p',r.reason+'。没有计算成像倍率。请对照安卓端的采集记录核实完整性与画面质量。','note');
+    return;
+  }
+  const o=r.observation;
+  add(panel,'p',src.station_id+' · '+distances(r.parameters));
+  if (!o.metrics) {
+    add(panel,'p',o.reason || '该观察场景缺少可用的局部推断。','note');
+    add(panel,'p','保留原包并核对参考面、有效区域和观察距离。换用有覆盖的条件再试，不能将缺测解释为零变化。');
+    return;
+  }
+  const m=o.metrics;
+  const group=add(panel,'div','','metrics');
+  for (const [title,value,detail] of [
+    ['横向倍率 Mx',fmt(m.Mx),'相对理想平面镜'],
+    ['纵向倍率 My',fmt(m.My),'相对理想平面镜'],
+    ['宽高比变化',pct(m.ratio_change),'Mx/My = '+fmt(m.ratio)]]) {
+    const cell=add(group,'div');
+    add(cell,'span',title);
+    add(cell,'b',value);
+    add(cell,'small',detail);
+  }
+  add(panel,'p','合成模型的局部推断。宽高比变化为 Mx/My − 1，正值表示相对变宽，负值表示相对变窄。等比例缩放也可能得到零变化。');
+  const span=o.intervals?.ratio;
+  if (span && o.interval_method==='distance_grid_3x3') {
+    add(panel,'p','眼点和目标距离各扰动 ±'+fmt(o.scene.distance_step_m*1000,2)+' mm 时，宽高比变化范围为 '+
+      pct(span[0]-1)+' 至 '+pct(span[1]-1)+'。这是距离敏感性，不能代表设备精度。','hint');
+  }
+  add(panel,'p','仅适用于该模拟站点的有效光路。不能据此判断真实镜面或设备资格。','hint');
+}
+function table(parent,headings,rows,css='') {
+  const t=add(parent,'table','',css);
+  const h=add(add(t,'thead'),'tr');
+  for (const title of headings) add(h,'th',title).scope='col';
+  const body=add(t,'tbody');
+  for (const [name,values,changed] of rows) {
+    const tr=add(body,'tr','',changed?'changed':'');
+    add(tr,'th',name).scope='row';
+    for (const value of values) add(tr,'td',value??'—');
+  }
+}
+const fieldNames={
+  fit:'面形拟合',quality:'回放质量',coverage:'光路覆盖',
+  session_sha256:'原包',recipe_hash:'配方',calibration_id:'标定档',eye_distance_m:'眼点距离',target_distance_m:'目标距离',
+  code_commit:'代码提交',dependency_lock_sha256:'依赖锁',metric_version:'指标版本',reference_plane:'参考面',
+  scene:'观察场景',status:'结果类别',source_label:'来源名称',T_M_P:'安装变换',target_axes:'目标轴',
+  angular_metric:'视角度量',interval_method:'区间算法',bounds_m:'局部范围'
+};
+function describeChanges(changes) {
+  return changes.length?'发生变化的条件 · '+changes.map(k=>fieldNames[k]||k).join('、'):'已记录的条件一致';
+}
+function showComparison({baseline:a,current:b,changes,delta,reason}) {
+  const panel=$('comparison');
+  add(panel,'h3','基准 '+short(a.job_id)+' → 当前 '+short(b.job_id));
+  add(panel,'p',describeChanges(changes));
+  add(panel,'p',reason,delta?'focus':'note');
+  const both=[a,b];
+  const rows=[
+    ['来源',both.map(sourceName)],
+    ['眼点',both.map(r=>r.observation?r.parameters.eye_distance_m+' m':'不适用')],
+    ['目标',both.map(r=>r.observation?r.parameters.target_distance_m+' m':'不适用')]
+  ];
+  const metrics=both.map(r=>r.observation?.metrics);
+  for (const [title,key] of [['Mx','Mx'],['My','My'],['宽高比变化','ratio_change']]) {
+    const values=metrics.map(m=>m?(key==='ratio_change'?pct(m[key]):fmt(m[key])):'—');
+    if (delta) values.push(key==='ratio_change'?signed(delta.ratio_change_pp,4)+' 个百分点':signed(delta[key]));
+    rows.push([title,values]);
+  }
+  const headings=['项目','基准','当前'];
+  if (delta) {
+    headings.push('当前 − 基准');
+    for (const row of rows.slice(0,3)) row[1].push('—');
+  }
+  table(panel,headings,rows,'values');
+  if (!delta) add(panel,'small','— 表示未求解或无法判断。对照仅供查阅，不计算差值。');
+  else if (rows.slice(3).some(([,values])=>values[2].includes('e-'))) {
+    add(panel,'small','极小的差值用科学计数法标出方向，可能来自浮点运算或数值近似。');
+  }
+  const links=add(panel,'div','','actions');
+  link(links,'基准报告','/'+a.job_id+'/report.zip');
+  button(links,'互换基准与当前',()=>{baseline=b.job_id;choose(a.job_id)});
+}
+function showDetails(r,comparison) {
+  const area=$('supplement');
+  const path='/'+r.job_id+'/';
+  const links=add(area,'div','','actions');
+  link(links,'下载报告',path+'report.zip');
+  link(links,'原始包',path+'source.zip');
+  if (r.observation) link(links,'回放数据',path+'result.json');
+  const trace=add(area,'details');
+  add(trace,'summary',comparison?'核对两份报告的来源与版本':'查看来源与版本');
+  const reports=comparison?[comparison.baseline,r]:[r];
+  const fields=[
+    ['任务编号',x=>x.job_id],['创建时间',x=>x.created_utc],
+    ['原包 SHA-256',x=>x.input.session_sha256],['配方',x=>x.input.recipe_hash],
+    ['标定档',x=>x.input.calibration_id??'未绑定'],['参数记录',x=>x.input.parameter_hash],
+    ['代码提交',x=>x.input.code_commit],['依赖锁',x=>x.input.dependency_lock_sha256],
+    ['指标版本',x=>x.observation?.metric_version??'未求解']
+  ];
+  table(trace,comparison?['项目','基准','当前']:['项目','当前'],fields.map(([name,get])=>{
+    const values=reports.map(get);
+    return [name,values,comparison && values[0]!==values[1]];
+  }));
+  if (!r.observation) return;
+  const detail=add(area,'details');
+  add(detail,'summary','检查法线与原始帧 · '+r.quality.active_pixels+' 个有效像素');
+  const content=add(detail,'div','','pair viewer');
+  detail.ontoggle=async()=>{
+    if (!detail.open || content.childElementCount) return;
+    const message=add(content,'small','正在读取存档…');
+    try {
+      const [result,frames]=await Promise.all([readJSON(path+'result.json'),readJSON(path+'frames')]);
+      message.remove();
+      const normal=add(content,'div');
+      add(normal,'h3','模型法线');
+      preview(normal,result.pixels);
+      frameViewer(add(content,'div'),frames);
+    } catch(e) {
+      content.replaceChildren();
+      add(content,'output',e.message);
+    }
+  };
 }
 function preview(parent, pixels) {
   const canvas = add(parent,'canvas','法线水平分量');
@@ -86,75 +553,34 @@ function frameViewer(parent, frames) {
   };
   slider.oninput();
 }
-async function show(job) {
-  const id = job.job_id;
-  const panel = document.createElement('div');
-  add(panel,'b',states[job.status]+' · '+id.slice(0,8));
-  if (job.error) add(panel,'output',job.error);
-  if (job.status==='succeeded') {
-    const report = await (await request('/'+id+'/report.json')).json();
-    add(panel,'p',report.source.station_id || report.source.session_id);
-    add(panel,'small','眼点距离 '+report.parameters.eye_distance_m+' m · 目标距离 '+report.parameters.target_distance_m+' m');
-    if (report.observation) {
-      const m = report.observation.metrics;
-      if (m) {
-        const group = add(panel,'div','','metrics');
-        for (const key of ['Mx','My','ratio']) add(add(group,'div',key),'b',m[key].toFixed(6));
-      }
-      add(panel,'p',m?'合成模型推断 · 仅供诊断':'当前观察条件无法判断');
-      const result = await (await request('/'+id+'/result.json')).json();
-      preview(panel,result.pixels);
-      frameViewer(panel,await (await request('/'+id+'/frames')).json());
-      add(panel,'a','回放数据').href='/'+id+'/result.json';
-    } else add(panel,'p',report.reason+' · '+report.source.frames+' 帧');
-    add(panel,'a','下载报告').href='/'+id+'/report.zip';
-  }
-  add(panel,'a','原始包').href='/'+id+'/source.zip';
-  add(panel,'button','用此包重算','link').onclick=()=>submit('/'+id+'/source.zip');
-  if (active===id) {
-    $('detail').replaceChildren(panel);
-    rendered=id+job.status;
-  }
-}
-async function refresh() {
-  const jobs=await (await request('/jobs')).json();
-  $('rows').replaceChildren();
-  if (!jobs.length) return add($('rows'),'small','暂无任务');
-  active ||= jobs[0].job_id;
-  for (const job of jobs) {
-    const row=add($('rows'),'article','','line');
-    add(row,'button',job.job_id.slice(0,8)+' · '+states[job.status],'link').onclick=()=>{
-      active=job.job_id;
-      $('eye').value=job.parameters.eye_distance_m;
-      $('target').value=job.parameters.target_distance_m;
-      refresh().catch(fail);
-    };
-    add(row,'small',job.parameters.eye_distance_m+' m / '+job.parameters.target_distance_m+' m · '+new Date(job.created_utc).toLocaleString());
-    if (active===job.job_id && rendered!==active+job.status) await show(job);
-  }
-  if (jobs.some(j=>['queued','running'].includes(j.status))) {
-    clearTimeout(source);
-    source=setTimeout(()=>refresh().catch(fail),900);
-  }
-}
-function fail(e){ $('error').textContent=e.message; }
-async function submit(url) {
-  if (!$('form').reportValidity()) return;
-  $('run').disabled=true;
+$('form').onsubmit=e=>{e.preventDefault();submit()};
+for (const key of Object.keys(modes)) $(key).onclick=()=>setMode(key);
+$('eye').oninput=$('target').oninput=syncForm;
+$('restore').onclick=()=>setMode('archive');
+$('refresh').onclick=()=>{
+  if (!ready) return initialize();
+  shown='';
+  $('error').textContent='';
+  refresh().catch(fail);
+};
+$('scene').onchange=()=>{$('download').href='/example/'+$('scene').value+'.zip'};
+async function initialize() {
+  $('refresh').disabled=true;
   $('error').textContent='';
   try {
-    const body=url ? await (await request(url)).blob() : $('file').files[0];
-    const response=await request('/jobs?eye='+$('eye').value+'&target='+$('target').value,
-      {method:'POST',body,headers:{'Content-Type':'application/zip'}});
-    active=(await response.json()).job_id;
-    await refresh();
-  } catch(e){fail(e)} finally {$('run').disabled=false}
+    const cases=await readJSON('/cases');
+    if (!Object.keys(cases).length) throw Error('缺少模拟示例');
+    $('scene').replaceChildren();
+    for (const [key,title] of Object.entries(cases)) add($('scene'),'option',title).value=key;
+    $('scene').onchange();
+    await refresh({initial:true});
+    ready=true;
+  } catch(e) {
+    $('run').textContent='等待加载';
+    fail(Error(e.message+'。请点击「刷新列表」重试。'));
+  } finally {
+    $('refresh').disabled=false;
+  }
 }
-$('form').onsubmit=e=>{e.preventDefault();submit($('file').files.length?null:$('download').href)};
-$('scene').onchange=()=>{$('download').href='/example/'+$('scene').value+'.zip'};
-request('/cases').then(r=>r.json()).then(cases=>{
-  for(const [key,title] of Object.entries(cases)) add($('scene'),'option',title).value=key;
-  $('scene').onchange();
-  return refresh();
-}).catch(fail);
+initialize();
 </script></html>
