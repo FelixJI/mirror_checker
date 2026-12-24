@@ -54,7 +54,13 @@ def report_summary(job, data):
     return None, None
 
 
-def _angular_matrix(image):
+def _angular_matrix(image, eye):
+    from .optics.linalg import vec_normalize, vec_sub
+
+    hit = _numbers(image["hit_m"], 3)
+    ray = _numbers(image["ray"], 3)
+    if math.dist(ray, vec_normalize(vec_sub(hit, eye))) > 1e-12:
+        raise ValueError("归档视线与眼点、命中点不符")
     rows = image["G_rad_per_m"]
     if not isinstance(rows, list) or len(rows) != 2:
         raise ValueError("角度导数矩阵维度错误")
@@ -108,7 +114,8 @@ def _check_observation(obs, params, quality):
             raise ValueError("指标与距离敏感性区间不符")
     if obs["metric_version"] == "local-angular-1":
         # 相邻距离的敏感性区间可能重叠。使用归档矩阵核实标量，无需重新求解。
-        expected = angular_magnifications(_angular_matrix(metrics["actual"]), _angular_matrix(metrics["ideal"]))
+        expected = angular_magnifications(_angular_matrix(metrics["actual"], scene["eye_m"]),
+                                          _angular_matrix(metrics["ideal"], scene["eye_m"]))
         if not all(math.isclose(metrics[k], v, rel_tol=1e-12) for k, v in zip(("Mx", "My"), expected)):
             raise ValueError("倍率与归档光路矩阵不符")
     change = check_number(metrics["ratio_change"], "ratio_change", "模型推断")
@@ -152,12 +159,46 @@ def archived_report(job_id, inputs, parameters, created, data):
                             "或在新任务目录中用原包复算。") from exc
 
 
+def _check_paths(report):
+    """只有可比的 local-angular-1 任务才以归档拟合核对光路，不读帧或重新拟合。"""
+    from .observation import Scene, angular_derivative_at, station_surfaces
+    from .optics.solve import DEFAULT_POLY_ORDER, _integrate_surface_fit, poly_terms
+    from .station import _pose
+
+    try:
+        obs, fit = report["observation"], report["fit"]
+        order = DEFAULT_POLY_ORDER
+        size = len(poly_terms(order))
+        if fit["poly_order"] != order:
+            raise ValueError("不能核对该拟合阶数")
+        # 只使用已知阶数和定长斜率系数，不将归档字段当作任意多项式求值。
+        model = _integrate_surface_fit(_numbers(fit["slope_x_coefs"], size),
+                                       _numbers(fit["slope_y_coefs"], size), order,
+                                       fit["max_residual_x"], fit["max_residual_y"])
+        if fit["height_coefs"] != list(map(list, model.height_coefs)):
+            raise ValueError("面形和斜率系数不符")
+        plane, scene = obs["reference_plane"], obs["scene"]
+        surfaces = station_surfaces(_pose(obs), (plane["point_m"], plane["normal"]), model)
+        recorded = Scene(scene["eye_m"], scene["target_m"], scene["distance_step_m"])
+        for name, surface in zip(("actual", "ideal"), surfaces):
+            image = obs["metrics"][name]
+            # 即使总距离不变、单位视线重合，实际光路仍可能变化。
+            expected = angular_derivative_at(surface, recorded, image["hit_m"])
+            if any(not math.isclose(a, b, rel_tol=1e-12, abs_tol=1e-14)
+                   for row, ref in zip(image["G_rad_per_m"], expected) for a, b in zip(row, ref)):
+                raise ValueError("角度导数与归档光路不符")
+    except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+        raise ContractError(f"任务 {report['job_id']} 的光路与归档拟合或观察条件不符。"
+                            "请在新任务目录中用原包复算。") from exc
+
+
 def _conditions(report):
     kind, label = _result(report)
     obs = report.get("observation", {})
     scene = obs.get("scene")
     return {
         "source_label": label, "status": kind,
+        "fit": report.get("fit"), "quality": report.get("quality"), "coverage": obs.get("coverage"),
         **{key: report["input"][key] for key in ("session_sha256", "recipe_hash", "calibration_id",
                                                   "code_commit", "dependency_lock_sha256")},
         **report["parameters"],
@@ -184,6 +225,8 @@ def compare_reports(baseline, current):
     elif before["metric_version"] != "local-angular-1":
         reason = "当前工作台无法核对该指标版本。请用支持该版本的工作台，或在同一版本下重新回放。"
     else:
+        _check_paths(baseline)
+        _check_paths(current)
         a, b = (report["observation"]["metrics"] for report in (baseline, current))
         delta = {"Mx": b["Mx"] - a["Mx"], "My": b["My"] - a["My"],
                  "ratio_change_pp": (b["ratio_change"] - a["ratio_change"]) * 100}

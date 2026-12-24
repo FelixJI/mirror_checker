@@ -1,6 +1,7 @@
 """用真实本地任务和环回 HTTP 检查归档对照的允许条件与拒绝路径。"""
 from contextlib import closing
 import json
+import math
 import sqlite3
 import tempfile
 import threading
@@ -176,6 +177,39 @@ class ComparisonTest(unittest.TestCase):
             report["observation"]["metrics"][key] = metrics[key]
         self.replace_report(json.dumps(report).encode(), nearby)
         self.rejected(f"/compare/{self.baseline}/{nearby}")
+        # 正对镜面，两次的单位视线相同。连矩阵一起拿错时还需要核对距离。
+        report["observation"]["metrics"] = metrics
+        self.replace_report(json.dumps(report).encode(), nearby)
+        self.rejected(f"/compare/{self.baseline}/{nearby}")
+
+    def test_constant_total_distance_still_needs_the_right_fitted_path(self):
+        other = self.jobs.submit(self.data, eye=1.001, target=0.999)
+        self.jobs.process(other)
+        pair = self.get(f"/compare/{self.baseline}/{other}")
+        self.assertAlmostEqual(pair["delta"]["ratio_change_pp"], 5e-7, places=10)
+        report = pair["current"]
+        self.addCleanup(self.replace_report, self.jobs.read(other, "report"), other)
+        report["observation"]["metrics"] = pair["baseline"]["observation"]["metrics"]
+        self.replace_report(json.dumps(report).encode(), other)
+        self.rejected(f"/compare/{self.baseline}/{other}")
+
+    def test_tilted_station_needs_the_recorded_eye_for_both_rays(self):
+        doc = json.loads(read_entries(self.data)["station.json"])
+        c, s = math.cos(0.004), math.sin(0.004)
+        doc["T_M_P"]["rotation"] = [[1, 0, 0], [0, c, -s], [0, s, c]]
+        data = pack({"station.json": json.dumps(doc).encode()})
+        a, b = (self.jobs.submit(data, eye=d) for d in (1, 1.001))
+        for job_id in (a, b):
+            self.jobs.process(job_id)
+        pair = self.get(f"/compare/{a}/{b}")
+        self.assertAlmostEqual(pair["delta"]["ratio_change_pp"], -0.000249861, places=8)
+        self.addCleanup(self.replace_report, self.jobs.read(b, "report"), b)
+        for key in ("actual", "ideal"):
+            with self.subTest(key=key):
+                report = json.loads(json.dumps(pair["current"]))
+                report["observation"]["metrics"][key]["ray"] = pair["baseline"]["observation"]["metrics"][key]["ray"]
+                self.replace_report(json.dumps(report).encode(), b)
+                self.rejected(f"/compare/{a}/{b}")
 
     def test_matching_unknown_versions_are_readable_without_a_delta(self):
         for job_id in (self.baseline, self.current):

@@ -112,12 +112,25 @@ def _image(surface, scene, bounds):
         y += c*dx + d*dy
     else:
         raise ValueError("未找到稳定的目标对应视线")
+    g = _angular_derivative(ray, inverse, rays)
+    return {"hit_m": hit, "ray": ray, "G_rad_per_m": g, "J_m_per_rad": _inverse(g)}
+
+
+def _angular_derivative(ray, inverse, rays):
     # 局部单位球切平面，水平沿 +X 在视线正交平面上的投影。
     vertical = vec_normalize(vec_cross((1.0, 0.0, 0.0), ray))
     horizontal = vec_cross(ray, vertical)
     angles = tuple(tuple(vec_dot(axis, v) for v in rays) for axis in (horizontal, vertical))
-    g = _product(angles, inverse)
-    return {"hit_m": hit, "ray": ray, "G_rad_per_m": g, "J_m_per_rad": _inverse(g)}
+    return _product(angles, inverse)
+
+
+def angular_derivative_at(surface, scene, hit):
+    """核对已知命中点并在该点求角度导数。无需搜索光路或求解面形。"""
+    x, y, _ = hit
+    target, ray, point = _trace(surface, scene, x, y)
+    if math.dist(point, hit) > 1e-12 or math.dist(target[:2], scene.target_m[:2]) > 1e-10:
+        raise ValueError("存档光路与面形或场景目标不符")
+    return _angular_derivative(ray, *_derivatives(surface, scene, x, y))
 
 
 def angular_magnifications(actual, ideal):
@@ -229,9 +242,20 @@ def observe_station(doc, eye_distance_m=1.0, target_distance_m=1.0):
     pose = Transform.from_mapping(doc["T_M_P"], "T_M_P")
     point, normal = solution.reference_plane
     plane = pose.apply_point(point), pose.apply_vector(normal)
+    surface, _ = station_surfaces(pose, plane, solution.fit)
+    pixels = tuple(replace(p, intersection_m=pose.apply_point(p.intersection_m))
+                   for p in solution.pixels)
+    report = _observe_grid(replace(solution, pixels=pixels, reference_plane=plane), scene, surface)
+    report.update(provenance="synthetic", station_id=doc["station_id"],
+                  T_M_P=doc["T_M_P"], interval_method="distance_grid_3x3")
+    return report
+
+
+def station_surfaces(pose, plane, fit):
+    """由已知安装变换和拟合构造 M 系下的模型与理想参考。"""
     reference = _Reference(plane)
     inverse = pose.inverse()
-    local = _FittedSurface(solution.fit)
+    local = _FittedSurface(fit)
 
     class MountedSurface(HeightSurface):
         def height(self, x, y):
@@ -256,9 +280,4 @@ def observe_station(doc, eye_distance_m=1.0, target_distance_m=1.0):
                 raise ValueError("安装面法线超出高度场范围")
             return normal
 
-    pixels = tuple(replace(p, intersection_m=pose.apply_point(p.intersection_m))
-                   for p in solution.pixels)
-    report = _observe_grid(replace(solution, pixels=pixels, reference_plane=plane), scene, MountedSurface())
-    report.update(provenance="synthetic", station_id=doc["station_id"],
-                  T_M_P=doc["T_M_P"], interval_method="distance_grid_3x3")
-    return report
+    return MountedSurface(), reference

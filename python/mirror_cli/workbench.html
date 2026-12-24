@@ -152,7 +152,11 @@ const kind = j => kinds[j.result_kind] || states[j.status];
 const distances = p => '眼点 '+p.eye_distance_m+' m · 目标 '+p.target_distance_m+' m';
 const inspection = j => j.result_kind==='inspection_only';
 const fmt = (x,digits=6) => Number.isFinite(x) ? x.toFixed(digits).replace(/^-0(\.0+)?$/,'0$1') : '—';
-const signed = (x,digits=6) => (Number(fmt(x,digits))>0?'+':'')+fmt(x,digits);
+function signed(x,digits=6) {
+  const value=fmt(x,digits);
+  if (x!==0 && Number(value)===0) return (x>0?'+':'')+x.toExponential(2);
+  return (x>0?'+':'')+value;
+}
 const pct = change => signed(change*100,4)+'%';
 function add(parent,tag,text='',css='') {
   const el=document.createElement(tag);
@@ -301,7 +305,13 @@ function render() {
 async function refresh(options={}) {
   const ticket=++listRequest;
   clearTimeout(timer);
-  const list=await readJSON('/jobs');
+  let list;
+  try {
+    list=await readJSON('/jobs');
+  } catch(e) {
+    if (ticket!==listRequest) return;
+    throw e;
+  }
   if (ticket!==listRequest) return;
   jobs=list;
   if (options.initial) {
@@ -328,7 +338,7 @@ async function submit() {
   const upload=mode==='upload';
   const file=upload?$('file').files[0]:null;
   const url=original?'/'+j.job_id+'/source.zip':$('download').href;
-  if (upload?!file:!url) return fail(Error('请重新选择输入，或刷新页面后重试。'));
+  if (upload ? !file : !url) return fail(Error('请重新选择输入，或刷新页面后重试。'));
   const {eye_distance_m:eye,target_distance_m:target}=original && inspection(j)?j.parameters:
       {eye_distance_m:Number($('eye').value),target_distance_m:Number($('target').value)};
   const start=selection;
@@ -395,6 +405,7 @@ function table(parent,headings,rows,css='') {
   }
 }
 const fieldNames={
+  fit:'面形拟合',quality:'回放质量',coverage:'光路覆盖',
   session_sha256:'原包',recipe_hash:'配方',calibration_id:'标定档',eye_distance_m:'眼点距离',target_distance_m:'目标距离',
   code_commit:'代码提交',dependency_lock_sha256:'依赖锁',metric_version:'指标版本',reference_plane:'参考面',
   scene:'观察场景',status:'结果类别',source_label:'来源名称',T_M_P:'安装变换',target_axes:'目标轴',
@@ -424,6 +435,9 @@ function showComparison({baseline:a,current:b,changes,delta,reason}) {
   }
   table(panel,headings,rows,'values');
   if (!delta) add(panel,'small','— 表示未求解或无法判断。对照仅供查阅，不计算差值。');
+  else if (rows.slice(3).some(([,values])=>values[2].includes('e-'))) {
+    add(panel,'small','极小的差值用科学计数法标出方向，可能来自浮点运算或数值近似。');
+  }
   const links=add(panel,'div','','actions');
   link(links,'基准报告','/'+a.job_id+'/report.zip');
   button(links,'互换基准与当前',()=>{baseline=b.job_id;choose(a.job_id)});
@@ -511,6 +525,7 @@ $('restore').onclick=()=>setMode('archive');
 $('refresh').onclick=()=>{
   if (!ready) return initialize();
   shown='';
+  $('error').textContent='';
   refresh().catch(fail);
 };
 $('scene').onchange=()=>{$('download').href='/example/'+$('scene').value+'.zip'};
