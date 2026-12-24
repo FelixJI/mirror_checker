@@ -1,14 +1,29 @@
 # H02–H04：条带模板、实测布局登记与路径可见性检查（PR-05）
 
-本文对应实施方案 v2 §4.3–§4.6、§11.2 与 PR-05。所有命令零第三方运行时依赖
-（Python ≥ 3.11），在仓库根目录执行：
+在仓库根目录运行，需 Python ≥ 3.11，无第三方运行时依赖。初次准备先用下面的合成示例试算站位，
+无需打印、连接设备或准备实测数据。实际登记时再按第 2–4 节准备记录。本文对应实施方案 v2 §4.3–§4.6、§11.2 与 PR-05。
 
 ```powershell
-$env:PYTHONPATH='python'; $env:PYTHONUTF8='1'
-python -m mirror_cli template     --preset bench_A --output out/bench_A
-python -m mirror_cli register     --template out/bench_A/template.json --measurement out/bench_A/measurement.json --output out/layouts
-python -m mirror_cli check        out/layouts/<layout_name>--<installation_id>.json
-python -m mirror_cli visibility   --layout out/layouts/<layout_name>--<installation_id>.json --camera out/camera.json --distance 0.6 --output out/visibility.json
+$env:PYTHONPATH='python'
+$env:PYTHONUTF8='1'
+python -m mirror_cli template --preset bench_A --output out/bench_A
+'{"width_px":1920,"height_px":1080,"fx_px":1600,"fy_px":1600,"cx_px":960,"cy_px":540,"source":"estimated"}' | Set-Content -LiteralPath out/bench_A/demo-camera.json -Encoding ascii
+python -m mirror_cli visibility --layout out/bench_A/template.json --camera out/bench_A/demo-camera.json --y -0.21 --distance 4 --output out/bench_A/far.json
+python -m mirror_cli visibility --layout out/bench_A/template.json --camera out/bench_A/demo-camera.json --y -0.21 --distance 0.8 --output out/bench_A/nearer.json
+```
+
+第一次退出 1 是预期结果。条带长 0.42 m，取中间高度 y = −0.21 m，沿 x 从 −0.2 m 到 +0.2 m 取五站。
+4 m 时全部 14 枚标记都入画，每边只有 1600 × 0.03 ÷ 4 = 12 px，小于 15 px 可见下限。
+再退到 5 m 会缩到 9.6 px。按候选改到 0.8 m 时每边 60 px，五站均为 `ok`，退出 0。
+把距离改成 0.11 m，第一站则一枚都拍不全。两次看不到标记的原因和调整方向相反。
+
+这是一台假设的针孔相机，不能替代设备参数。换模板时请使用新目录。实际登记时要先备齐
+`measurement.json` 和同一成像配置的 `camera.json`，保留原件，使用单独的报告路径。
+
+```powershell
+python -m mirror_cli register --template out/bench_A/template.json --measurement out/bench_A/measurement.json --output out/layouts
+python -m mirror_cli check out/layouts/<layout_name>--<installation_id>.json
+python -m mirror_cli visibility --layout out/layouts/<layout_name>--<installation_id>.json --camera out/camera.json --distance 0.6 --output out/visibility.json
 ```
 
 > 本仓库尚不输出任何实际镜子的测量结论。PR-05 只交付模板、登记与诊断工具。
@@ -160,30 +175,93 @@ $measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' |
 - 两个 `T_L_S` 都已测量时，角点与公布的相对几何由这两个位姿确定。同时给出独立测量时，间距、高差和旋转必须在所报 `error_estimate_m` 或 `error_estimate_rad` 内一致。未提供误差时仅容许浮点舍入差异。`measurement.strip_relations` 保存直接测量及其原始来源。无直接测量、也无双实测位姿时，对应相对量为 `"unknown"`。
 - `coplanarity` 可记录 `checked_coplanar`、`not_coplanar`、`unknown`。已知共面时两条顶端须在同一平面，法线须平行；已知不共面时请测出两条法线的夹角；平行但错面的情况须提供两侧实测位姿。
 
-## 5. 路径可见性检查
+## 5. 怎样决定下一站放在哪里
+
+### 先核对输入
+
+- `--layout` 可用 template.json 预估，标称尺寸按毫米换算成米，假定 L 系与镜面参考系 M 重合。
+  若角点和印刷用的边长、中心坐标或标称间距对不上，请找回生成打印件时的模板，勿手改角点来消除提示。
+  登记的 layout.json 则使用各标记在 L 系的四角和记录中的 `T_M_L`。从文件读取时，按已有的模板、打印比例、分轴实测和接缝核对角点。
+  未量的轴按标称边长乘该轴打印比例。逐枚实测可以覆盖条带值。登记时保留的锚点、间距、高差与相对转角须能复算出条带位姿。
+  两条位姿均实测时，独立读数可在登记的误差范围内不同。遇到冲突，请查回同次安装的模板和原始测量表，勿拼接两次的 `strips`。
+  旧档缺少对应依据时，只能按所列角点计算。即使几何一致，也要另行核对实物、安装编号、量具误差和假定项。
+  `synthetic` 表示合成，`device` 仅为来源声明。两者均不会自动获得实物资格。
+- `--camera` 所用 JSON 应与采集的输出画幅、裁切、相机和焦距对应。宽高为 `width_px`、`height_px`。
+  有内参时填写 `fx_px/fy_px/cx_px/cy_px`。也可仅给水平视场角 `hfov_deg` 估算焦距。
+  同时提供焦距和水平视场角时，投影采用 `fx_px`。根据主点和焦距计算的角度应与所给角度一致，允许按输入角度的小数位四舍五入。请勿混用不同裁切或画幅下的参数。
+  缺主点时使用画幅中心，缺 fy 时用 fx。报告在 `camera_model.derived_fields` 标出推导或默认项。
+  `source` 支持 `estimated`、`nominal` 和 `calibrated`。最后一项只是用户声明，本命令不读取或验证标定档案。
+  由视场角推得焦距仍标记为估计。针孔投影不含畸变或实际清晰度。
+  优先保留原相机文件。也可把本版报告的整个 `camera_model` 对象单独另存并传给 `--camera`。
+  命令会按 `derived_fields` 和原始视场角重新推导并核对数值。只摘录 fx 会丢失这项来源信息。
+- 横扫可选 `--x-min`、`--x-max`、`--x-step`、`--y`、`--distance` 和 `--frame L` 或 `--frame M`。
+  `--distance` 给出所选坐标系的 z 坐标，单位为米。相机朝向该系的负 z 方向。
+  自定义姿态用 `--path path.json`，根对象的 `stations` 数组逐站记录 `station_id`、`frame` 和
+  完整的 `T`（C → L 或 C → M，按行的右手正交旋转与米制平移）。相机系 C 为 x 右、y 下、z 沿光轴向前。
+  M 系站位通过布局的 `T_M_L` 换算，须先核对镜面参考。变换必须为右手正交旋转。
+  保留原始精度，手工传递旋转矩阵建议至少保留六位小数，不要把显示时取整的角度或矩阵用于复算。过长路径请分段检查。
+
+### 先读当前路径，再看候选
+
+| 观察 | 如何复查 |
+|---|---|
+| 完整入画少，或只看见单侧 | 核对缺失的条带和标记号、主点、留边与横扫端点。先居中或收窄范围。背面或相机后方要先核对姿态。 |
+| 入画很多但投影太小 | 查看最短边与阈值。缩短距离后再检查两端是否仍然拍全。 |
+| 过斜、条带相距太近或约束不足 | 分别检查入射角、前缩比、两侧基线和每条可见数量。换站位后复算整条路径。 |
+| `ok` | 原路径每站的可见标记满足现有规则，仍可能有裁切。检查 `projected_inside_count` 和逐枚原因，实拍时还要核对检测和同焦清晰度。 |
+
+每站 `markers` 记录投影边长、前缩比（最短边 / 最长边）、入射角和 `rejection_reasons`。
+先判断角点能否投影、四角是否在画内（默认留边 8 px）、是否正对印刷面。入画的正面标记还需
+最短边至少为 `--min-tag-px` 的一半（默认 15 px）、前缩比 ≥ 0.2、面积比代理量
+`area_ratio = |cos(入射角)|` ≥ 0.2。后三项可能同时失败，`rejection_counts` 不能直接相加。
+站位 `min_tag_px` 只统计可见标记。即使不可见，仍可根据逐枚记录找出尺寸不足的原因。
+
+双条带只剩一侧或无标记时为 `insufficient`。可见尺寸低于质量阈值（默认 30 px）、太大（超过 400 px）、
+前缩比低于 `--min-foreshortening`（默认 0.5）、入射角超过 60°、每条可见少于 2 枚或两条平均横向间距
+低于画宽 15% 等问题会产生 `degraded` 提示。只有原路径每站都 `ok` 才退出 0。
+候选试算不会改变原结论和退出码。
+
+再看报告中的 `coverage`。全程至少见过一次的数量为 `seen_tags`，未见编号按条带列入
+`never_visible`，`all_visible_stations` 只数全部标记可见的站位。这里的“可见”均指针孔规则。
+`layout_evidence.inventory_source` 说明覆盖分母能否对照打印页、模板标记或打印码字。
+遇到丢条、漏枚、标记位置与登记位姿或接缝不符，请找回原文件，不要删除没入画的编号。
+旧记录缺少独立清单时仅按输入所列标记计算，不能证明全部打印件都已列出。
+本命令不检查实物张贴或未给出的测量项目，文件中多处一致的错误也可能无法识别。
+
+例如仍用开头的假设相机，把模板换成 channel_B。取 y = −0.57 m、z = 0.8 m，五站都能
+`ok`，全程却只看到 18/38 枚，两端各有缺口。固定 z = 1 m，分别将 y 改为 −0.28 m 和
+−0.86 m 做两条横扫。两次各能看到 20 枚，中间 2 枚重叠，合起来能覆盖 38 枚。
+按十个站位一起复查时，全程覆盖为 38/38，全部标记可见的站位仍是 0/10。
+若任务要求每站看全，不能靠这个并集满足要求。分段之间能否配准、真机能否解码还须另验。
+
+每站 `framing_distance_range_m` 为沿当前光轴移动后、所有角点能入画的 L 原点深度区间。
+`min` 为下界，兼容字段 `required_distance_for_all_tags_m` 取同一值。
+偏心主点可能使 `max` 有上界，`max: null` 表示无上界，整个区间为 `null` 表示沿该方向无法全部入画。
+`summary.common_framing_distance_range_m` 是各站区间的交集。这些区间都只核对取景。
+
+`distance_trial` 仅在 L 系同高、同距、面向条带正面的自动横扫上尝试改变 z。
+候选必须在不改变相机、各站 x/y、姿态与阈值的情况下，每站都 `ok` 且每枚标记均可见。
+看到 `candidate` 时只替换原命令的 `--distance`，把结果写入另一文件进行复核。
+最多试 40 个距离，并限制额外标记投影数为 65,536。未找到、未试算或不适用均不代表无解。
+例如同一相机对 channel_B 取 y = −0.57 m，全高入画至少约 1.669 m，30 px 又要求不超过 1.6 m。
+可以复查画幅、标记尺寸、分段覆盖条件。同一次对焦还要能看清条带及屏幕虚像（约在两倍镜面距离处），须靠实拍验证。
+
+### 复用报告中的站位
 
 ```powershell
-python -m mirror_cli visibility --layout L.json --camera camera.json --distance 0.6 [--x-min -0.2 --x-max 0.2 --x-step 0.1 --y 0] [--path path.json] [--output report.json]
+python -m mirror_cli visibility --layout out/bench_A/template.json --camera out/bench_A/demo-camera.json --path out/bench_A/nearer.json --output out/bench_A/recheck.json
 ```
 
-- `--layout` 可以是登记的 layout.json，也可以是 template.json（标称几何，打印前预估）。
-- `camera.json`：`width_px`、`height_px`、`fx_px/fy_px`（或 `hfov_deg`）、可选 `cx_px/cy_px`、
-  `source`（`calibrated` | `estimated` | `nominal`）。针孔模型、不含畸变。
-- 缺省生成面向条带的横向扫描站位；`--path path.json`（`{"frame": "L"|"M", "stations": [{"station_id", "T"}]}`）
-  给出实际路径，`frame: "M"` 时用布局的 `T_M_L` 转换。相机系 C：x 右、y 下、z 沿光轴向前。
-- 每站输出：可见条带、每枚标记的最小/最大边像素、前缩比（投影边长比）、入射角、面积比
-  `area_ratio`（投影面积 / 正对面积）、`required_distance_for_all_tags_m`，以及两距离对焦提示
-  （条带在 d、屏幕虚像约 2d，须同一对焦配置下都清晰）。
-- 标记“可见”需满足：相机在印刷面一侧（`front_facing`）、全部角点在画面内（留边框）、最小边 ≥ 阈值的一半（15 px）、前缩比 ≥ 0.2 且
-  面积比 ≥ 0.2（相当于入射角 < ~78°）；介于该下限与 30 px / 0.5 之间的仍算可见但记为 `degraded`。
-- 每站的 `framing_distance_range_m` 给出沿当前光轴平移时全部角点入画的 L 原点深度区间（米）。`min` 为下界，`max` 为上界；`max: null` 表示无上界，整个字段为 `null` 表示无解。对偏心主点，左右上下分别按到各自图像边界的可用像素数求解。正反面、像素大小和前缩条件在实际站位另行判定。
-- `required_distance_for_all_tags_m` 保留区间下界以兼容旧报告。跨站共用同一深度时读取 `summary.common_framing_distance_range_m`，它是所有站位入画区间的交集。
-- 状态：`ok`；`degraded`（标记 < 30 px、前缩比 < 0.5、两条太近、每条可见标记太少、`grazing_view`：
-  可见标记入射角 > `max_incidence_deg`（默认 60°，见 `thresholds`）——绕对角轴倾斜的“塌缩菱形”
-  边长比接近 1，只看前缩比会漏检）；
-  `insufficient`（只剩单侧或无标记）。退出码 0 仅当全部站位 `ok`。
-- **估计/标称相机模型只作布局诊断**，报告带 `camera_model_is_estimate: true` 与免责声明；
-  PR-06 标定后必须用实测模型重跑。
+保留布局、相机与路径原件。报告中的 `diagnostic_version`、`layout_evidence`、`camera_model`、
+`thresholds` 及逐站 `T`、`T_L_C` 可用来复查。传入新报告时沿用其中站位及两项可配置阈值，显式参数优先。
+命令使用本次指定的相机和布局重新投影，不复用旧结论。`reused_path` 列出改变的已记录条件与资格声明、
+与旧结果不同的站位序号（从 0 开始）和有差异的汇总项。`input` 和 `distance_trial` 不参加比对。原横扫参数与候选应另跑横扫复核。
+报告缺诊断版本或无法恢复阈值时，请找回原件。也可以单独提供只包含 `stations` 的路径，明确指定阈值。
+站位由这份路径文件提供，若连站位和旧结果
+一起改过，重算一致也无法证明原件未变。请保留原文件，给新报告指定不同的输出位置。
+传入 `--path` 后不使用横扫参数（包括 `--distance`），也不生成横扫候选。
+要改变距离，可按原报告 `input.raster` 中的参数重新横扫，或另存站位文件并修改相应变换。
+更早的报告缺少完整旋转，需要原始路径文件或原横扫命令。任何版本均不据此判断镜面成像或定量资格。
 
 ## 6. 未验证事项
 

@@ -129,7 +129,7 @@ def _rotation_angle(rotation) -> float:
     return math.atan2(sine, cosine)
 
 
-def _strip_poses(strips, template, relations, assumptions):
+def resolve_strip_poses(strips, template, relations, assumptions):
     """在同一 L 系中求两条顶端的位置和姿态。显式位姿作为锚点。"""
     ids = [s["strip_id"] for s in strips]
     poses = {}
@@ -304,7 +304,7 @@ def build_layout(template: dict, measurement: dict) -> dict:
     if not isinstance(relations_in, dict):
         raise ContractError(f"{where}: strip_relations 必须是对象")
     measured_strips = sorted(measured_strips, key=lambda strip: template_strips[strip["strip_id"]]["x_center_layout_mm"])
-    poses, pose_sources, relations_out = _strip_poses(measured_strips, template, relations_in, assumptions)
+    poses, pose_sources, relations_out = resolve_strip_poses(measured_strips, template, relations_in, assumptions)
     strips_out = []
     for s in measured_strips:
         sid = s["strip_id"]
@@ -732,6 +732,7 @@ __all__ = [
     "load_registry",
     "parse_measurement_value",
     "register_layout",
+    "resolve_strip_poses",
     "rebuild_index",
     "write_json",
 ]

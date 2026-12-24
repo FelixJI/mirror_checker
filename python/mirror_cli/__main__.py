@@ -79,38 +79,96 @@ def _cmd_layout_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_output_paths(inputs, outputs) -> None:
+    protected = [Path(p) for p in inputs if p]
+    for output_path in outputs:
+        if output_path is None:
+            continue
+        target = Path(output_path)
+        for original in protected:
+            if target.resolve() == original.resolve() or (target.exists() and original.exists() and target.samefile(original)):
+                raise ContractError(f"输出路径冲突：{target} 与 {original} 指向同一文件，已保护输入和另一输出")
+        protected.append(target)
+
+
 def _cmd_visibility(args: argparse.Namespace) -> int:
     import json
 
     from mirror_core import layout as layout_mod
     from mirror_core import visibility as vis
 
-    layout = vis.load_layout_for_visibility(args.layout)
-    camera, camera_doc = vis.load_camera(args.camera)
+    _check_output_paths((args.layout, args.camera, args.path), (args.output,))
+    try:
+        layout = vis.load_layout_for_visibility(args.layout)
+        camera, _ = vis.load_camera(args.camera)
+        previous = None
+        if args.path:
+            path_doc = layout_mod.load_json_document(args.path, "--path")
+            if not isinstance(path_doc, dict) or not isinstance(path_doc.get("stations"), list):
+                raise ContractError(f"{args.path}: 必须是含 stations 数组的对象")
+            stations = path_doc["stations"]
+            for i, st in enumerate(stations):
+                if not isinstance(st, dict):
+                    raise ContractError(f"{args.path}: stations[{i}] 必须是含 T 的对象")
+                if "frame" in path_doc:
+                    st.setdefault("frame", path_doc["frame"])
+            # 残缺报告不能静默退回普通路径的默认阈值。用户自定义的纯站位文件仍可独立使用。
+            report_keys = ("diagnostic_version", "layout_evidence", "distance_trial", "thresholds")
+            if (any(key in path_doc for key in report_keys)
+                    or ("summary" in path_doc and "camera_model" in path_doc)):
+                version = path_doc.get("diagnostic_version")
+                if not isinstance(version, str) or not version.strip():
+                    raise ContractError(f"{args.path}: 报告缺少有效 diagnostic_version，请找回原报告，"
+                                        "或提供独立站位文件并指定阈值")
+                previous = path_doc
+        else:
+            stations = vis.raster_stations(args.x_min, args.x_max, args.x_step, args.y, args.distance, frame=args.frame)
+        options = {"min_tag_px": args.min_tag_px, "min_foreshortening": args.min_foreshortening}
+        if previous:
+            saved = previous.get("thresholds")
+            if not isinstance(saved, dict):
+                raise ContractError(f"{args.path}: 报告缺少 thresholds，请核对原报告或提供独立站位文件")
+            for field, override in options.items():
+                if override is None:
+                    if saved.get(field) is None:
+                        raise ContractError(f"{args.path}: 报告缺少 thresholds.{field}，请核对原报告或显式指定参数")
+                    options[field] = saved[field]
+        inputs = {"camera_file": str(args.camera), "layout_file": str(args.layout),
+                  "path": str(args.path) if args.path else "raster"}
+        if not args.path:
+            inputs["raster"] = {k: getattr(args, k) for k in ("x_min", "x_max", "x_step", "y", "distance", "frame")}
+        report = vis.evaluate_path(layout, camera, stations, options=options, raster=not args.path, extra=inputs)
+    except (ArithmeticError, RecursionError) as exc:
+        raise ContractError("visibility: 数值或嵌套超出范围，请核对相机、布局和站位输入的单位及数量级") from exc
     if args.path:
-        path_doc = layout_mod.load_json_document(args.path, "--path")
-        if not isinstance(path_doc, dict) or not isinstance(path_doc.get("stations"), list):
-            raise ContractError(f"{args.path}: 必须是含 stations 数组的对象")
-        stations = path_doc["stations"]
-        for st in stations:
-            st.setdefault("frame", path_doc.get("frame", "L"))
-    else:
-        stations = vis.raster_stations(args.x_min, args.x_max, args.x_step, args.y, args.distance, frame=args.frame)
-    options = {"min_tag_px": args.min_tag_px, "min_foreshortening": args.min_foreshortening}
-    report = vis.evaluate_path(
-        layout,
-        camera,
-        stations,
-        options=options,
-        extra={"camera_file": str(args.camera), "layout_file": str(args.layout), "path": "raster" if not args.path else str(args.path)},
-    )
+        print("按 --path 给出的姿态重新投影，忽略横扫参数（包括 --distance）。")
+    if previous:
+        labels = {"schema_version": "数据版本", "diagnostic_version": "诊断版本", "disclaimer": "适用边界",
+                  "layout_id": "布局编号", "layout_evidence": "布局几何与来源", "template": "模板",
+                  "camera_model": "相机参数与来源", "thresholds": "阈值",
+                  "calibration_verified": "标定核验声明", "quantitative": "定量声明",
+                  "camera_model_is_estimate": "相机估计声明"}
+        changes = [key for key in labels if previous.get(key) != report[key]]
+        changed = [i for i, (old, new) in enumerate(zip(previous["stations"], report["stations"])) if old != new]
+        totals = [key for key in ("summary", "coverage") if previous.get(key) != report[key]]
+        report["reused_path"] = {"changed_conditions": changes, "changed_station_indices": changed,
+                                 "changed_summaries": totals, "not_compared": ["input", "distance_trial"]}
+        print("复走以各站 T 为准。未比对旧报告的输入路径、横扫参数和试算候选。")
+        print("复用报告中的站位。"
+              + ("条件有变化：" + "、".join(labels[k] for k in changes) if changes else "版本、几何、相机与阈值相同。"))
+        print(f"逐站结果与原报告有 {len(changed)} 个站位不同。")
+        if changed:
+            indices = "、".join(map(str, changed[:12]))
+            print(f"请按从 0 开始的站位序号核对：{indices}" + ("…（完整列表见 reused_path）" if len(changed) > 12 else ""))
+        if totals:
+            print("汇总或覆盖与原报告不同，请以本次投影为准，核对原始站位文件。")
     for line in vis.summarize_lines(report):
         print(line)
     if args.output:
-        layout_mod.write_json(args.output, report)
+        data = (json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        _export(Path(args.output), data)
         print(f"报告已写入: {args.output}")
     return 0 if report["summary"]["status"] == vis.STATUS_OK else 1
-
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -180,15 +238,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     sources = {"camera_intrinsics": args.camera_intrinsics, "screen_extrinsics": args.screen_extrinsics}
     if args.geometry_dir:
         sources = {kind: str(Path(args.geometry_dir) / name) for kind, name in cal.GEOMETRY_FILES.items()}
-    protected = [Path(p) for p in (args.session, args.measurement, *sources.values()) if p]
-    for output_path in (args.output, args.report):
-        if output_path is None:
-            continue
-        target = Path(output_path)
-        for original in protected:
-            if target.resolve() == original.resolve() or (target.exists() and original.exists() and target.samefile(original)):
-                raise ContractError(f"输出路径冲突：{target} 与 {original} 指向同一文件，已保护输入和另一输出")
-        protected.append(target)
+    _check_output_paths((args.session, args.measurement, *sources.values()), (args.output, args.report))
     if args.geometry_dir:
         missing = [p for p in sources.values() if not Path(p).is_file()]
         if missing:
@@ -362,12 +412,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_vis = sub.add_parser("visibility", help="检查整个扫描路径的视野与标记像素（PR-05；估计相机模型仅作诊断）")
     p_vis.add_argument("--layout", required=True, help="layout.json 或 template.json（标称几何）")
     p_vis.add_argument("--camera", required=True, help="相机模型 JSON（px、fx/fy 或 hfov、source）")
-    p_vis.add_argument("--path", help="扫描路径 JSON（stations 含 T；frame 为 L 或 M）")
+    p_vis.add_argument("--path", help="站位 JSON 或本命令生成的报告（复用站位和可配置阈值，重新投影）")
     p_vis.add_argument("--x-min", type=float, default=-0.2)
     p_vis.add_argument("--x-max", type=float, default=0.2)
     p_vis.add_argument("--x-step", type=float, default=0.1)
     p_vis.add_argument("--y", type=float, default=0.0, help="横向扫描的高度（站位坐标系，米）")
-    p_vis.add_argument("--distance", type=float, default=0.6, help="相机到条带平面的距离（米）")
+    p_vis.add_argument("--distance", type=float, default=0.6, help="横扫站位在所选坐标系内的 z（米），默认 L 系")
     p_vis.add_argument("--frame", choices=["L", "M"], default="L", help="--path 缺省时站位所用坐标系")
     p_vis.add_argument("--min-tag-px", type=float, default=None)
     p_vis.add_argument("--min-foreshortening", type=float, default=None)
