@@ -160,7 +160,8 @@ const selected = id => jobs.find(j=>j.job_id===id);
 const short = id => id.slice(0,8);
 const sourceName = r => r.source.station_id || r.source.session_id?.trim() || '任务 '+short(r.job_id);
 const label = j => j.source_label?.trim() || '名称为空白';
-const kind = j => kinds[j.result_kind] || states[j.status];
+const kind = j => j.needs_original_runtime ? '需原版本' : kinds[j.result_kind] || states[j.status];
+const pending = j => !j.needs_original_runtime && ['queued','running'].includes(j.status);
 const distances = p => '眼点 '+p.eye_distance_m+' m · 目标 '+p.target_distance_m+' m';
 const inspection = j => j.result_kind==='inspection_only';
 const fmt = (x,digits=6) => Number.isFinite(x) ? x.toFixed(digits).replace(/^-0(\.0+)?$/,'0$1') : '—';
@@ -296,7 +297,7 @@ function render() {
   renderRows();
   syncForm();
   const j=selected(active);
-  const key=[active,j?.status,baseline,selected(baseline)?.status].join(':');
+  const key=[active,j?.status,j?.needs_original_runtime,baseline,selected(baseline)?.status].join(':');
   if (shown===key) return;
   const panel=clearDetails(key);
   const turn=revision;
@@ -332,6 +333,16 @@ function render() {
   }
   if (j.status!=='succeeded') {
     add(panel,'p',distances(j.parameters));
+    if (j.needs_original_runtime) {
+      add(panel,'p','本次程序或依赖锁与任务登记不同，未接手这条中断任务。请关闭工作台，用原启动包打开同一任务目录继续。','note');
+      add(panel,'p','所需程序提交');
+      add(panel,'code',j.input?.code_commit || '未记录');
+      add(panel,'p','所需依赖锁');
+      add(panel,'code',j.input?.dependency_lock_sha256 || '未记录');
+      add(panel,'p','也可先下载原包。用当前版本重算会另存一条记录。');
+      link(panel,'下载原始包','/'+id+'/source.zip');
+      return;
+    }
     if (j.error) add(panel,'output',j.error);
     add(panel,'p',j.status==='failed'?'原包已保留。先核对失败原因。缺帧或标记异常时请换用完整的模拟包，勿拼接两次采集。':'结果尚未生成，暂不比较。');
     link(panel,'下载原始包','/'+id+'/source.zip');
@@ -390,7 +401,7 @@ async function refresh(options={}) {
     setMode('archive');
   }
   render();
-  if (jobs.some(j=>['queued','running'].includes(j.status))) {
+  if (jobs.some(pending)) {
     timer=setTimeout(()=>refresh().catch(fail),900);
   }
 }
@@ -424,7 +435,7 @@ async function submit() {
       if (rechecking) pauseCapture(j.job_id,e);
       else fail(e);
     }
-    if (jobs.some(j=>['queued','running'].includes(j.status))) refresh().catch(fail);
+    if (jobs.some(pending)) refresh().catch(fail);
   }
   finally {busy=false;syncForm()}
 }
