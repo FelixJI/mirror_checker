@@ -107,6 +107,38 @@ class VisibilityCliTests(unittest.TestCase):
                 self.assertIn("markers[0]", message)
                 self.assertEqual(self.output.read_bytes(), prior)
 
+    def test_damaged_report_cannot_silently_change_the_replay_threshold(self):
+        self.invoke("--distance", ".8", "--y", "-.21", "--min-tag-px", "70", code=1)
+        before = self.output.read_bytes()
+        for value in (None, "", 2, False):
+            with self.subTest(version=value):
+                saved = json.loads(before)
+                if value is None:
+                    del saved["diagnostic_version"]
+                else:
+                    saved["diagnostic_version"] = value
+                damaged = self.write("missing-version", saved)
+                msg = self.invoke("--path", damaged, code=1)
+                self.assertIn("diagnostic_version", msg)
+                self.assertEqual(self.output.read_bytes(), before)
+
+    def test_verify_scope_of_a_report_replay_and_retain_estimate(self):
+        self.camera = self.write("angle", dict(width_px=1920, height_px=1080, source="calibrated", hfov_deg=62))
+        self.invoke("--distance", ".8", "--y", "-.21")
+        saved = json.loads(self.output.read_bytes())
+        self.camera = self.write("from-report", saved["camera_model"])
+        saved.update(layout_id="other", disclaimer="已核验标定档案")
+        saved["input"]["raster"]["distance"] = 4
+        prior = self.write("modified", saved)
+        message = self.invoke("--path", prior)
+        repeated = json.loads(self.output.read_bytes())
+        self.assertTrue(repeated["camera_model_is_estimate"])
+        self.assertFalse(repeated["calibration_verified"])
+        self.assertEqual(repeated["camera_model"], saved["camera_model"])
+        self.assertEqual(set(repeated["reused_path"]["changed_conditions"]), {"layout_id", "disclaimer"})
+        self.assertIn("distance_trial", repeated["reused_path"]["not_compared"])
+        self.assertIn("未比对", message)
+
     def test_output_links_cannot_replace_inputs(self):
         original = self.camera.read_bytes()
         for kind in ("hardlink_to", "symlink_to"):

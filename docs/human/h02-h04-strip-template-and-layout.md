@@ -180,8 +180,8 @@ $measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' |
 ### 先核对输入
 
 - `--layout` 可用 template.json 预估，标称尺寸按毫米换算成米，假定 L 系与镜面参考系 M 重合。
-  若角点和印刷用的边长、中心坐标对不上，请找回生成打印件时的模板，勿手改角点来消除提示。
-  登记的 layout.json 则使用各标记在 L 系的四角和记录中的 `T_M_L`。请核对安装编号、实测方法、误差和假定项。
+  若角点和印刷用的边长、中心坐标或标称间距对不上，请找回生成打印件时的模板，勿手改角点来消除提示。
+  登记的 layout.json 则使用各标记在 L 系的四角和记录中的 `T_M_L`。遇到明确的横纵尺寸与角点冲突时会停止。旧档未写分轴尺寸时只能按角点计算。请核对安装编号、实测方法、误差和假定项。
   `synthetic` 表示合成，`device` 仅为来源声明。两者均不会自动获得实物资格。
 - `--camera` 所用 JSON 应与采集的输出画幅、裁切、相机和焦距对应。宽高为 `width_px`、`height_px`。
   有内参时填写 `fx_px/fy_px/cx_px/cy_px`。也可仅给水平视场角 `hfov_deg` 估算焦距。
@@ -189,6 +189,8 @@ $measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' |
   缺主点时使用画幅中心，缺 fy 时用 fx。报告在 `camera_model.derived_fields` 标出推导或默认项。
   `source` 支持 `estimated`、`nominal` 和 `calibrated`。最后一项只是用户声明，本命令不读取或验证标定档案。
   由视场角推得焦距仍标记为估计。针孔投影不含畸变或实际清晰度。
+  优先保留原相机文件。也可把本版报告的整个 `camera_model` 对象单独另存并传给 `--camera`。
+  命令会按 `derived_fields` 和原始视场角重新推导并核对数值。只摘录 fx 会丢失这项来源信息。
 - 横扫可选 `--x-min`、`--x-max`、`--x-step`、`--y`、`--distance` 和 `--frame L` 或 `--frame M`。
   `--distance` 给出所选坐标系的 z 坐标，单位为米。相机朝向该系的负 z 方向。
   自定义姿态用 `--path path.json`，根对象的 `stations` 数组逐站记录 `station_id`、`frame` 和
@@ -245,7 +247,9 @@ python -m mirror_cli visibility --layout out/bench_A/template.json --camera out/
 保留布局、相机与路径原件。报告中的 `diagnostic_version`、`layout_evidence`、`camera_model`、
 `thresholds` 及逐站 `T`、`T_L_C` 可用来复查。传入新报告时沿用其中站位及两项可配置阈值，显式参数优先。
 命令使用本次指定的相机和布局重新投影，不复用旧结论。`reused_path` 列出改变的已记录条件与资格声明、
-与旧结果不同的站位序号（从 0 开始）和有差异的汇总项。站位由这份路径文件提供，若连站位和旧结果
+与旧结果不同的站位序号（从 0 开始）和有差异的汇总项。`input` 和 `distance_trial` 不参加比对。原横扫参数与候选应另跑横扫复核。
+报告缺诊断版本或无法恢复阈值时，请找回原件。也可以单独提供只包含 `stations` 的路径，明确指定阈值。
+站位由这份路径文件提供，若连站位和旧结果
 一起改过，重算一致也无法证明原件未变。请保留原文件，给新报告指定不同的输出位置。
 传入 `--path` 后不使用横扫参数（包括 `--distance`），也不生成横扫候选。
 要改变距离，可按原报告 `input.raster` 中的参数重新横扫，或另存站位文件并修改相应变换。

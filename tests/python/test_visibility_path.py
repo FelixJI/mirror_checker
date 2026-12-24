@@ -151,6 +151,49 @@ class PathPlanningTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "fx_px.*hfov_deg"):
             vis.CameraModel.from_mapping(dict(args, hfov_deg=90))
 
+    def test_nominal_positions_and_registered_edges_have_to_match_the_record(self):
+        # 100 mm 基线在 z=.8 m 时投影 200 px，低于 0.15 × 1920。200 mm 则投影 400 px。
+        good = self.nominal_layout(targets.build_template("bench_A", center_separation_mm=100))
+        self.assertEqual(self.sweep(.8, arrangement=good)["summary"]["degraded"], 5)
+        bad = {**self.template, "nominal_center_separation_mm": 100}
+        with self.assertRaisesRegex(ContractError, "nominal_center_separation_mm"):
+            self.nominal_layout(bad)
+        record = _measurement(bad)
+        record.update(provenance="synthetic", strip_relations={})
+        with self.assertRaisesRegex(ContractError, "nominal_center_separation_mm"):
+            self.sweep(.8, arrangement=layout.build_layout(bad, record))
+
+        def registered(side):
+            m = _measurement(self.template)
+            m.update(provenance="synthetic", strip_relations={})
+            for axis in ("horizontal_m", "vertical_m"):
+                m["strips"][0]["tag_side"][axis]["measured"]["value"] = side
+            return layout.build_layout(self.template, m)
+
+        wide, narrow = registered(.030), registered(.012)
+        self.assertEqual(self.sweep(.8, arrangement=narrow)["summary"]["degraded"], 5)
+        original = self.sweep(.8, arrangement=wide)
+        self.assertEqual(original["summary"]["ok"], 5)
+        left = original["layout_evidence"]["strips"][0]["markers"][0]
+        self.assertEqual(left["side_length_m"]["measured"]["horizontal_m"], .030)
+        for old, small in zip(wide["strips"][0]["markers"], narrow["strips"][0]["markers"]):
+            old["side_length_m"] = small["side_length_m"]
+        with self.assertRaisesRegex(ContractError, "side_length_m"):
+            self.sweep(.8, arrangement=wide)
+
+    def test_reuse_extracted_camera_preserves_derivation_and_rejects_conflicts(self):
+        for settings in (dict(hfov_deg=62), dict(hfov_deg=110, cx_px=440), dict(fx_px=1600),
+                         dict(fx_px=554.3, width_px=640, height_px=480, hfov_deg=60)):
+            with self.subTest(camera=settings):
+                data = dict(width_px=1920, height_px=1080, source="calibrated", note="合成测试")
+                data.update(settings)
+                before = vis.CameraModel.from_mapping(data)
+                restored = vis.CameraModel.from_mapping(before.to_dict())
+                self.assertEqual(restored.to_dict(), before.to_dict())
+                self.assertEqual("fx_px" in dict(restored.derived), "fx_px" not in data)
+                with self.assertRaisesRegex(ContractError, "fx_px|hfov_deg"):
+                    vis.CameraModel.from_mapping({**before.to_dict(), "fx_px": 1200})
+
     def test_invalid_rotation_and_identity_collisions_cannot_look_like_success(self):
         stations = vis.raster_stations(0, .1, .1, -.21, .8)
         for value in (-1, 2):

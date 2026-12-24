@@ -112,7 +112,14 @@ def _cmd_visibility(args: argparse.Namespace) -> int:
                     raise ContractError(f"{args.path}: stations[{i}] 必须是含 T 的对象")
                 if "frame" in path_doc:
                     st.setdefault("frame", path_doc["frame"])
-            if "diagnostic_version" in path_doc:
+            # 残缺报告不能静默退回普通路径的默认阈值。用户自定义的纯站位文件仍可独立使用。
+            report_keys = ("diagnostic_version", "layout_evidence", "distance_trial", "thresholds")
+            if (any(key in path_doc for key in report_keys)
+                    or ("summary" in path_doc and "camera_model" in path_doc)):
+                version = path_doc.get("diagnostic_version")
+                if not isinstance(version, str) or not version.strip():
+                    raise ContractError(f"{args.path}: 报告缺少有效 diagnostic_version，请找回原报告，"
+                                        "或提供独立站位文件并指定阈值")
                 previous = path_doc
         else:
             stations = vis.raster_stations(args.x_min, args.x_max, args.x_step, args.y, args.distance, frame=args.frame)
@@ -136,7 +143,8 @@ def _cmd_visibility(args: argparse.Namespace) -> int:
     if args.path:
         print("按 --path 给出的姿态重新投影，忽略横扫参数（包括 --distance）。")
     if previous:
-        labels = {"diagnostic_version": "诊断版本", "layout_evidence": "布局几何与来源", "template": "模板",
+        labels = {"schema_version": "数据版本", "diagnostic_version": "诊断版本", "disclaimer": "适用边界",
+                  "layout_id": "布局编号", "layout_evidence": "布局几何与来源", "template": "模板",
                   "camera_model": "相机参数与来源", "thresholds": "阈值",
                   "calibration_verified": "标定核验声明", "quantitative": "定量声明",
                   "camera_model_is_estimate": "相机估计声明"}
@@ -144,7 +152,8 @@ def _cmd_visibility(args: argparse.Namespace) -> int:
         changed = [i for i, (old, new) in enumerate(zip(previous["stations"], report["stations"])) if old != new]
         totals = [key for key in ("summary", "coverage") if previous.get(key) != report[key]]
         report["reused_path"] = {"changed_conditions": changes, "changed_station_indices": changed,
-                                 "changed_summaries": totals}
+                                 "changed_summaries": totals, "not_compared": ["input", "distance_trial"]}
+        print("复走以各站 T 为准。未比对旧报告的输入路径、横扫参数和试算候选。")
         print("复用报告中的站位。"
               + ("条件有变化：" + "、".join(labels[k] for k in changes) if changes else "版本、几何、相机与阈值相同。"))
         print(f"逐站结果与原报告有 {len(changed)} 个站位不同。")

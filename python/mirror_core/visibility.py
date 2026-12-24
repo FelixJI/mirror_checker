@@ -13,7 +13,7 @@ PR-06 之前允许使用标称/估计相机模型做布局诊断，报告中明�
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .contracts import ContractError, check_number, check_positive_int
 from .layout import load_json_document, load_layout
@@ -50,6 +50,8 @@ class CameraModel:
     def from_mapping(cls, doc: object, where: str = "camera.json") -> "CameraModel":
         if not isinstance(doc, dict):
             raise ContractError(f"{where}: 根节点必须是对象")
+        if "derived_fields" in doc or "input_hfov_deg" in doc:
+            return cls._from_snapshot(doc, where)
         w = check_positive_int(doc.get("width_px"), "width_px", where)
         h = check_positive_int(doc.get("height_px"), "height_px", where)
         fx, fy, cx, cy = doc.get("fx_px"), doc.get("fy_px"), doc.get("cx_px"), doc.get("cy_px")
@@ -92,7 +94,26 @@ class CameraModel:
                 )
             note_hfov = f"同时提供了 hfov_deg={hfov:g}°，投影按 fx_px={fx:g} 计算。"
         return cls(w, h, fx, fy, cx, cy, source, note_hfov + str(doc.get("note", "")),
-                   str(doc.get("camera_id", "")), hfov, derived)
+                   str(doc.get("camera_id", "")), doc.get("hfov_deg"), derived)
+
+    @classmethod
+    def _from_snapshot(cls, doc: dict, where: str):
+        # 不能把快照里已经填好的 fx/fy 和主点再次当作原始输入，否则会丢失推导来源。
+        derived = doc.get("derived_fields")
+        if not isinstance(derived, dict) or "input_hfov_deg" not in doc:
+            raise ContractError(f"{where}: 相机快照缺少 derived_fields 或 input_hfov_deg，请使用原相机文件")
+        data = {key: doc.get(key) for key in ("width_px", "height_px", "fx_px", "fy_px", "cx_px", "cy_px",
+                                               "camera_id", "source") if key not in derived}
+        data["hfov_deg"] = doc["input_hfov_deg"]
+        camera = cls.from_mapping(data, where)
+        if dict(camera.derived) != derived:
+            raise ContractError(f"{where}: derived_fields 与相机快照不符，请使用原相机文件")
+        for key in ("fx_px", "fy_px", "cx_px", "cy_px", "hfov_deg"):
+            recorded = check_number(doc.get(key), key, where)
+            if not math.isclose(recorded, getattr(camera, key), rel_tol=1e-12, abs_tol=1e-12):
+                basis = derived.get(key, "fx_px 与主点" if key == "hfov_deg" else "快照输入")
+                raise ContractError(f"{where}: {key} 与 {basis} 的推导值不符，请使用原相机文件")
+        return replace(camera, note=str(doc.get("note", camera.note)))
 
     @property
     def hfov_deg(self) -> float:
@@ -441,12 +462,48 @@ def _pose(mapping, where):
     return transform
 
 
+def _check_nominal_centers(template):
+    strips = template.get("strips")
+    if strips is None:  # 旧登记布局只记录模板标识。
+        return
+    if not isinstance(strips, list) or not all(isinstance(s, dict) for s in strips):
+        raise ContractError("template.strips 必须是条带数组")
+    if len(strips) == 2 and "nominal_center_separation_mm" in template:
+        gap = check_number(template["nominal_center_separation_mm"], "nominal_center_separation_mm",
+                           "template", minimum=0)
+        centers = sorted(check_number(s.get("x_center_layout_mm"), "x_center_layout_mm", "template") for s in strips)
+        if abs(centers[0] + gap / 2) > 1e-6 or abs(centers[1] - gap / 2) > 1e-6:
+            raise ContractError("template: x_center_layout_mm 与 nominal_center_separation_mm "
+                                "或双条顶端中点原点不符，请核对打印原件")
+
+
+def _check_recorded_size(marker, where):
+    """新布局的两组轴向记录均要对应角点。旧版单一标量无法说明每个方向。"""
+    record = marker.get("side_length_m")
+    meta = record.get("measured") if isinstance(record, dict) else None
+    if not isinstance(meta, dict):
+        return
+    corners = marker["corners_layout_m"]
+    for axis, edges in (("horizontal", ((0, 1), (3, 2))), ("vertical", ((0, 3), (1, 2)))):
+        detail = meta.get(axis)
+        values = []
+        if isinstance(detail, dict) and "value" in detail:
+            values.append(check_number(detail["value"], f"{axis}.value", where, minimum=0))
+        if axis + "_m" in meta:
+            values.append(check_number(meta[axis + "_m"], axis + "_m", where, minimum=0))
+        # layout 在米制坐标系各轴舍入至 1e-6；两端合计距离误差最多 sqrt(3) × 1e-6。
+        for size in values:
+            if any(abs(math.dist(corners[i], corners[j]) - size) > 2e-6 for i, j in edges):
+                raise ContractError(f"{where}: {axis} 与 corners_layout_m 不符，请核对原登记表和布局版本")
+
+
 def _layout_evidence(layout, transform):
     """仅保存实际使用的几何和登记依据，不复制照片、操作者和其他无关资料。"""
     if (transform.from_frame, transform.to_frame) != ("L", "M"):
         raise ContractError("layout.json: mirror_reference.T_M_L 必须从 L 到 M")
     if not isinstance(layout.get("template", {}), dict):
         raise ContractError("layout.json: template 必须是模板引用对象")
+    _check_nominal_centers(layout.get("template", {}))
     if layout.get("provenance", "unknown") not in ("synthetic", "device", "unknown"):
         raise ContractError("layout.json: provenance 来源须为 synthetic、device 或 unknown")
     strips, seen = [], set()
@@ -460,7 +517,8 @@ def _layout_evidence(layout, transform):
             corners = m["corners_layout_m"]
             if not all(math.isfinite(v) for corner in corners for v in corner):
                 raise ContractError(f"layout.json: {sid} #{m['tag_id']} 的 corners_layout_m 必须为有限数值")
-            markers.append({"tag_id": m["tag_id"], "corners_layout_m": corners})
+            _check_recorded_size(m, f"layout.json: {sid} #{m['tag_id']} 的 side_length_m")
+            markers.append({k: m[k] for k in ("tag_id", "corners_layout_m", "side_length_m") if k in m})
         strips.append({"strip_id": sid, "pose_source": strip.get("pose_source"), "markers": markers})
     measurement = layout.get("measurement", {})
     reference = layout["mirror_reference"]
@@ -743,6 +801,7 @@ def _nominal_strips(template):
                     raise ContractError(f"{field}[{index}] 与标记中心或 tag_side_mm 不符，请使用打印时的原模板")
             markers.append({"tag_id": marker["tag_id"], "corners_layout_m": [[v / 1000 for v in c] for c in corners]})
         strips.append({"strip_id": strip["strip_id"], "markers": markers})
+    _check_nominal_centers(template)
     return strips
 
 
