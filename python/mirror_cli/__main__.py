@@ -254,7 +254,7 @@ def _cmd_solve(args):
         raise ContractError(job["error"] or job["status"])
     folder = output / ident
     folder.mkdir(exist_ok=True)
-    report = json.loads(jobs.read(ident, "report"))
+    report = jobs.report(ident)
     _export(folder / "job.json", json.dumps(job, ensure_ascii=False, indent=2).encode())
     _export(folder / "report.zip", report_zip(report))
     if report["status"] == "synthetic":

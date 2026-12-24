@@ -1,0 +1,176 @@
+"""只读工作台归档。对照只使用已保存的模型指标，不再次求解。"""
+from __future__ import annotations
+
+import json
+import math
+import re
+
+from .canonical import canonical_json_bytes, canonical_sha256
+from .contracts import PROVENANCES, ContractError, check_identifier, check_number, check_positive_int, check_sha256
+
+
+def _text(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("缺少文本")
+    return value
+
+
+def _numbers(values, size):
+    if not isinstance(values, list) or len(values) != size:
+        raise ValueError("坐标或区间维度错误")
+    return [check_number(v, "分量", "报告") for v in values]
+
+
+def _result(report):
+    source = report["source"]
+    if (source["kind"] == "session" and report["status"] == "inspection_only" and "observation" not in report
+            and "station_id" not in source and source["provenance"] in PROVENANCES):
+        return "inspection_only", _text(source["session_id"])
+    if (source["kind"] == "simulation" and report["status"] == "synthetic"
+            and source.get("provenance", "synthetic") == "synthetic" and "session_id" not in source):
+        observation = report["observation"]
+        label = check_identifier(source["station_id"], "station_id", "报告")
+        if observation["station_id"] == label and observation["provenance"] == "synthetic":
+            if observation["status"] == "model_inference" and isinstance(observation["metrics"], dict):
+                return "simulation", label
+            if observation["status"] == "unavailable" and observation["metrics"] is None:
+                return "unavailable", label
+    raise ValueError("来源与结果类别不符")
+
+
+def report_summary(job, data):
+    """历史只读小型报告，单条损坏时仍保留任务及原包入口。"""
+    if job["status"] == "succeeded":
+        try:
+            report = json.loads(data)
+            if (report["job_id"] == job["job_id"] and report["input"] == job["input"]
+                    and report["parameters"] == job["parameters"]):
+                kind, label = _result(report)
+                label.encode("utf-8")
+                return kind, label
+        except (KeyError, TypeError, ValueError, RecursionError):
+            pass
+    return None, None
+
+
+def _check_observation(obs, params, quality):
+    from .station import _pose
+
+    active = check_positive_int(quality["active_pixels"], "active_pixels", "模型")
+    if (obs["quantitative"] is not False or quality["quantitative"] is not False
+            or obs["coverage"]["pixels"] != active):
+        raise ValueError("模拟观察的诊断资格或覆盖范围不符")
+    for key in ("metric_version", "angular_metric", "interval_method"):
+        _text(obs[key])
+    axes = obs["target_axes"]
+    if not isinstance(axes, list) or len(axes) != 2 or _text(axes[0]) == _text(axes[1]):
+        raise ValueError("目标坐标轴无效")
+    _pose(obs)
+    plane = obs["reference_plane"]
+    _numbers(plane["point_m"], 3)
+    normal = _numbers(plane["normal"], 3)
+    if normal[2] <= 0 or abs(math.hypot(*normal) - 1) > 1e-9:
+        raise ValueError("参考法线无效")
+    check_positive_int(plane["version"], "version", "参考平面")
+    _text(plane["source"])
+    _text(plane["uncertainty"])
+    xmin, xmax, ymin, ymax = _numbers(obs["bounds_m"], 4)
+    if xmin >= xmax or ymin >= ymax:
+        raise ValueError("孔径范围无效")
+
+    scene = obs["scene"]
+    step = check_number(scene["distance_step_m"], "distance_step_m", "场景", minimum=0)
+    for name in ("eye", "target"):
+        distance = _numbers(scene[name + "_m"], 3)[2]
+        if distance != params[name + "_distance_m"] or step >= distance:
+            raise ValueError("场景与距离不符")
+
+    metrics, intervals = obs["metrics"], obs["intervals"]
+    if obs["status"] == "unavailable":
+        _text(obs["reason"])
+        if intervals is not None:
+            raise ValueError("不可用的观察含有区间")
+        return
+    check_positive_int(obs["coverage"]["complete_cells"], "complete_cells", "模型")
+    for key in ("Mx", "My", "ratio"):
+        value = check_number(metrics[key], key, "模型推断", minimum=0)
+        low, high = _numbers(intervals[key], 2)
+        if not 0 < low <= value <= high:
+            raise ValueError("指标与距离敏感性区间不符")
+    change = check_number(metrics["ratio_change"], "ratio_change", "模型推断")
+    if (metrics["ratio"] != metrics["Mx"] / metrics["My"] or change != metrics["ratio"] - 1
+            or not math.isfinite(change * 100)):
+        raise ValueError("宽高比与倍率不符")
+
+
+def archived_report(job_id, inputs, parameters, created, data):
+    """对照与单条详情共用任务绑定检查，不以当前检出版本替代归档版本。"""
+    try:
+        report, inputs, params = json.loads(data), json.loads(inputs), json.loads(parameters)
+        canonical_json_bytes(report)  # 排除非有限数值与损坏的 Unicode，确保整份响应可读。
+        if (report["job_id"] != job_id or report["created_utc"] != created
+                or report["input"] != inputs or report["parameters"] != params
+                or report["support_status"] != "diagnostic" or report["quantitative"] is not False):
+            raise ValueError("报告与任务不符")
+        for key in ("session_sha256", "recipe_hash", "dependency_lock_sha256", "parameter_hash"):
+            check_sha256(inputs[key], key, "任务")
+        if inputs["calibration_id"] is not None:
+            _text(inputs["calibration_id"])
+        if not re.fullmatch("[0-9a-f]{40}", inputs["code_commit"]):
+            raise ValueError("代码版本不完整")
+        if (not isinstance(params, dict) or set(params) != {"eye_distance_m", "target_distance_m"}
+                or canonical_sha256(report["parameters"]) != inputs["parameter_hash"]
+                or any(not 0.01 <= check_number(v, k, "任务") <= 100 for k, v in params.items())):
+            raise ValueError("任务参数无效")
+        kind, _ = _result(report)
+        if kind == "inspection_only":
+            _text(report["reason"])
+            source = report["source"]
+            if any(source[key] != inputs[key] for key in ("recipe_hash", "calibration_id")):
+                raise ValueError("会话来源与任务不符")
+            if any(type(source[key]) is not int or source[key] < 0 for key in ("patches", "attempts", "frames")):
+                raise ValueError("会话记录数无效")
+        else:
+            _check_observation(report["observation"], params, report["quality"])
+        return report
+    except (KeyError, TypeError, ValueError, ArithmeticError, RecursionError) as exc:
+        raise ContractError(f"任务 {job_id} 的报告缺失、损坏或与归档条件不符。请换选完整任务，"
+                            "或在新任务目录中用原包复算。") from exc
+
+
+def _conditions(report):
+    kind, label = _result(report)
+    obs = report.get("observation", {})
+    scene = obs.get("scene")
+    return {
+        "source_label": label, "status": kind,
+        **{key: report["input"][key] for key in ("session_sha256", "recipe_hash", "calibration_id",
+                                                  "code_commit", "dependency_lock_sha256")},
+        **report["parameters"],
+        **{key: obs.get(key) for key in ("metric_version", "reference_plane", "T_M_P", "bounds_m",
+                                         "target_axes", "angular_metric", "interval_method")},
+        # 两个 z 距离已在 parameters 中单列，允许单独改变它们。
+        "scene": dict(scene, eye_m=scene["eye_m"][:2], target_m=scene["target_m"][:2]) if scene else None,
+    }
+
+
+def compare_reports(baseline, current):
+    before, after = _conditions(baseline), _conditions(current)
+    changes = [key for key in before if before[key] != after[key]]
+    kinds = (before["status"], after["status"])
+    delta = None
+    if "inspection_only" in kinds:
+        reason = "会话仅检查采集契约，没有成像指标。请选择同一模拟原包的两次有效回放。"
+    elif "unavailable" in kinds:
+        reason = "观察不可用，无法计算差值。请查看观察原因并调整距离，或换选有效的模拟回放。"
+    elif "session_sha256" in changes:
+        reason = "两次回放的原包不同，同名也无法直接比较。请用同一原包复算。"
+    elif set(changes) - {"eye_distance_m", "target_distance_m"}:
+        reason = "计算版本、参考或坐标条件不一致。请核对差异项，在同一版本下用同一原包复算。"
+    else:
+        a, b = (report["observation"]["metrics"] for report in (baseline, current))
+        delta = {"Mx": b["Mx"] - a["Mx"], "My": b["My"] - a["My"],
+                 "ratio_change_pp": (b["ratio_change"] - a["ratio_change"]) * 100}
+        reason = ("当前减基准，仅反映同一原包的合成模型推断。距离扰动区间只描述距离敏感性，"
+                  "无法据此判断实物。请固定一个距离，单独调整另一个距离复算。")
+    return dict(baseline=baseline, current=current, changes=changes, delta=delta, reason=reason)

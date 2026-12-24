@@ -15,6 +15,7 @@ import zipfile
 from contextlib import closing
 
 from .canonical import canonical_json_bytes, canonical_sha256, sha256_hex
+from .comparison import archived_report, report_summary
 from .contracts import ContractError
 from .session import SessionPackage
 
@@ -124,12 +125,29 @@ class Jobs:
             db.execute("UPDATE jobs SET status='queued',error=NULL WHERE inputs=? AND status='failed'", (key,))
             return db.execute("SELECT id FROM jobs WHERE inputs=?", (key,)).fetchone()[0]
 
-    def list(self):
+    def list(self, *, summaries=False):
+        column = "report" if summaries else "NULL"
         with closing(sqlite3.connect(self.db)) as db:
-            rows = db.execute("SELECT id,inputs,params,created,status,error FROM jobs ORDER BY rowid DESC")
-            return [dict(schema_version="1.0.0", job_id=i, input=json.loads(k), parameters=json.loads(p),
-                         created_utc=t, status=s, support_status="diagnostic", error=e or "")
-                    for i, k, p, t, s, e in rows]
+            rows = db.execute(f"SELECT id,inputs,params,created,status,error,{column} FROM jobs ORDER BY rowid DESC")
+            jobs = []
+            for i, k, p, t, s, e, report in rows:
+                job = dict(schema_version="1.0.0", job_id=i, input=json.loads(k), parameters=json.loads(p),
+                           created_utc=t, status=s, support_status="diagnostic", error=e or "")
+                if summaries:
+                    job["result_kind"], job["source_label"] = report_summary(job, report)
+                jobs.append(job)
+            return jobs
+
+    def report(self, job_id):
+        with closing(sqlite3.connect(self.db)) as db:
+            row = db.execute("SELECT status,inputs,params,created,report FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            raise ContractError("找不到任务，请刷新历史并重新选择。")
+        if row[0] in ("queued", "running"):
+            raise ContractError("任务尚未完成，请等待分析结束后重试。")
+        if row[0] != "succeeded":
+            raise ContractError("任务失败或已取消，请检查原包并重试，或换选已完成的任务。")
+        return archived_report(job_id, *row[1:])
 
     def read(self, job_id, kind):
         columns = {"report": "report", "result": "result", "source": "data"}
