@@ -13,8 +13,6 @@ from mirror_core.session import SessionPackage
 
 
 def _cmd_template(args: argparse.Namespace) -> int:
-    import json
-
     from mirror_core import targets
     from mirror_core.markers import builtin_family, load_codes_file
 
@@ -24,11 +22,11 @@ def _cmd_template(args: argparse.Namespace) -> int:
     overrides = {}
     if args.page_size:
         overrides["page_size"] = args.page_size
-    if args.tags_per_strip:
+    if args.tags_per_strip is not None:
         overrides["tags_per_strip"] = args.tags_per_strip
     template = targets.build_template(args.preset, family=family, **overrides)
     paths = targets.write_template(template, args.output, svg=not args.no_svg)
-    # 回读校验：写出的 template.json 必须通过语义校验，PDF 必须可解析
+    # PDF 已在发布前渲染。此处只回读模板的语义字段。
     targets.load_template(paths[0])
     print(f"条带模板已生成: {args.preset}（{template['title']}）")
     print(f"  页面: {template['page']['size']} 纵向，每段 {template['page']['segment_mm']:g} mm，标记边长 {template['strip']['tag_side_mm']:g} mm，间距 {template['strip']['pitch_mm']:g} mm")
@@ -36,46 +34,95 @@ def _cmd_template(args: argparse.Namespace) -> int:
         ids = [m["tag_id"] for m in strip["markers"]]
         print(f"  条带 {strip['strip_id']}: {strip['page_count']} 页，长 {strip['length_mm']:g} mm，ID {ids[0]}–{ids[-1]}")
     print(f"  标记族: {template['marker_family']['family']}（{len(template['marker_family']['codes'])} 码）")
-    print(f"  template_id: {template['template_id']} v{template['template_version']}（语义校验通过，无哈希）")
+    print(f"  template_id: {template['template_id']} v{template['template_version']}（模板字段已核对）")
     for path in paths:
         print(f"  {path}")
-    print("按 100% 打印（不要适应页面），实测检查线与标记边长后再登记布局。")
+    print("整套保存在同一目录。请核对页数和标记族，按 100% 打印，关闭适应页面。")
+    print("双击 measurement-form.html 离线填写。中途保存草稿，复核后导出 measurement.json 再用 register 登记。")
+    print("换纸型、标记族或重印请另用新目录。页面与程序均未核验实物尺寸。")
     return 0
 
 
-def _cmd_layout_register(args: argparse.Namespace) -> int:
-    from mirror_core import layout as layout_mod
-
-    template = layout_mod.load_json_document(args.template, "--template")
-    if "strips" in template and "nominal_center_separation_mm" in template:
-        from mirror_core.targets import load_template
-
-        template = load_template(args.template)
-    measurement = layout_mod.load_json_document(args.measurement, "--measurement")
-    layout = layout_mod.build_layout(template, measurement)
-    path, created, index = layout_mod.register_layout(layout, args.output)
-    print(f"{'布局已登记' if created else '已存在且内容一致（幂等，未重写）'}: {layout['layout_id']}")
-    print(f"  文件: {path}（登记表 {len(index['layouts'])} 条）")
-    print(f"  模板: {layout['template']['template_id']} v{layout['template']['template_version']}；安装记录: {layout['installation']['installation_id']}")
+def _print_layout_summary(layout: dict, notes: list[str]) -> None:
+    source = {"synthetic": "合成演练", "device": "声明为实物记录，未核验设备或现场"}.get(
+        layout.get("provenance"), "旧档未说明来源")
+    template = layout.get("template", {})
+    print(f"  来源 {source}。仅核对文件中已有的记录，无法确认打印质量、实物精度或标定资格。")
+    installation = layout.get("installation")
+    if isinstance(installation, dict):
+        print(f"  安装记录 {installation.get('installation_id', '未记录')}，"
+              f"时间 {installation.get('installed_utc', '未记录')}，记录人 {installation.get('operator', '未记录')}")
+    if template.get("template_id"):
+        family = template.get("marker_family", {})
+        print(f"  模板 {template['template_id']} v{template.get('template_version', '?')}，"
+              f"标记族 {family.get('family', '未记录') if isinstance(family, dict) else '未记录'}")
+    poses = {"nominal": "标称位姿", "measured_pose": "按登记的独立位姿",
+             "nominal_with_measured_relations": "按条带关系与假定计算"}
     for strip in layout["strips"]:
-        print(f"  条带 {strip['strip_id']}: {len(strip['markers'])} 枚标记，位姿来源 {strip['pose_source']}")
-    rel = layout["strip_relations"]
-    print(f"  双条关系: 间距 {rel.get('center_separation_m')}，共面假设 {rel.get('coplanar_assumption')}")
-    if layout["measurement"]["assumptions"]:
-        print("  非实测假设（进入误差分析）:")
-        for a in layout["measurement"]["assumptions"]:
-            print(f"    - {a}")
+        description = poses.get(str(strip.get("pose_source")), "未记录位姿来源")
+        print(f"  条带 {strip['strip_id']}，{len(strip['markers'])} 枚标记，{description}")
+    relations = layout.get("strip_relations")
+    if len(layout["strips"]) == 2 and isinstance(relations, dict):
+        plane = relations.get("coplanar_assumption")
+        status = "登记为共面" if plane is True else "登记为不共面" if plane is False else "共面性未确认"
+        poses = [s.get("T_L_S") for s in layout["strips"]]
+        if all(isinstance(p, dict) for p in poses):
+            left, right = sorted(p["translation_m"] for p in poses)
+            print(f"  按位姿计算，中线间距 {right[0] - left[0]:.6g} m，右减左高差 {right[1] - left[1]:.6g} m，{status}")
+    ref = layout["mirror_reference"]
+    print(f"  镜面参考 L → M，方法 {ref.get('method', '未记录')}，原点坐标 {ref['T_M_L']['translation_m']} m")
+    if notes:
+        print("  请核对以下未实测项或计算假设")
+        for note in notes:
+            print(f"    - {note}")
+    print("  请先核对安装编号、方向与单位。条带有移动、重贴或重印时，重新测量并更换安装编号。")
+    print("  准备同一成像配置的 camera.json 后，运行 visibility 试算站位。")
+
+
+def _guard_registry(args, layout):
+    from mirror_core import layout as records
+
+    folder = Path(args.output)
+    index = folder / records.INDEX_NAME
+    lock = folder / records.LOCK_NAME
+    _check_output_paths((args.template, args.measurement), (index, lock, folder / (layout["layout_id"] + ".json")))
+
+def _cmd_layout_register(args: argparse.Namespace) -> int:
+    from mirror_core import layout as records
+    from mirror_core.layout_geometry import check_layout_geometry
+    from mirror_core.targets import load_template
+
+    template = load_template(args.template)
+    measurement = records.load_json_document(args.measurement, "--measurement")
+    if isinstance(measurement, dict) and measurement.get("kind") == "mirror_checker.layout_draft":
+        raise ContractError("这是测量草稿。请用同批 measurement-form.html 继续填写，复核导出 measurement.json 后再登记")
+    try:
+        layout = records.build_layout(template, measurement)
+    except (KeyError, TypeError, IndexError, ArithmeticError, RecursionError) as exc:
+        raise ContractError(f"模板或测量表的条带、标记、接缝或数值有误，请核对原件（{exc}）") from exc
+    check_layout_geometry(layout)
+    _guard_registry(args, layout)
+    path, created, index = records.register_layout(layout, args.output)
+    print(f"{'布局已登记' if created else '已存在且内容一致（幂等，未重写）'}: {layout['layout_id']}")
+    print(f"  文件 {path}（登记表 {len(index['layouts'])} 条）")
+    if index.get("unreadable"):
+        skipped = index["unreadable"]
+        print(f"  另有 {len(skipped)} 份 JSON 无法列入索引，已保留原件。请先在目录中核对 "
+              + "、".join(repr(name) for name in skipped[:5]) + (" 等文件" if len(skipped) > 5 else ""))
+    _print_layout_summary(layout, layout["measurement"]["assumptions"])
     return 0
 
 
 def _cmd_layout_check(args: argparse.Namespace) -> int:
-    from mirror_core import layout as layout_mod
+    from mirror_core import layout as records
+    from mirror_core.layout_geometry import check_layout_geometry
 
-    layout = layout_mod.load_layout(args.layout)
+    layout = records.load_layout(args.layout)
+    check_layout_geometry(layout)
+    notes = records.review_assumptions(layout)
     print(f"布局校验通过: {args.layout}")
-    print(f"  layout_id: {layout['layout_id']}（安装记录 {layout.get('installation', {}).get('installation_id')}）")
-    for strip in layout["strips"]:
-        print(f"  条带 {strip['strip_id']}: {len(strip['markers'])} 枚标记")
+    print(f"  layout_id: {layout['layout_id']}")
+    _print_layout_summary(layout, notes)
     return 0
 
 
@@ -389,23 +436,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_simulate.set_defaults(func=_cmd_simulate)
 
-    p_template = sub.add_parser("template", help="生成可打印的条带模板（A4/A3 分页 PDF + SVG + template.json，PR-05）")
+    p_template = sub.add_parser("template", help="生成可打印的条带模板与离线测量表单（A4/A3）")
     p_template.add_argument("--preset", default="bench_A", choices=sorted(targets_presets()), help="bench_A 台架双短条（默认）或 channel_B 固定双长条")
-    p_template.add_argument("--output", required=True, help="输出目录")
+    p_template.add_argument("--output", required=True, help="本批专用目录，已有不同或残缺套件时请换目录")
     p_template.add_argument("--page-size", choices=["A4", "A3"], help="覆盖预设纸张")
     p_template.add_argument("--tags-per-strip", type=int, help="覆盖每条标记数")
     p_template.add_argument("--family", help="内置标记族 sofast16h5 / sofast16h4")
     p_template.add_argument("--codes-file", help="外部码表 JSON（OpenCV bytesList 等行主序位图）")
-    p_template.add_argument("--no-svg", action="store_true", help="只写 PDF 与 template.json")
+    p_template.add_argument("--no-svg", action="store_true", help="不生成单页 SVG，仍保留 PDF、模板、打印引用与离线测量表单")
     p_template.set_defaults(func=_cmd_template)
 
-    p_register = sub.add_parser("register", help="由模板 + 实测记录生成并登记版本化 layout.json（PR-05）")
+    p_register = sub.add_parser("register", help="将打印模板与测量表登记为版本化的布局文件")
     p_register.add_argument("--template", required=True, help="template.json 路径")
-    p_register.add_argument("--measurement", required=True, help="实测记录 JSON 路径")
+    p_register.add_argument("--measurement", required=True, help="已复核的 measurement.json，支持手写高级记录，草稿请回到原表单打开")
     p_register.add_argument("--output", required=True, help="布局登记目录（写 <layout_name>--<installation_id>.json 与 index.json；不覆盖历史）")
     p_register.set_defaults(func=_cmd_layout_register)
 
-    p_layout_check = sub.add_parser("check", help="校验登记的 layout.json（含 layout_id 一致性）")
+    p_layout_check = sub.add_parser("check", help="重开布局，核对编号、现有几何与假定项")
     p_layout_check.add_argument("layout", help="layout.json 路径")
     p_layout_check.set_defaults(func=_cmd_layout_check)
 

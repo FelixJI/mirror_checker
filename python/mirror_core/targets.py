@@ -23,12 +23,14 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .contracts import SCHEMA_VERSION, ContractError, check_identifier, check_number, check_positive_int
+from .contracts import SCHEMA_VERSION, ContractError, check_identifier, check_number, check_positive_int, is_frame_id
 from .markers import builtin_family, load_codes_file, tag_matrix
+from .measurement_form import render_measurement_form
 
 PAGE_SIZES_MM = {"A4": (210.0, 297.0), "A3": (297.0, 420.0)}
 DEFAULT_SEGMENT_MM = {"A4": 240.0, "A3": 360.0}
@@ -99,6 +101,24 @@ def paginate(length_mm: float, segment_mm: float, centers: list[float], side_mm:
     return bounds
 
 
+def _strip_centers(ids, separation):
+    if len(ids) not in (1, 2):
+        raise ContractError("测量登记支持单条或双条，请核对 strips")
+    for sid in ids:
+        check_identifier(sid, "strip_id", "template")
+        if not is_frame_id(f"S_{sid}".upper()):
+            raise ContractError(f"条带 {sid!r} 不能生成合法坐标系，请用字母、数字或下划线命名 strip_id")
+    if len(ids) == 1:
+        return {ids[0]: 0.0}
+    first, second = ids
+    if first.casefold() == second.casefold():
+        raise ContractError("strip_id 重复，条带打印页文件名冲突")
+    # 优先遵守 left、right 的含义。没有指定方向时才按输入顺序。
+    if first.casefold() == "right" or second.casefold() == "left":
+        first, second = second, first
+    return {first: -separation / 2, second: separation / 2}
+
+
 def build_template(preset: str = "bench_A", *, family: dict | None = None, codes_file: str | Path | None = None, **overrides) -> dict:
     """按预设（可覆盖参数）构造模板描述字典；身份为 template_id + template_version。"""
     if preset not in PRESETS:
@@ -146,11 +166,10 @@ def build_template(preset: str = "bench_A", *, family: dict | None = None, codes
     side = spec["tag_side_mm"]
     sep = spec["center_separation_mm"]
 
+    strip_centers = _strip_centers([sid for sid, _ in strips_spec], sep)
     strips = []
     for strip_id, offset in strips_spec:
-        x_center = {"left": -sep / 2, "right": sep / 2}.get(strip_id)
-        if x_center is None:
-            x_center = 0.0 if len(strips_spec) == 1 else (-sep / 2 if len(strips) == 0 else sep / 2)
+        x_center = strip_centers[strip_id]
         markers = []
         pages = []
         for k, s0, s1 in bounds:
@@ -248,6 +267,11 @@ def build_template(preset: str = "bench_A", *, family: dict | None = None, codes
         },
         "strips": strips,
     }
+    if len(strips) == 1:
+        body["layout_frame"]["description"] = (
+            "布局系 L（标称）：右手系，原点在单条顶端中线；x 向右、y 向上、z 沿纸面法线指向相机侧。"
+            "角点顺序：左上、右上、右下、左下"
+        )
     return body
 
 
@@ -590,26 +614,72 @@ def template_reference(template: dict) -> dict:
     }
 
 
-def write_template(template: dict, out_dir: str | Path, *, svg: bool = True) -> list[Path]:
-    """写出 template.json、template.pdf（多页）及可选的逐页 SVG，返回路径列表。"""
-    out_dir = Path(out_dir)
+_NEW_BATCH = "原资料已保留，请改用新目录生成完整的一套，勿混印。"
+
+
+def _same_output(path: Path, data: bytes) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        return stream.read(len(data) + 1) == data
+
+
+def _publish_template(out_dir: Path, files: dict[str, bytes]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    paths = [out_dir / "template.json", out_dir / "template.pdf"]
-    paths[0].write_text(json.dumps(template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    reference_path = out_dir / "template-reference.json"
-    reference_path.write_text(json.dumps(template_reference(template), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    paths.append(reference_path)
+    # 先看最后发布的 PDF，再列目录，避免把尚未写 SVG 的批次认作 --no-svg。
+    has_pdf = (out_dir / "template.pdf").is_file()
+    existing = set()
+    has_records = False
+    for path in out_dir.iterdir():
+        name = path.name.casefold()
+        if name in files or re.fullmatch(r"template_.+_p[0-9]+\.svg", name):
+            existing.add(path.name)
+        elif re.fullmatch(r"measurement(?:-draft)?(?: \([0-9]+\))?\.json", name):
+            has_records = True
+
+    if existing or has_records:
+        if has_pdf and existing == files.keys() and all(
+            _same_output(out_dir / name, data) for name, data in files.items()
+        ):
+            return
+        raise ContractError(f"{out_dir}: 已有打印件或测量资料，无法确认是相同的完整批次。{_NEW_BATCH}")
+
+    # 所有生成者先排他创建 template.json，只有成功者能继续。后续也不覆盖同名文件。
+    for name in sorted(files, key=lambda name: name == "template.pdf"):
+        with (out_dir / name).open("xb") as stream:
+            stream.write(files[name])
+
+
+def write_template(template: dict, out_dir: str | Path, *, svg: bool = True) -> list[Path]:
+    """先渲染整套打印件，再写到新位置；完整且相同的批次直接返回原文件。"""
+    validate_template(template)
+    ids = [s["strip_id"] for s in template["strips"]]
+    centers = _strip_centers(ids, template["nominal_center_separation_mm"])
+    for strip in template["strips"]:
+        if strip.get("x_center_layout_mm") != centers[strip["strip_id"]]:
+            raise ContractError("x_center_layout_mm 与条带左右顺序或标称原点不符，请重新生成模板")
+
     pages = draw_template_pages(template)
-    paths[1].write_bytes(write_pdf(pages))
+    files = {
+        "template.json": (json.dumps(template, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        "template.pdf": write_pdf(pages),
+        "template-reference.json": (json.dumps(template_reference(template), ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    }
     if svg:
         i = 0
         for strip in template["strips"]:
             for k in range(strip["page_count"]):
-                svg_path = out_dir / f"template_{strip['strip_id']}_p{k + 1:02d}.svg"
-                svg_path.write_text(page_to_svg(pages[i]), encoding="utf-8")
-                paths.append(svg_path)
+                name = f"template_{strip['strip_id']}_p{k + 1:02d}.svg"
+                files[name] = page_to_svg(pages[i]).encode("utf-8")
                 i += 1
-    return paths
+
+    files["measurement-form.html"] = render_measurement_form(template_reference(template)).encode("utf-8")
+    out_dir = Path(out_dir)
+    try:
+        _publish_template(out_dir, files)
+    except OSError as exc:
+        raise ContractError(f"{out_dir}: 无法完成打印套件的检查或写入（{exc}）。{_NEW_BATCH}") from exc
+    return [out_dir / name for name in files]
 
 
 __all__ = [
