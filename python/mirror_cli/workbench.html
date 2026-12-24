@@ -100,12 +100,12 @@ td{font-family:Consolas,system-ui,monospace}
 <form id="form">
 <h2>输入与观察条件</h2>
 <nav aria-label="选择输入来源">
-<button type="button" id="sample" aria-pressed="true">模拟示例</button>
-<button type="button" id="upload" aria-pressed="false">导入 ZIP</button>
+<button type="button" id="sample" aria-pressed="true" disabled>模拟示例</button>
+<button type="button" id="upload" aria-pressed="false" disabled>导入 ZIP</button>
 <button type="button" id="archive" aria-pressed="false" disabled>历史原包</button>
 </nav>
 <div id="samplePanel">
-<label>模拟场景<select id="scene"></select></label>
+<label>模拟场景<select id="scene" disabled></select></label>
 <a id="download" download>下载模拟原始包</a>
 </div>
 <div id="uploadPanel" hidden>
@@ -117,16 +117,16 @@ td{font-family:Consolas,system-ui,monospace}
 <p class="hint" id="sourceHint"></p>
 </div>
 <div class="pair" id="distances">
-<label>眼点距离（米）<input type="number" id="eye" value="1" min=".01" max="100" step="any" required></label>
-<label>目标距离（米）<input type="number" id="target" value="1" min=".01" max="100" step="any" required></label>
+<label>眼点距离（米）<input type="number" id="eye" disabled value="1" min=".01" max="100" step="any" required></label>
+<label>目标距离（米）<input type="number" id="target" disabled value="1" min=".01" max="100" step="any" required></label>
 </div>
 <div id="distanceNote" class="hint">模拟观察取中心目标点。距离是眼点和目标在 M 系中的 Z 坐标，与相机采集距离不同。</div>
 <button type="button" class="link" id="restore" hidden>恢复存档距离</button>
-<button id="run" disabled>开始模拟回放</button>
+<button id="run" disabled>正在读取本地任务…</button>
 <output id="error" role="alert"></output>
 </form>
 <section id="history">
-<div class="line"><h2>本地任务</h2><button class="link" id="refresh">刷新列表</button></div>
+<div class="line"><h2>本地任务</h2><button class="link" id="refresh" disabled>刷新列表</button></div>
 <div id="rows"></div>
 </section>
 </aside>
@@ -143,10 +143,11 @@ const states = {queued:'排队中',running:'分析中',succeeded:'已完成',fai
 const kinds = {simulation:'模拟推断',inspection_only:'仅检查',unavailable:'无法判断'};
 const modes = {sample:'开始模拟回放',upload:'导入并检查',archive:'用此包重算'};
 const [initialJob,initialBase] = location.hash.slice(1).split('/');
-let jobs=[], active, baseline, mode='sample', busy=false, timer, revision=0, listRequest=0, shown='';
+let jobs=[], active, baseline, mode='sample', ready=false, busy=false, timer, selection=0, revision=0, listRequest=0, shown='';
 const selected = id => jobs.find(j=>j.job_id===id);
 const short = id => id.slice(0,8);
-const label = j => j.source_label || '任务 '+short(j.job_id);
+const sourceName = r => r.source.station_id || r.source.session_id?.trim() || '任务 '+short(r.job_id);
+const label = j => j.source_label?.trim() || '名称为空白';
 const kind = j => kinds[j.result_kind] || states[j.status];
 const distances = p => '眼点 '+p.eye_distance_m+' m · 目标 '+p.target_distance_m+' m';
 const inspection = j => j.result_kind==='inspection_only';
@@ -194,7 +195,7 @@ function syncForm() {
   $('restore').hidden=true;
   $('run').textContent=busy?'正在提交…':checkOnly?'重新检查此包':modes[mode];
   if (!j || !archived) return;
-  $('sourceName').textContent=label(j)+' · '+short(active);
+  $('sourceName').textContent=(j.source_label?label(j):'任务')+' · '+short(active);
   if (checkOnly) {
     $('sourceHint').textContent='只检查会话记录。观察距离不参与检查。';
   } else {
@@ -227,12 +228,13 @@ function renderRows() {
     const row=button(rows,'',()=>choose(id),'row');
     if (id===active) row.setAttribute('aria-current','true');
     add(row,'span',(id===baseline?'基准 · ':'')+kind(j)+' · '+short(id));
-    if (j.source_label) add(row,'small',j.source_label);
+    if (j.source_label) add(row,'small',label(j));
     if (!inspection(j)) add(row,'small',distances(j.parameters));
     add(row,'small',new Date(j.created_utc).toLocaleString());
   }
 }
 function choose(id) {
+  ++selection;
   active=id;
   setMode('archive');
   render();
@@ -310,7 +312,7 @@ async function refresh(options={}) {
       choose(initialJob || jobs[0].job_id);
       if (initialBase && !baseline) fail(Error('基准记录不可用，请重新选择。'));
     }
-  } else if (options.submitted && options.turn===revision && selected(options.submitted)) {
+  } else if (options.submitted && options.turn===selection && selected(options.submitted)) {
     choose(options.submitted);
   }
   render();
@@ -319,28 +321,30 @@ async function refresh(options={}) {
   }
 }
 async function submit() {
-  if (busy || !$('form').reportValidity()) return;
+  if (!ready || busy || !$('form').reportValidity()) return;
   // 在发起异步请求前冻结原包和参数，切换历史不会改变本次提交。
   const j=selected(active);
   const original=mode==='archive';
-  const url=original?'/'+j.job_id+'/source.zip':mode==='sample'?$('download').href:null;
-  const file=$('file').files[0];
+  const upload=mode==='upload';
+  const file=upload?$('file').files[0]:null;
+  const url=original?'/'+j.job_id+'/source.zip':$('download').href;
+  if (upload?!file:!url) return fail(Error('请重新选择输入，或刷新页面后重试。'));
   const {eye_distance_m:eye,target_distance_m:target}=original && inspection(j)?j.parameters:
       {eye_distance_m:Number($('eye').value),target_distance_m:Number($('target').value)};
-  const start=revision;
+  const start=selection;
   ++listRequest;
   clearTimeout(timer);
   busy=true;
   syncForm();
   $('error').textContent='';
   try {
-    const body=url?await (await request(url)).blob():file;
+    const body=upload?file:await (await request(url)).blob();
     const response=await request('/jobs?eye='+eye+'&target='+target,
       {method:'POST',body,headers:{'Content-Type':'application/zip'}});
     const id=(await response.json()).job_id;
     await refresh({submitted:id, turn:start});
   } catch(e) {
-    fail(e);
+    if (selection===start) fail(e);
     if (jobs.some(j=>['queued','running'].includes(j.status))) refresh().catch(fail);
   }
   finally {busy=false;syncForm()}
@@ -348,7 +352,7 @@ async function submit() {
 function showSummary(panel,r) {
   const src=r.source;
   if (r.status==='inspection_only') {
-    add(panel,'strong',(src.provenance==='synthetic'?'合成会话 ':'设备会话 ')+src.session_id);
+    add(panel,'strong',(src.provenance==='synthetic'?'合成会话 ':'设备会话 ')+sourceName(r));
     add(panel,'p',src.patches+' 个区域 · '+src.attempts+' 次尝试 · '+src.frames+' 帧');
     add(panel,'p',r.reason+'。没有计算成像倍率。请对照安卓端的采集记录核实完整性与画面质量。','note');
     return;
@@ -403,7 +407,7 @@ function showComparison({baseline:a,current:b,changes,delta,reason}) {
   add(panel,'p',reason,delta?'focus':'note');
   const both=[a,b];
   const rows=[
-    ['来源',both.map(r=>r.source.station_id || r.source.session_id)],
+    ['来源',both.map(sourceName)],
     ['眼点',both.map(r=>r.observation?r.parameters.eye_distance_m+' m':'不适用')],
     ['目标',both.map(r=>r.observation?r.parameters.target_distance_m+' m':'不适用')]
   ];
@@ -504,11 +508,29 @@ $('form').onsubmit=e=>{e.preventDefault();submit()};
 for (const key of Object.keys(modes)) $(key).onclick=()=>setMode(key);
 $('eye').oninput=$('target').oninput=syncForm;
 $('restore').onclick=()=>setMode('archive');
-$('refresh').onclick=()=>{shown='';refresh().catch(fail)};
+$('refresh').onclick=()=>{
+  if (!ready) return initialize();
+  shown='';
+  refresh().catch(fail);
+};
 $('scene').onchange=()=>{$('download').href='/example/'+$('scene').value+'.zip'};
-readJSON('/cases').then(cases=>{
-  for (const [key,title] of Object.entries(cases)) add($('scene'),'option',title).value=key;
-  $('scene').onchange();
-  return refresh({initial:true});
-}).catch(fail);
+async function initialize() {
+  $('refresh').disabled=true;
+  $('error').textContent='';
+  try {
+    const cases=await readJSON('/cases');
+    if (!Object.keys(cases).length) throw Error('缺少模拟示例');
+    $('scene').replaceChildren();
+    for (const [key,title] of Object.entries(cases)) add($('scene'),'option',title).value=key;
+    $('scene').onchange();
+    await refresh({initial:true});
+    ready=true;
+  } catch(e) {
+    $('run').textContent='等待加载';
+    fail(Error(e.message+'。请点击「刷新列表」重试。'));
+  } finally {
+    $('refresh').disabled=false;
+  }
+}
+initialize();
 </script></html>

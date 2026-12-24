@@ -120,13 +120,18 @@ def _image(surface, scene, bounds):
     return {"hit_m": hit, "ray": ray, "G_rad_per_m": g, "J_m_per_rad": _inverse(g)}
 
 
+def angular_magnifications(actual, ideal):
+    """local-angular-1 两个目标轴上，实际与参考角度导数的列范数之比。"""
+    return tuple(math.hypot(*u)/math.hypot(*v) for u, v in zip(zip(*actual), zip(*ideal)))
+
+
 def _compare(surface, reference, scene, bounds, supported):
     actual = _image(surface, scene, bounds)
     if supported is not None and not supported(*actual["hit_m"][:2]):
         raise ValueError("实际光路缺少局部支持")
     ideal = _image(reference, scene, bounds)
     ga, gi = actual["G_rad_per_m"], ideal["G_rad_per_m"]
-    mx, my = (math.hypot(*u)/math.hypot(*v) for u, v in zip(zip(*ga), zip(*gi)))
+    mx, my = angular_magnifications(ga, gi)
     matrix = _product(ga, ideal["J_m_per_rad"])
     (a, b), (c, d) = matrix
     return {

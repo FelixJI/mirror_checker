@@ -9,8 +9,9 @@ from .canonical import canonical_json_bytes, canonical_sha256
 from .contracts import PROVENANCES, ContractError, check_identifier, check_number, check_positive_int, check_sha256
 
 
-def _text(value):
-    if not isinstance(value, str) or not value.strip():
+def _text(value, *, identifier=False):
+    # 会话与标定索引的原始标识允许空白字符，归档需原样保留。
+    if not isinstance(value, str) or not (value if identifier else value.strip()):
         raise ValueError("缺少文本")
     return value
 
@@ -25,7 +26,7 @@ def _result(report):
     source = report["source"]
     if (source["kind"] == "session" and report["status"] == "inspection_only" and "observation" not in report
             and "station_id" not in source and source["provenance"] in PROVENANCES):
-        return "inspection_only", _text(source["session_id"])
+        return "inspection_only", _text(source["session_id"], identifier=True)
     if (source["kind"] == "simulation" and report["status"] == "synthetic"
             and source.get("provenance", "synthetic") == "synthetic" and "session_id" not in source):
         observation = report["observation"]
@@ -53,7 +54,15 @@ def report_summary(job, data):
     return None, None
 
 
+def _angular_matrix(image):
+    rows = image["G_rad_per_m"]
+    if not isinstance(rows, list) or len(rows) != 2:
+        raise ValueError("角度导数矩阵维度错误")
+    return [_numbers(row, 2) for row in rows]
+
+
 def _check_observation(obs, params, quality):
+    from .observation import angular_magnifications
     from .station import _pose
 
     active = check_positive_int(quality["active_pixels"], "active_pixels", "模型")
@@ -97,6 +106,11 @@ def _check_observation(obs, params, quality):
         low, high = _numbers(intervals[key], 2)
         if not 0 < low <= value <= high:
             raise ValueError("指标与距离敏感性区间不符")
+    if obs["metric_version"] == "local-angular-1":
+        # 相邻距离的敏感性区间可能重叠。使用归档矩阵核实标量，无需重新求解。
+        expected = angular_magnifications(_angular_matrix(metrics["actual"]), _angular_matrix(metrics["ideal"]))
+        if not all(math.isclose(metrics[k], v, rel_tol=1e-12) for k, v in zip(("Mx", "My"), expected)):
+            raise ValueError("倍率与归档光路矩阵不符")
     change = check_number(metrics["ratio_change"], "ratio_change", "模型推断")
     if (metrics["ratio"] != metrics["Mx"] / metrics["My"] or change != metrics["ratio"] - 1
             or not math.isfinite(change * 100)):
@@ -115,7 +129,7 @@ def archived_report(job_id, inputs, parameters, created, data):
         for key in ("session_sha256", "recipe_hash", "dependency_lock_sha256", "parameter_hash"):
             check_sha256(inputs[key], key, "任务")
         if inputs["calibration_id"] is not None:
-            _text(inputs["calibration_id"])
+            _text(inputs["calibration_id"], identifier=True)
         if not re.fullmatch("[0-9a-f]{40}", inputs["code_commit"]):
             raise ValueError("代码版本不完整")
         if (not isinstance(params, dict) or set(params) != {"eye_distance_m", "target_distance_m"}
@@ -167,6 +181,8 @@ def compare_reports(baseline, current):
         reason = "两次回放的原包不同，同名也无法直接比较。请用同一原包复算。"
     elif set(changes) - {"eye_distance_m", "target_distance_m"}:
         reason = "计算版本、参考或坐标条件不一致。请核对差异项，在同一版本下用同一原包复算。"
+    elif before["metric_version"] != "local-angular-1":
+        reason = "当前工作台无法核对该指标版本。请用支持该版本的工作台，或在同一版本下重新回放。"
     else:
         a, b = (report["observation"]["metrics"] for report in (baseline, current))
         delta = {"Mx": b["Mx"] - a["Mx"], "My": b["My"] - a["My"],

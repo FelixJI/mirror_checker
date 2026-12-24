@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from mirror_cli.workbench import Handler, Workbench
 from mirror_core.jobs import Jobs, example, pack
 
-from .util import fixture_bytes, read_entries
+from .util import fixture_bytes, read_entries, rewrite
 
 
 class ComparisonTest(unittest.TestCase):
@@ -50,9 +50,9 @@ class ComparisonTest(unittest.TestCase):
             self.assertEqual(set(body), {"error"})
             self.assertIn("请", body["error"])
 
-    def replace_report(self, data):
+    def replace_report(self, data, job_id=None):
         with closing(sqlite3.connect(self.jobs.db)) as db, db:
-            db.execute("UPDATE jobs SET report=? WHERE id=?", (data, self.current))
+            db.execute("UPDATE jobs SET report=? WHERE id=?", (data, job_id or self.current))
 
     def test_reopen_and_compare_distances_in_both_directions(self):
         jobs = Jobs(self.jobs.db.parent)
@@ -140,6 +140,7 @@ class ComparisonTest(unittest.TestCase):
         for field, value in (("job_id", self.baseline), ("input.recipe_hash", "f" * 64),
                              ("parameters.eye_distance_m", 1), ("quantitative", True),
                              ("observation.scene.eye_m", [0, 0, 1]), ("observation.station_id", "plane"),
+                             ("observation.metrics.actual.G_rad_per_m", [[1], [1]]),
                              ("observation.metrics.Mx", True), ("observation.metrics.My", 0),
                              ("observation.metrics.ratio_change", 0), ("observation.metrics.Mx", float("nan")),
                              ("observation.intervals.My", [1, 1]), ("observation.status", "unavailable"),
@@ -161,6 +162,42 @@ class ComparisonTest(unittest.TestCase):
         history = {row["job_id"]: row for row in self.get("/jobs")}
         self.assertIsNone(history[self.current]["result_kind"])
         self.assertEqual(history[self.baseline]["source_label"], "cylinder_y")
+
+    def test_overlapping_intervals_do_not_allow_metrics_from_another_distance(self):
+        nearby = self.jobs.submit(self.data, eye=1.001)
+        self.jobs.process(nearby)
+        pair = self.get(f"/compare/{self.baseline}/{nearby}")
+        self.assertAlmostEqual(pair["delta"]["ratio_change_pp"], -0.000249875, places=8)
+        # 1 m 与 1.001 m 的区间重叠。四个量彼此一致，但与这份报告的光路矩阵不一致。
+        report = pair["current"]
+        self.addCleanup(self.replace_report, self.jobs.read(nearby, "report"), nearby)
+        metrics = pair["baseline"]["observation"]["metrics"]
+        for key in ("Mx", "My", "ratio", "ratio_change"):
+            report["observation"]["metrics"][key] = metrics[key]
+        self.replace_report(json.dumps(report).encode(), nearby)
+        self.rejected(f"/compare/{self.baseline}/{nearby}")
+
+    def test_matching_unknown_versions_are_readable_without_a_delta(self):
+        for job_id in (self.baseline, self.current):
+            self.addCleanup(self.replace_report, self.jobs.read(job_id, "report"), job_id)
+            report = self.jobs.report(job_id)
+            report["observation"]["metric_version"] = "future"
+            self.replace_report(json.dumps(report).encode(), job_id)
+        pair = self.get(f"/compare/{self.baseline}/{self.current}")
+        self.assertIsNone(pair["delta"])
+        self.assertIn("版本", pair["reason"])
+
+    def test_session_label_preserved_in_download(self):
+        data = fixture_bytes()
+        manifest = json.loads(read_entries(data)["session.json"])
+        manifest["session_id"] = "   "
+        other = self.jobs.submit(rewrite(data, {"session.json": json.dumps(manifest).encode()}))
+        self.jobs.process(other)
+        with urlopen(self.url + f"/{other}/report.zip", timeout=10) as response:
+            report = json.loads(read_entries(response.read())["report.json"])
+        self.assertEqual(report["status"], "inspection_only")
+        self.assertEqual(report["source"]["session_id"], "   ")
+        self.assertIsNone(self.get(f"/compare/{other}/{self.current}")["delta"])
 
     def test_missing_pending_failed_and_wrong_origin(self):
         doc = json.loads(read_entries(self.data)["station.json"])
