@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 
 from .contracts import ContractError, check_number, check_positive_int
 from .layout import load_json_document, load_layout
+from .layout_geometry import check_inventory, check_layout_geometry, rigid_pose
 from .targets import load_template
 from .transforms import Transform
 
@@ -451,17 +452,6 @@ def load_camera(path) -> tuple[CameraModel, dict]:
     return CameraModel.from_mapping(doc, "camera.json"), doc
 
 
-def _pose(mapping, where):
-    transform = Transform.from_mapping(mapping, where)
-    # inverse() 用转置求逆。长度、正交和右手性都成立才是这里需要的刚体旋转。
-    a, b, c = transform.rotation
-    cross = (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
-    if (not all(abs(math.hypot(*row) - 1) <= 1e-6 for row in transform.rotation)
-            or abs(sum(x*y for x, y in zip(a, b))) > 1e-6 or math.dist(cross, c) > 1e-6):
-        raise ContractError(f"{where}.rotation 必须是右手正交旋转，请核对轴向、行列顺序与缩放")
-    return transform
-
-
 def _check_nominal_centers(template):
     strips = template.get("strips")
     if strips is None:  # 旧登记布局只记录模板标识。
@@ -525,6 +515,7 @@ def _layout_evidence(layout, transform):
     return {
         "kind": "nominal_template" if layout.get("geometry_source") == "nominal_template" else "layout_record",
         "provenance": layout.get("provenance", "unknown"),
+        "inventory_source": layout.get("inventory_source", "listed_markers"),
         "layout_id": layout["layout_id"],
         "strips": strips,
         "mirror_reference": {k: reference[k] for k in ("T_M_L", "method", "glass_thickness", "uncertainty") if k in reference},
@@ -625,7 +616,7 @@ def evaluate_path(
         raise ContractError("扫描路径为空：至少需要一个站位")
     if len(stations) > _MAX_STATIONS or len(stations) * sum(len(s["markers"]) for s in layout["strips"]) > 200_000:
         raise ContractError("路径超过 10000 站或 200000 次标记投影，请分段检查并逐段核对")
-    T_M_L = _pose(layout["mirror_reference"]["T_M_L"], "layout.json: mirror_reference.T_M_L")
+    T_M_L = rigid_pose(layout["mirror_reference"]["T_M_L"], "layout.json: mirror_reference.T_M_L")
     evidence = _layout_evidence(layout, T_M_L)
     T_L_M = T_M_L.inverse()
     opts = _options(options)
@@ -633,7 +624,7 @@ def evaluate_path(
     for i, st in enumerate(stations):
         if not isinstance(st, dict) or "T" not in st:
             raise ContractError(f"stations[{i}]: 必须是含 T 的对象")
-        T = _pose(st["T"], f"stations[{i}].T")
+        T = rigid_pose(st["T"], f"stations[{i}].T")
         if T.from_frame != "C":
             raise ContractError(f"stations[{i}].T: from_frame 必须是 C（相机系）")
         frame = st.get("frame", T.to_frame)
@@ -744,6 +735,11 @@ def summarize_lines(report: dict) -> list[str]:
         f"/ insufficient {report['summary']['insufficient']} → 总体 {report['summary']['status']}",
     ]
     coverage = report["coverage"]
+    lines.append({
+        "printed_pages": "覆盖数量已对照模板打印页编号，未核对实际张贴。",
+        "template_markers": "覆盖数量已对照模板标记清单，未核对打印页。",
+        "printed_codes": "覆盖数量已对照打印码字清单，未核对页序。",
+    }.get(geometry["inventory_source"], "缺少独立清单，仅按输入所列标记计算覆盖，不能确认是否漏条或漏页。"))
     lines.append(
         f"全程至少可见一次 {coverage['seen_tags']}/{coverage['total_tags']} 枚。"
         f"全部标记可见的站位 {coverage['all_visible_stations']}/{report['summary']['stations']}。"
@@ -814,13 +810,15 @@ def load_layout_for_visibility(path):
             "schema_version": tpl["schema_version"],
             "layout_id": f"{tpl['template_id']}-nominal",
             "geometry_source": "nominal_template",
+            "inventory_source": check_inventory(tpl, tpl["strips"], nominal=True),
             "template": {"template_id": tpl["template_id"], "template_version": tpl["template_version"], "strip_width_mm": tpl["strip"]["width_mm"]},
             "strips": _nominal_strips(tpl),
             "mirror_reference": {"T_M_L": Transform.from_pose("L", "M", ((1, 0, 0), (0, 1, 0), (0, 0, 1)), (0, 0, 0)).to_mapping()},
         }
         return layout
     # 仅本函数确实从模板生成的单位变换可以标为标称假设。
-    return {**load_layout(path), "geometry_source": "layout_record"}
+    layout = load_layout(path)
+    return {**layout, "geometry_source": "layout_record", "inventory_source": check_layout_geometry(layout)}
 
 
 __all__ = [

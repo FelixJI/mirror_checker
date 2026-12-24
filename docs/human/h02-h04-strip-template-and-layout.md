@@ -219,6 +219,10 @@ $measurement.template = Get-Content -Raw 'out/bench_A/template-reference.json' |
 
 再看报告中的 `coverage`。全程至少见过一次的数量为 `seen_tags`，未见编号按条带列入
 `never_visible`，`all_visible_stations` 只数全部标记可见的站位。这里的“可见”均指针孔规则。
+`layout_evidence.inventory_source` 说明覆盖分母能否对照打印页、模板标记或打印码字。
+遇到丢条、漏枚、标记位置与登记位姿或接缝不符，请找回原文件，不要删除没入画的编号。
+旧记录缺少独立清单时仅按输入所列标记计算，不能证明全部打印件都已列出。
+本命令不检查实物张贴或未给出的测量项目，文件中多处一致的错误也可能无法识别。
 
 例如仍用开头的假设相机，把模板换成 channel_B。取 y = −0.57 m、z = 0.8 m，五站都能
 `ok`，全程却只看到 18/38 枚，两端各有缺口。固定 z = 1 m，分别将 y 改为 −0.28 m 和

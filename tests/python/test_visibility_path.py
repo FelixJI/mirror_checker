@@ -194,6 +194,67 @@ class PathPlanningTests(unittest.TestCase):
                 with self.assertRaisesRegex(ContractError, "fx_px|hfov_deg"):
                     vis.CameraModel.from_mapping({**before.to_dict(), "fx_px": 1200})
 
+    def test_partial_inventory_must_not_be_counted_as_full_coverage(self):
+        template = targets.build_template("channel_B")
+        measured = _measurement(template)
+        measured.update(provenance="synthetic", strip_relations={})
+        record = layout.build_layout(template, measured)
+        for original in (template, record):
+            self.nominal_layout(original)
+            bad = copy.deepcopy(original)
+            for strip in bad["strips"]:
+                strip["markers"] = strip["markers"][5:14]
+            with self.assertRaisesRegex(ContractError, "markers"):
+                self.nominal_layout(bad)
+        for mutate in ("drop-strip", "swap", "wrong-page", "missing-code"):
+            with self.subTest(change=mutate):
+                bad = copy.deepcopy(record)
+                if mutate == "drop-strip":
+                    bad["strips"].pop()
+                elif mutate == "swap":
+                    a, b = (s["markers"][0] for s in bad["strips"])
+                    a["tag_id"], b["tag_id"] = b["tag_id"], a["tag_id"]
+                elif mutate == "wrong-page":
+                    bad["template"]["strips"][0]["pages"][1]["tag_ids"][0] = 0
+                else:
+                    del bad["template"]["marker_family"]["printed_codes"]["0"]
+                with self.assertRaisesRegex(ContractError, "strips|markers|printed_codes"):
+                    self.nominal_layout(bad)
+
+    def test_equal_size_corners_from_different_positions_conflict_with_actual_pose(self):
+        def create(gap):
+            data = _measurement(self.template)
+            data["provenance"] = "synthetic"
+            data["strip_relations"]["center_separation_m"]["measured"]["value"] = gap
+            return layout.build_layout(self.template, data)
+
+        narrow, wide = create(.1), create(.2)
+        self.assertEqual(self.sweep(.8, arrangement=self.nominal_layout(narrow))["summary"]["degraded"], 5)
+        self.assertEqual(self.sweep(.8, arrangement=self.nominal_layout(wide))["summary"]["ok"], 5)
+        for strip, other in zip(narrow["strips"], wide["strips"]):
+            for m, source in zip(strip["markers"], other["markers"]):
+                m["corners_layout_m"] = source["corners_layout_m"]
+        with self.assertRaisesRegex(ContractError, "T_L_S"):
+            self.nominal_layout(narrow)
+        with self.assertRaisesRegex(ContractError, "center_separation_m"):
+            self.nominal_layout({**narrow, "strips": wide["strips"]})
+        # 只移到条带内的错误纵向位置，仍满足平面和横向中线。
+        for point in wide["strips"][0]["markers"][5]["corners_layout_m"]:
+            point[1] -= .010
+        with self.assertRaisesRegex(ContractError, "corners_layout_m"):
+            self.nominal_layout(wide)
+
+    def test_file_without_redundant_inventory_and_a_real_single_strip_remain_usable(self):
+        single = targets.build_template("bench_A", strips=(("center", 0),))
+        partial = self.nominal_layout(single)
+        self.assertEqual(self.sweep(.8, arrangement=partial)["coverage"]["total_tags"], 7)
+        partial.pop("template")
+        legacy = self.nominal_layout(partial)
+        report = self.sweep(.8, arrangement=legacy)
+        self.assertEqual(report["summary"]["ok"], 5)
+        self.assertEqual(report["layout_evidence"]["inventory_source"], "listed_markers")
+        self.assertIn("仅按输入所列", "\n".join(vis.summarize_lines(report)))
+
     def test_invalid_rotation_and_identity_collisions_cannot_look_like_success(self):
         stations = vis.raster_stations(0, .1, .1, -.21, .8)
         for value in (-1, 2):
