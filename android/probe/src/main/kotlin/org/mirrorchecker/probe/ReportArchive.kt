@@ -46,7 +46,7 @@ object ReportArchive {
                     add("会话检查 · 不判断成像质量")
                     add("会话 " + source.label("session_id"))
                     if ("capture_review" in report) {
-                        addAll(captureLines(source, report.requireObject("capture_review", "报告")))
+                        addAll(captureLines(source, inputs, report.requireObject("capture_review", "报告")))
                     } else {
                         add("此报告仅校验数据结构。需要原帧复核时，请在电脑上重新导入原包。")
                     }
@@ -85,9 +85,14 @@ object ReportArchive {
     }
 
     // 外部报告不含原帧。仅读取可核对的计数，不展示报告自带的任意操作指令。
-    private fun captureLines(source: JsonObject, review: JsonObject): List<String> {
+    private fun captureLines(source: JsonObject, inputs: JsonObject, review: JsonObject): List<String> {
         if (review["version"] != JsonPrimitive("raw8-1")) {
             return listOf("不支持此复核版本。请回到生成报告的电脑核对原包。")
+        }
+        val recipe = inputs["recipe_hash"] as? JsonPrimitive
+        require("calibration_id" in source && source["calibration_id"] == inputs["calibration_id"] &&
+            recipe != null && recipe.isString && Contracts.isSha256(recipe.content) && recipe == source["recipe_hash"]) {
+            "会话的标定档或配方与任务输入不一致"
         }
         val status = source.label("capture_status")
         val attempts = source.count("attempts")
@@ -155,8 +160,28 @@ object ReportArchive {
             return point
         }
         first("first_conflict", conflicts)?.let {
-            require(it.count("frame_index") < perAttempt && it.requireObject("conflicts", "冲突").isNotEmpty()) {
-                "首处登记冲突与帧数不符"
+            val frame = it.count("frame_index")
+            val index = it.count("attempt_index").toLong() * perAttempt + frame
+            require(frame < perAttempt && index <= frames - conflicts) { "首处登记冲突与帧数不符" }
+            val fields = it.requireObject("conflicts", "冲突")
+            require(fields.isNotEmpty()) { "缺少冲突的亮度字段" }
+            for (field in fields.keys) {
+                val diff = fields.requireObject(field, "冲突")
+                val actual = diff.count("actual")
+                val range = when (field) {
+                    "y_min", "y_max" -> 0..255
+                    "y_zero_pixels", "y_full_scale_pixels" -> 0..Int.MAX_VALUE
+                    else -> throw IllegalArgumentException("不支持的亮度字段")
+                }
+                require(actual in range) { "$field 的实际值越界" }
+                val registered = requireNotNull(diff["registered"] as? JsonPrimitive) { "缺少原登记值" }
+                val differs = if (registered.isString) {
+                    registered.content.startsWith("invalid_")
+                } else {
+                    val value = registered.content.toLongOrNull()
+                    value != null && value != actual.toLong()
+                }
+                require(differs) { "$field 的登记与实际值没有可核对的冲突" }
             }
         }
         val initial = first("first_pair", pairs)
@@ -167,7 +192,10 @@ object ReportArchive {
         require(initial.count("attempt_index") == 0 && initial.count("cycle_index") == 0) { "首对黑白位置不符" }
         fun order(point: JsonObject) = point.count("attempt_index") * (pairs / attempts) + point.count("cycle_index")
         if (same != null && darker != null) {
-            require(order(same) != order(darker)) { "同一黑白对不能既完全相同又亮度反向" }
+            // 两类互斥。自较早的首次定位起，也必须容得下两类的总数。
+            require(order(same) != order(darker) && minOf(order(same), order(darker)) <= pairs - unchanged - lower) {
+                "相同与反向配对的次数和首次定位冲突"
+            }
         }
         for (p in listOfNotNull(initial, same, darker)) {
             val black = p.count("black_frame_index")
@@ -187,7 +215,9 @@ object ReportArchive {
             val blackY = p.requireNumber("black_mean_y", "黑帧均值")
             val whiteY = p.requireNumber("white_mean_y", "白帧均值")
             val identical = p["unchanged"] == JsonPrimitive(true)
-            require(blackY in 0.0..255.0 && whiteY in 0.0..255.0 &&
+            // 非端点可以同均值异图。两幅均值都是 0 或都是 255 时，每个字节都已确定。
+            val fixed = blackY == whiteY && (blackY == 0.0 || blackY == 255.0)
+            require(blackY in 0.0..255.0 && whiteY in 0.0..255.0 && (!fixed || identical) &&
                 p["unchanged"] == JsonPrimitive(identical) && (!identical || blackY == whiteY) &&
                 (p == same) == identical && (p == darker) == (whiteY < blackY)) { "黑白内容与首次定位不符" }
         }

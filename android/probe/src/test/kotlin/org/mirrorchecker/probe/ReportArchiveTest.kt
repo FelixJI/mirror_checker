@@ -11,7 +11,7 @@ class ReportArchiveTest {
     private val report = """
         {"status":"synthetic","job_id":"task1","quantitative":false,"support_status":"diagnostic",
         "source":{"kind":"simulation","station_id":"plane"},
-        "input":{"session_sha256":"${"a".repeat(64)}","calibration_id":null,"code_commit":"abc123"},
+        "input":{"recipe_hash":"${"b".repeat(64)}","session_sha256":"${"a".repeat(64)}","calibration_id":null,"code_commit":"abc123"},
         "parameters":{"eye_distance_m":1.0,"target_distance_m":1.2},
         "observation":{"quantitative":false,"status":"model_inference","provenance":"synthetic",
         "metrics":{"Mx":1.2,"My":1.0,"ratio":1.2}}}
@@ -53,6 +53,7 @@ class ReportArchiveTest {
             .replace("synthetic", "inspection_only").replace("simulation", "session")
             .replace("\"station_id\":\"plane\"", """
                 "session_id":"group","provenance":"device","capture_status":"complete",
+                "calibration_id":null,"recipe_hash":"${"b".repeat(64)}",
                 "transfer_status":"local_only","attempts":2,"frames":10
             """.trimIndent()) + """
                 "capture_review":{"version":"raw8-1","next_step":"点击打开外部附件","attempts":2,"frames":10,
@@ -81,6 +82,45 @@ class ReportArchiveTest {
         )) {
             assertThrows(from, IllegalArgumentException::class.java) { read(original.replace(from, to)) }
         }
+    }
+
+    @Test
+    fun rejectsOverlappingCountsAndImpossibleFirstEvidence() {
+        val original = sessionReport()
+        // 首次相同在第 3 次尝试，首次反向在第 4 次。两类异常共用最后两对。
+        val four = original.replace("attempts\":2", "attempts\":4").replace("frames\":10", "frames\":20")
+            .replace("\"pairs\":2", "\"pairs\":4")
+            .replace("attempt_index\":1", "attempt_index\":2")
+            .replaceFirst("black_mean_y\":235.0", "black_mean_y\":12.0")
+            .replace("first_lower_white_pair\":{\"attempt_index\":0", "first_lower_white_pair\":{\"attempt_index\":3")
+        assertTrue(read(four).any { "黑白配对 4 对" in it })
+        assertThrows(IllegalArgumentException::class.java) { read(four.replace("unchanged_pairs\":1", "unchanged_pairs\":2")) }
+        val conflict = original.replace("retake", "check_export").replace("conflict_frames\":0", "conflict_frames\":1")
+            .replace("first_conflict\":null", """
+                first_conflict":{"attempt_index":1,"frame_index":4,"conflicts":{"y_min":{"registered":20,"actual":19}}}
+            """.trimIndent())
+        assertTrue(read(conflict).any { "冲突 1 帧" in it })
+        assertThrows(IllegalArgumentException::class.java) { read(conflict.replace("conflict_frames\":1", "conflict_frames\":2")) }
+        assertThrows(IllegalArgumentException::class.java) { read(conflict.replace("registered\":20", "registered\":19")) }
+        assertTrue(read(conflict.replace("registered\":20", "registered\":\"invalid_bool\"")).any { "冲突 1 帧" in it })
+        val lower = sessionReport(false)
+        val point = lower.substringAfter("\"first_lower_white_pair\":").substringBefore("}") + "}"
+        val equalMeans = lower.replace("lower_white_pairs\":1", "lower_white_pairs\":0")
+            .replace("\"first_lower_white_pair\":" + point, "\"first_lower_white_pair\":null")
+            .replace("235.0", "16.0")
+        assertTrue(read(equalMeans).any { "相同 0 对" in it })
+        for (end in listOf("0.0", "255.0")) {
+            assertThrows(IllegalArgumentException::class.java) { read(equalMeans.replace("16.0", end)) }
+        }
+    }
+
+    @Test
+    fun rejectsContradictorySourceAndTaskBindings() {
+        val data = sessionReport()
+        val changed = data.replaceFirst("calibration_id\":null", "calibration_id\":\"other\"")
+        assertThrows(IllegalArgumentException::class.java) { read(changed) }
+        assertThrows(IllegalArgumentException::class.java) { read(data.replaceFirst("b".repeat(64), "c".repeat(64))) }
+        assertTrue(read(data.replace("calibration_id\":null", "calibration_id\":\"bound\"")).any { "标定档 bound" in it })
     }
 
     @Test
