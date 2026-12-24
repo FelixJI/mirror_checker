@@ -13,8 +13,7 @@ import kotlinx.serialization.json.put
 import org.mirrorchecker.contracts.ContractException
 import org.mirrorchecker.contracts.Contracts
 import org.mirrorchecker.contracts.JsonUtil
-import org.mirrorchecker.contracts.requireArray
-import org.mirrorchecker.contracts.requireInt
+import org.mirrorchecker.contracts.SessionPackage
 import org.mirrorchecker.contracts.requireObject
 import org.mirrorchecker.contracts.requireString
 import java.io.File
@@ -22,7 +21,6 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
-import java.nio.charset.CharacterCodingException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -59,6 +57,8 @@ class DiagnosticSessionStore(root: File) {
 
     // Android 的 Activity 重建与目录回收可能和采集并行，活跃暂存在进程内共享。
     companion object {
+        // 一份档案加上设备、配方、实验、布局、尝试和观测 JSON 的总预算。原帧不计入。
+        private const val MAX_METADATA_BYTES = CalibrationProfileArchive.MAX_TOTAL_BYTES + 6 * CalibrationProfileArchive.MAX_ENTRY_BYTES
         private val pendingLock = Any()
         private val activePending = mutableSetOf<File>()
         private val uuid = Regex("[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -118,8 +118,10 @@ class DiagnosticSessionStore(root: File) {
         val recipeId: String? = null,
         /** 仅在清单唯一登记一条尝试时提供。 */
         val attemptId: String? = null,
-        /** 保存清单中登记的配置，供读取 device.json 时对照。 */
-        internal val configHash: String? = null,
+        /** 当前列表或发布时的配置快照。刷新列表时重新验证。 */
+        val configHash: String? = null,
+        /** 选中时的完整清单，按 JSON 语义比对，包括全部文件登记。无需另造摘要。 */
+        internal val manifestSnapshot: JsonObject? = null,
     ) {
         val createdAt: Instant = Instant.parse(createdUtc)
         val fileName: String get() = "mirror-diagnostic-$id.zip"
@@ -159,12 +161,12 @@ class DiagnosticSessionStore(root: File) {
     /** 只重新读取所选目录，不重扫其他组；列举与选择均不打开原帧。 */
     fun selected(id: String): Completed = readSession(id).completed
 
-    private data class RegisteredFile(val path: String, val size: Int, val sha256: String)
     private data class Session(
         val directory: File,
         val manifest: JsonObject,
         val completed: Completed,
-        val files: Collection<RegisteredFile>,
+        val files: Collection<SessionPackage.RegisteredFile>,
+        val verifiedMetadata: Map<String, ByteArray>,
     )
 
     private fun sessionDirectory(id: String): File {
@@ -176,149 +178,84 @@ class DiagnosticSessionStore(root: File) {
         return directory
     }
 
-    private fun readSession(id: String): Session = try {
+    private fun readSession(id: String, forExport: Boolean = false): Session = try {
         val directory = sessionDirectory(id)
-        val manifest = readMetadata(directory, Contracts.SESSION_MANIFEST_NAME)
+        val bytes = readMetadataBytes(directory, Contracts.SESSION_MANIFEST_NAME)
+        val manifest = Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
+            ?: error("会话清单格式无效")
         check(manifest["session_id"] == JsonPrimitive(id)) { "清单编号与目录编号不符" }
         check(manifest["capture_status"] == JsonPrimitive("complete")) { "会话未完整提交" }
-        Contracts.checkSchemaVersion(manifest, Contracts.SESSION_MANIFEST_NAME)
-        check(manifest["package_kind"] == JsonPrimitive(Contracts.PACKAGE_KIND_CAPTURE_SESSION)) { "会话包类型无效" }
-        val files = registeredFiles(manifest)
+
+        // 元数据与 ZIP 读包共用验证。仅导出保留本次核过的字节，避免重复读取或写入检验后的替换内容。
+        val verified = mutableMapOf<String, ByteArray>()
+        var total = 0L
+        val metadata = SessionPackage.validateMetadata(manifest) { entry ->
+            total += entry.size
+            check(total <= MAX_METADATA_BYTES && entry.size <= CalibrationProfileArchive.MAX_ENTRY_BYTES) {
+                "会话元数据超出读取上限"
+            }
+            readMetadataBytes(directory, entry.path).also { if (forExport) verified[entry.path] = it }
+        }
+        val calibration = manifest.requireObject("calibration", Contracts.SESSION_MANIFEST_NAME)
+        val declared = calibration["calibration_id"] ?: JsonNull
+        check(declared == JsonPrimitive(metadata.calibrationId)) { "会话标定编号与档案不一致" }
+        val ref = manifest.requireObject("recipe", Contracts.SESSION_MANIFEST_NAME)
+        // 旧清单未登记编号时保留未知，不按绑定档案或帧数推测。
+        val recipeId = (ref["recipe_id"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+        check(recipeId == null || recipeId == metadata.recipeId) { "清单与配方文件的配方编号不一致" }
         val completed = Completed(
             id = id,
             createdUtc = manifest.requireString("created_utc", Contracts.SESSION_MANIFEST_NAME),
-            calibrationId = calibrationIdOf(manifest, files.keys),
-            bindingNote = bindingNoteOf(directory),
-            recipeId = recipeIdOf(directory, manifest),
-            attemptId = singleAttemptId(manifest, files.keys),
-            configHash = (manifest["device"] as? JsonObject)?.stringId("config_hash"),
+            calibrationId = metadata.calibrationId,
+            bindingNote = bindingNoteOf(metadata.experiment),
+            recipeId = recipeId,
+            attemptId = metadata.singleAttemptId,
+            configHash = metadata.deviceConfigHash,
+            manifestSnapshot = manifest,
         )
-        Session(directory, manifest, completed, files.values)
+        Session(directory, manifest, completed, metadata.files, verified)
     } catch (_: ContractException) {
-        error("会话清单字段缺失或无效")
+        error("会话清单或关联记录缺失、损坏或不一致")
     } catch (_: DateTimeParseException) {
         error("会话创建时间无效")
+    } catch (_: IllegalArgumentException) {
+        error("会话清单或关联记录格式无效")
+    } catch (_: IOException) {
+        error("会话清单或关联记录不可读")
     } catch (_: SecurityException) {
         error("会话目录不可读")
     }
 
-    private fun JsonObject.stringId(key: String): String? =
-        (get(key) as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
-
-    /** 两侧明确登记的配方必须一致。旧清单未写编号时保留未知，不按绑定档案或帧数推测。 */
-    private fun recipeIdOf(directory: File, manifest: JsonObject): String? {
-        val ref = manifest.requireObject("recipe", Contracts.SESSION_MANIFEST_NAME)
-        check(ref["path"] == JsonPrimitive(Contracts.RECIPE_PATH)) { "清单配方路径无效" }
-        val recipe = readMetadata(directory, Contracts.RECIPE_PATH)
-        val registered = ref.stringId("recipe_hash")
-        check(Contracts.isSha256(registered) && registered == recipe.stringId("recipe_hash")) {
-            "清单与配方文件的校验值不一致或无效"
+    /** 除固定的 session.json 外，只接受契约已检查的相对路径，逐级排除符号链接。 */
+    private fun localFile(directory: File, path: String): File {
+        val file = path.split('/').fold(directory) { parent, name ->
+            check(Files.isDirectory(parent.toPath(), NOFOLLOW_LINKS)) { "会话内目录缺失或无效" }
+            File(parent, name)
         }
-        val id = ref.stringId("recipe_id") ?: return null
-        val actual = recipe.stringId("recipe_id") ?: return null
-        check(id == actual) { "清单与配方文件的配方编号不一致" }
-        return id
+        check(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) { "$path 缺失或不可读" }
+        return file
     }
 
-    private fun calibrationIdOf(manifest: JsonObject, paths: Set<String>): String? {
-        val calibration = manifest.requireObject("calibration", Contracts.SESSION_MANIFEST_NAME)
-        return when (calibration["present"]) {
-            JsonPrimitive(false) -> {
-                check(calibration["calibration_id"] == null || calibration["calibration_id"] == JsonNull) {
-                    "无标定声明与档案编号冲突"
-                }
-                null
-            }
-            JsonPrimitive(true) -> {
-                check(calibration["path"] == JsonPrimitive(Contracts.CALIBRATION_INDEX_PATH) &&
-                    Contracts.CALIBRATION_INDEX_PATH in paths
-                ) { "清单未正确登记标定档案" }
-                checkNotNull(calibration.stringId("calibration_id")) { "清单缺少标定档案编号" }
-            }
-            else -> error("清单标定声明无效")
+    private fun readMetadataBytes(directory: File, path: String): ByteArray = try {
+        FileInputStream(localFile(directory, path)).use {
+            CalibrationProfileArchive.readBounded(it, CalibrationProfileArchive.MAX_ENTRY_BYTES, path)
         }
+    } catch (_: ContractException) {
+        error("$path 超出读取上限")
     }
 
-    private fun singleAttemptId(manifest: JsonObject, paths: Set<String>): String? {
-        val where = Contracts.SESSION_MANIFEST_NAME
-        val referenced = mutableSetOf<String>()
-        val attempts = manifest.requireArray("patches", where).flatMap { item ->
-            val patch = item as? JsonObject ?: error("清单采集区域无效")
-            val patchId = patch.requireString("patch_id", where)
-            check(Contracts.isPatternId(patchId)) { "采集区域编号无效" }
-            val refs = patch.requireArray("attempts", where)
-            check(refs.isNotEmpty()) { "采集区域未登记尝试" }
-            refs.map { ref ->
-                val attempt = ref as? JsonObject ?: error("清单尝试无效")
-                check(attempt["capture_status"] == JsonPrimitive("complete")) { "尝试未完整提交" }
-                val id = attempt.requireString("attempt_id", where)
-                check(Contracts.isPatternId(id)) { "尝试编号无效" }
-                val path = attempt.requireString("path", where)
-                check(path == "patches/$patchId/attempts/$id/attempt.json" && path in paths) { "尝试路径与文件清单不符" }
-                check(referenced.add(path)) { "会话重复登记同一次尝试" }
-                id
-            }
-        }
-        check(attempts.isNotEmpty()) { "会话未登记尝试" }
-        return attempts.singleOrNull()
-    }
-
-    /** 只检查清单登记，不逐个访问原文件。具体字节与既有校验值仅在导出时比对。 */
-    private fun registeredFiles(manifest: JsonObject): Map<String, RegisteredFile> {
-        val where = Contracts.SESSION_MANIFEST_NAME
-        val files = linkedMapOf<String, RegisteredFile>()
-        manifest.requireArray("files", where).forEach { item ->
-            val entry = item as? JsonObject ?: error("文件清单条目无效")
-            val path = entry.requireString("path", where)
-            check(path != where && path.split('/').all { Contracts.isPatternId(it) } && path !in files) {
-                "文件清单路径无效或重复"
-            }
-            val size = entry.requireInt("size_bytes", where)
-            val sha256 = entry.requireString("sha256", where)
-            check(size >= 0 && Contracts.isSha256(sha256)) { "文件清单大小或校验值无效" }
-            files[path] = RegisteredFile(path, size, sha256)
-        }
-        check(Contracts.DEVICE_PATH in files && Contracts.RECIPE_PATH in files && Contracts.EXPERIMENT_PATH in files) {
-            "文件清单缺少必要记录"
-        }
-        return files
-    }
-
-    /** 只返回可展示的相对文件名与原因，不转述含本机路径或内容的底层异常。 */
-    private fun readMetadata(directory: File, name: String): JsonObject {
-        val file = File(directory, name)
-        check(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) { "$name 缺失或不可读" }
-        val bytes = try {
-            FileInputStream(file).use {
-                CalibrationProfileArchive.readBounded(it, CalibrationProfileArchive.MAX_ENTRY_BYTES, name)
-            }
-        } catch (_: ContractException) {
-            error("$name 超出读取上限")
-        } catch (_: IOException) {
-            error("$name 无法读取")
-        }
-        return try {
-            Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
-                ?: error("$name 格式无效")
-        } catch (_: IllegalArgumentException) {
-            error("$name 格式无效")
-        } catch (_: CharacterCodingException) {
-            error("$name 编码无效")
-        }
-    }
-
-    private fun bindingNoteOf(directory: File): String? = runCatching {
-        val entries = readMetadata(directory, Contracts.EXPERIMENT_PATH)["entries"] as? JsonArray
+    private fun bindingNoteOf(experiment: JsonObject): String? {
+        val entries = experiment["entries"] as? JsonArray
         val binding = entries?.lastOrNull { (it as? JsonObject)?.get("kind") == JsonPrimitive("calibration_binding") }
-        (binding as? JsonObject)?.requireString("note", Contracts.EXPERIMENT_PATH)
-    }.getOrNull()
+        return ((binding as? JsonObject)?.get("note") as? JsonPrimitive)?.takeIf { it.isString }?.content
+    }
 
-    /** 已完成会话的 device_config_hash（受限读取 device.json），供档案匹配回显；不可读时为 null。 */
-    fun configHashOf(completed: Completed): String? = runCatching {
-        readMetadata(sessionDirectory(completed.id), Contracts.DEVICE_PATH)
-            .requireString("device_config_hash", Contracts.DEVICE_PATH)
-            .takeIf { it == completed.configHash && Contracts.isSha256(it) }
-    }.getOrNull()
+    /** 单独查询最新配置时重查所选目录。若已损坏或被替换，不再拿旧配置作匹配依据。 */
+    fun configHashOf(completed: Completed): String? = try {
+        selected(completed.id).takeIf { it == completed }?.configHash
+    } catch (_: IllegalStateException) {
+        null
+    }
 
     fun begin(
         deviceId: String,
@@ -413,14 +350,14 @@ class DiagnosticSessionStore(root: File) {
     }
 
     fun writeZip(completed: Completed, output: OutputStream) {
-        val session = readSession(completed.id)
+        val session = readSession(completed.id, forExport = true)
         check(session.completed == completed) { "所选会话已变化，请刷新后重新核对" }
         ZipOutputStream(output.buffered()).use { zip ->
             zip.putNextEntry(ZipEntry(Contracts.SESSION_MANIFEST_NAME))
             zip.write(JsonUtil.canonicalJson(session.manifest).encodeToByteArray())
             zip.closeEntry()
             for (entry in session.files) {
-                val data = readRegisteredFile(session.directory, entry)
+                val data = session.verifiedMetadata[entry.path] ?: readRegisteredFile(session.directory, entry)
                 zip.putNextEntry(ZipEntry(entry.path))
                 zip.write(data)
                 zip.closeEntry()
@@ -428,23 +365,16 @@ class DiagnosticSessionStore(root: File) {
         }
     }
 
-    private fun readRegisteredFile(directory: File, entry: RegisteredFile): ByteArray {
-        val file = entry.path.split('/').fold(directory) { parent, name ->
-            check(Files.isDirectory(parent.toPath(), NOFOLLOW_LINKS)) { "会话内目录缺失或无效" }
-            File(parent, name)
-        }
-        check(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && file.length() == entry.size.toLong()) {
-            "本地会话文件缺失或大小不符：${entry.path}"
-        }
-        val data = try {
-            file.readBytes()
+    private fun readRegisteredFile(directory: File, entry: SessionPackage.RegisteredFile): ByteArray {
+        val file = localFile(directory, entry.path)
+        check(file.length() == entry.size.toLong()) { "本地会话文件大小不符：${entry.path}" }
+        return try {
+            file.readBytes().also(entry::verify)
         } catch (_: IOException) {
             error("本地会话文件不可读：${entry.path}")
+        } catch (_: ContractException) {
+            error("本地会话文件已损坏：${entry.path}")
         }
-        check(data.size == entry.size && JsonUtil.sha256Hex(data) == entry.sha256) {
-            "本地会话文件已损坏：${entry.path}"
-        }
-        return data
     }
 
     class Attempt internal constructor(
@@ -471,7 +401,7 @@ class DiagnosticSessionStore(root: File) {
         private val files = mutableListOf<JsonObject>()
         private val frames = mutableListOf<JsonObject>()
         private var lastTimestampNs = 0L
-        private var prepared = false
+        private var preparedManifest: JsonObject? = null
         private var decision: BindingDecision? = null
 
         private val device = buildJsonObject {
@@ -492,7 +422,7 @@ class DiagnosticSessionStore(root: File) {
 
         fun append(pattern: DiagnosticPattern, postedNs: Long, submittedNs: Long, frame: DiagnosticFrame) {
             val index = frames.size
-            check(!prepared && recipe.patterns.getOrNull(index) == pattern) { "图案序列不匹配" }
+            check(preparedManifest == null && recipe.patterns.getOrNull(index) == pattern) { "图案序列不匹配" }
             val metadata = frame.metadata
             val pixels = frame.pixels
             check(pixels.timestampNs == metadata.timestampNs && metadata.timestampNs > lastTimestampNs) {
@@ -581,7 +511,7 @@ class DiagnosticSessionStore(root: File) {
         }
 
         fun prepare() {
-            check(!prepared && frames.size == recipe.patterns.size) { "还有未写入的图案帧" }
+            check(preparedManifest == null && frames.size == recipe.patterns.size) { "还有未写入的图案帧" }
             val binding = decideBinding()
             decision = binding
             val bound = binding?.takeIf { it.bound }?.profile
@@ -678,7 +608,7 @@ class DiagnosticSessionStore(root: File) {
                 put("files", buildJsonArray { files.forEach { add(it) } })
             }
             writeJson(Contracts.SESSION_MANIFEST_NAME, manifest)
-            prepared = true
+            preparedManifest = manifest
         }
 
         private fun bindingEntry(binding: BindingDecision): JsonObject = buildJsonObject {
@@ -698,7 +628,7 @@ class DiagnosticSessionStore(root: File) {
 
         /** 仅在最后一次检查显示与相机状态后发布；临时目录始终不能导出。 */
         fun publish(): Completed {
-            check(prepared) { "只有完整预写入的组才能提交" }
+            val manifest = checkNotNull(preparedManifest) { "只有完整预写入的组才能提交" }
             synchronized(pendingLock) {
                 Files.move(directory.toPath(), File(root, "session-$sessionId").toPath(), ATOMIC_MOVE)
                 activePending.remove(directory)
@@ -706,7 +636,7 @@ class DiagnosticSessionStore(root: File) {
             val binding = decision
             return Completed(
                 sessionId, created, binding?.takeIf { it.bound }?.profile?.calibrationId, binding?.note,
-                recipe.recipeId, attemptId, configHash,
+                recipe.recipeId, attemptId, configHash, manifest,
             )
         }
 

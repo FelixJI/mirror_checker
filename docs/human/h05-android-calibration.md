@@ -45,7 +45,7 @@
    记录会话编号与尝试编号。同一列表也会出现 5 帧的诊断采集，绑定状态不能用来区分配方。
 2. 点该组的「导出 ZIP」。电脑根目录运行 `python -m mirror_cli validate <zip>`，
    核对会话 ID 与所选编号相同、1 次尝试、17 帧。若配方未知，先检查包内 `recipe.json`，
-   不凭时间或导出文件名判断。遇到异常记录时按 [H03 找回和重试](h03-diagnostic-apk.md#找不到记录或导出中断时) 操作。
+   不凭时间或导出文件名判断。若系统选择器返回后要求重选，忽略本次 ZIP，刷新并核对配方、会话和尝试编号。遇到异常记录时按 [H03 找回和重试](h03-diagnostic-apk.md#找不到记录或导出中断时) 操作。
 3. 把 ZIP 交给软件实施者在电脑端解算。电脑端按包内 `device.json` 的 `device_config_hash`
    生成 `provenance=device`、`status=preliminary` 的档案 ZIP（根目录 `index.json` + 条目文件，
    复用 `calibration-index` 1.0 契约）。具体命令以电脑端说明为准（如 `docs/human/h05-pc-calibration.md`）。

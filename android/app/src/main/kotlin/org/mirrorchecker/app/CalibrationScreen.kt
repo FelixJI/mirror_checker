@@ -73,7 +73,7 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
     var cameras by remember { mutableStateOf<List<CaptureSelection>>(emptyList()) }
     var listing by remember { mutableStateOf(CalibrationProfileStore.Listing(emptyList(), emptyList())) }
     var selected by remember { mutableStateOf<CalibrationProfile?>(null) }
-    val history = rememberSessionHistory(activity, readConfigs = true)
+    val history = rememberSessionHistory(activity)
     var message by remember { mutableStateOf<String?>(null) }
     var capture by remember { mutableStateOf<CalibrationCapture?>(null) }
     // 「确认同一实物设备」动作：选用 preliminary 档案后，点按开始采集先弹出证据核对，确认后才进入采集。

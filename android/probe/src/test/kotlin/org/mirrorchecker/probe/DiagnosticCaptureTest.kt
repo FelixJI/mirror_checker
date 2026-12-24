@@ -221,7 +221,7 @@ class DiagnosticCaptureTest {
         fun withTime(saved: DiagnosticSessionStore.Completed, time: String): DiagnosticSessionStore.Completed {
             val manifest = root.resolve("session-${saved.id}/session.json")
             manifest.writeText(manifest.readText().replace(saved.createdUtc, time))
-            return saved.copy(createdUtc = time)
+            return store.selected(saved.id).also { assertEquals(time, it.createdUtc) }
         }
         val expected = listOf(
             withTime(diagnostic, "2026-12-24T00:00:00Z"),
@@ -307,7 +307,9 @@ class DiagnosticCaptureTest {
             assertThrows(IllegalStateException::class.java) { store.writeZip(saved, ByteArrayOutputStream()) }
         }
         manifest.writeText(JsonObject(original + ("calibration" to absent)).toString())
-        assertEquals(saved, store.selected(saved.id))
+        val legacy = store.selected(saved.id)
+        assertNull(legacy.calibrationId)
+        checkExport(store, legacy, DiagnosticCaptureRecipe)
     }
 
     @Test
@@ -348,12 +350,16 @@ class DiagnosticCaptureTest {
         val original = device.readText()
         val expected = checkNotNull(store.configHashOf(saved))
         device.writeText(original.replace(expected, "a".repeat(64)))
-        assertNull(store.configHashOf(store.selected(saved.id)))
+        assertNull(store.configHashOf(saved))
+        assertEquals(saved.id, store.listing().problems.single().id)
+        assertThrows(IllegalStateException::class.java) { store.selected(saved.id) }
         device.writeText(original)
         assertEquals(expected, store.configHashOf(store.selected(saved.id)))
         val manifest = device.resolveSibling("session.json")
         manifest.writeText(manifest.readText().replace(expected, "b".repeat(64)))
-        assertNull(store.configHashOf(store.selected(saved.id)))
+        assertNull(store.configHashOf(saved))
+        assertEquals(saved.id, store.listing().problems.single().id)
+        assertThrows(IllegalStateException::class.java) { store.selected(saved.id) }
     }
 
     @Test
@@ -411,6 +417,107 @@ class DiagnosticCaptureTest {
         checkExport(DiagnosticSessionStore(root), saved, DiagnosticCaptureRecipe)
     }
 
+    @Test
+    fun `同编号同时间同尝试的另一份有效帧登记不能替换已选清单`() {
+        val root = directory.newFolder()
+        val store = DiagnosticSessionStore(root)
+        val saved = prepared(store, distinctSecondFrame = true).publish()
+        val selected = store.selected(saved.id)
+        assertEquals(saved, selected)
+        val source = root.resolve("session-${saved.id}")
+        val manifest = source.resolve("session.json")
+        val original = Json.parseToJsonElement(manifest.readText()).jsonObject
+        val files = original.getValue("files").jsonArray
+        val first = "patches/P0001/attempts/${saved.attemptId}/frames/0.bin"
+        val second = first.replace("0.bin", "1.bin")
+        val swapped = files.map { item ->
+            val entry = item.jsonObject
+            val path = entry.getValue("path").jsonPrimitive.content
+            when (path) {
+                first -> JsonObject(entry + ("path" to JsonPrimitive(second)))
+                second -> JsonObject(entry + ("path" to JsonPrimitive(first)))
+                else -> item
+            }
+        }
+        source.resolve(first).writeBytes(raw.reversedArray())
+        source.resolve(second).writeBytes(raw)
+        manifest.writeText(JsonObject(original + ("files" to JsonArray(swapped))).toString())
+
+        val replacement = store.selected(saved.id)
+        for (previous in listOf(saved, selected)) {
+            val output = ByteArrayOutputStream()
+            assertThrows(IllegalStateException::class.java) { store.writeZip(previous, output) }
+            assertEquals(0, output.size())
+        }
+        val archive = directory.newFile()
+        archive.outputStream().use { store.writeZip(replacement, it) }
+        assertEquals(saved.id, SessionPackage.open(archive).sessionId)
+        ZipFile(archive).use { zip -> assertArrayEquals(raw.reversedArray(), zip.getInputStream(zip.getEntry(first)).readBytes()) }
+    }
+
+    @Test
+    fun `合成会话的引用缺失、单位或标定冲突、设备配置被改写均在列表隔离`() {
+        val root = directory.newFolder()
+        val store = DiagnosticSessionStore(root)
+        val neighbor = prepared(store).publish()
+        val source = unpackSyntheticSession(root)
+        val manifest = source.resolve("session.json")
+        val original = Json.parseToJsonElement(manifest.readText()).jsonObject
+        val saved = store.selected(source.name.removePrefix("session-"))
+        assertTrue(store.configHashOf(saved) != null && saved.calibrationId != null)
+        fun assertIsolated() {
+            val listing = store.listing()
+            assertEquals(listOf(neighbor), listing.completed)
+            assertEquals(saved.id, listing.problems.single().id)
+            assertThrows(IllegalStateException::class.java) { store.selected(saved.id) }
+            val output = ByteArrayOutputStream()
+            assertThrows(IllegalStateException::class.java) { store.writeZip(saved, output) }
+            assertEquals(0, output.size())
+        }
+        fun without(suffix: String): JsonObject {
+            val files = original.getValue("files").jsonArray
+            val remaining = files.filterNot { it.jsonObject.getValue("path").jsonPrimitive.content.endsWith(suffix) }
+            assertEquals(files.size - 1, remaining.size)
+            return JsonObject(original + ("files" to JsonArray(remaining)))
+        }
+        val units = original.getValue("units").jsonObject
+        val calibration = original.getValue("calibration").jsonObject
+        for (changed in listOf(
+            without("/frames/0000.bin"), without("/observations.json"), without("layout.json"),
+            JsonObject(original - "device"), JsonObject(original - "provenance"),
+            JsonObject(original + ("units" to JsonObject(units + ("length" to JsonPrimitive("cm"))))),
+            JsonObject(original + ("calibration" to JsonObject(calibration + ("calibration_id" to JsonPrimitive("other"))))),
+        )) {
+            manifest.writeText(changed.toString())
+            assertIsolated()
+        }
+        manifest.writeText(original.toString())
+        val device = source.resolve("device.json")
+        val data = device.readText()
+        val modified = data.replace(Regex("(\"sensor_sensitivity_iso\"\\s*:\\s*)100")) { it.groupValues[1] + "200" }
+        assertTrue(data != modified)
+        device.writeText(modified)
+        assertIsolated()
+        device.writeText(data)
+        val archive = directory.newFile()
+        archive.outputStream().use { store.writeZip(saved, it) }
+        assertEquals(18, SessionPackage.open(archive).totalFrames)
+    }
+
+    private fun unpackSyntheticSession(root: File): File =
+        ZipFile(File("../../tests/fixtures/synthetic_session_v1.zip")).use { zip ->
+            val text = zip.getInputStream(zip.getEntry("session.json")).bufferedReader().use { it.readText() }
+            val id = Json.parseToJsonElement(text).jsonObject.getValue("session_id").jsonPrimitive.content
+            val destination = root.resolve("session-${UUID.fromString(id)}")
+            for (entry in zip.entries().asSequence()) {
+                val file = destination.resolve(entry.name).normalize()
+                check(file.startsWith(destination))
+                file.parentFile.mkdirs()
+                zip.getInputStream(entry).use { input -> file.outputStream().use { input.copyTo(it) } }
+            }
+            destination
+        }
+
     private fun checkExport(
         store: DiagnosticSessionStore,
         saved: DiagnosticSessionStore.Completed,
@@ -438,11 +545,13 @@ class DiagnosticCaptureTest {
     private fun prepared(
         store: DiagnosticSessionStore,
         recipe: SessionRecipe = DiagnosticCaptureRecipe,
+        distinctSecondFrame: Boolean = false,
     ): DiagnosticSessionStore.Attempt {
         val attempt = begin(store, recipe)
         for ((index, pattern) in recipe.patterns.withIndex()) {
             val posted = 1L + index * 1_000_000_000L
-            attempt.append(pattern, posted, posted + 300_000_000L, frame(posted + 500_000_000L))
+            val pixels = if (distinctSecondFrame && index == 1) raw.reversedArray() else raw
+            attempt.append(pattern, posted, posted + 300_000_000L, frame(posted + 500_000_000L, pixels))
         }
         attempt.prepare()
         return attempt
@@ -494,8 +603,8 @@ class DiagnosticCaptureTest {
 
     private val raw = byteArrayOf(1, 2, 3, -1)
 
-    private fun frame(timestamp: Long) = DiagnosticFrame(
-        CapturePixels(timestamp, 2, 2, raw),
+    private fun frame(timestamp: Long, pixels: ByteArray = raw) = DiagnosticFrame(
+        CapturePixels(timestamp, 2, 2, pixels),
         CaptureMetadata(timestamp, null, JsonObject(emptyMap())),
     )
 }

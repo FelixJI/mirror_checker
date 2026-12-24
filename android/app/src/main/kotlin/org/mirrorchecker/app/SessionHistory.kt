@@ -38,10 +38,9 @@ import org.mirrorchecker.probe.DiagnosticSessionStore.Completed
 /** 两个入口共用同一组离线记录。重读时整体替换，避免把旧的配置匹配结果套在新列表上。 */
 internal class SessionHistory(
     val listing: DiagnosticSessionStore.Listing?,
-    val configs: Map<String, String?>,
     val failed: Boolean,
     val busy: Boolean,
-    val saved: Array<String?>?,
+    val saved: Completed?,
     val refresh: () -> Unit,
     val export: (Completed) -> Unit,
 ) {
@@ -55,7 +54,7 @@ internal class SessionHistory(
         if (records.getOrNull(1)?.createdAt == recent.createdAt) {
             return "多组记录时间相同。请在下方按会话编号核对配置。"
         }
-        val config = configs[recent.id] ?: return "最近一组的配置不可读。开始采集时会重新核对。"
+        val config = recent.configHash ?: return "最近一组的配置不可读。开始采集时会重新核对。"
         val note = if (profile.matches(config)) {
             "历史配置匹配 ${profile.shortHash()}"
         } else {
@@ -65,18 +64,13 @@ internal class SessionHistory(
     }
 }
 
-// 系统选择器期间可以发生 Activity 重建。只保存复核所需的短字段，不保存档案或原始帧。
-private fun Completed.selection() = arrayOf(id, createdUtc, recipeId, calibrationId, attemptId)
-
-private fun exportSelected(activity: MainActivity, choice: Array<String?>, destination: Uri): Completed {
+private fun exportSelected(activity: MainActivity, choice: Completed, destination: Uri) {
     val store = activity.diagnosticSessions
     val resolver = activity.contentResolver
     try {
-        val session = store.selected(requireNotNull(choice.first()))
-        check(choice.contentEquals(session.selection())) { "所选记录已变化，请重新核对会话和尝试编号" }
         val output = resolver.openOutputStream(destination, "wt") ?: error("无法打开保存位置")
-        output.use { store.writeZip(session, it) }
-        return session
+        // 传入点选时的原始记录，存储层写入前重读并核对整份清单。
+        output.use { store.writeZip(choice, it) }
     } catch (error: Exception) {
         // 仅尽力清理本次 CreateDocument 返回的未完成副本，不改动本地采集。
         runCatching { DocumentsContract.deleteDocument(resolver, destination) }
@@ -85,22 +79,15 @@ private fun exportSelected(activity: MainActivity, choice: Array<String?>, desti
 }
 
 @Composable
-internal fun rememberSessionHistory(activity: MainActivity, readConfigs: Boolean = false): SessionHistory {
+internal fun rememberSessionHistory(activity: MainActivity): SessionHistory {
     val store = activity.diagnosticSessions
     val scope = rememberCoroutineScope()
     var revision by remember { mutableStateOf(0) }
     var listing by remember(store, revision) { mutableStateOf<DiagnosticSessionStore.Listing?>(null) }
-    var configs by remember(store, revision) { mutableStateOf<Map<String, String?>>(emptyMap()) }
     var failed by remember(store, revision) { mutableStateOf(false) }
     LaunchedEffect(store, revision) {
         try {
-            val (records, hashes) = withContext(Dispatchers.IO) {
-                val records = store.listing()
-                val hashes = if (readConfigs) records.completed.associate { it.id to store.configHashOf(it) } else emptyMap()
-                records to hashes
-            }
-            configs = hashes
-            listing = records
+            listing = withContext(Dispatchers.IO) { store.listing() }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -108,28 +95,29 @@ internal fun rememberSessionHistory(activity: MainActivity, readConfigs: Boolean
         }
     }
 
-    var pending by rememberSaveable { mutableStateOf<Array<String?>?>(null) }
+    // 清单不放入系统保存状态。页面重建丢失原选择时，要求用户重选。
+    var pending by remember(store) { mutableStateOf<Completed?>(null) }
     var writing by remember { mutableStateOf(false) }
-    var lastExport by rememberSaveable { mutableStateOf<Array<String?>?>(null) }
+    var lastExport by remember(store) { mutableStateOf<Completed?>(null) }
     var warning by rememberSaveable { mutableStateOf<String?>(null) }
     val create = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         val choice = pending
         pending = null
         if (uri != null && choice == null) {
-            warning = "无法找回选择。请忽略本次 ZIP，重新选择要导出的记录。"
+            warning = "无法找回之前的选择。请忽略本次 ZIP，本地记录已保留。请刷新后核对编号并重新导出。"
         } else if (uri != null && choice != null) {
             writing = true
             warning = "导出结果尚未确认。请核对 ZIP，若未写完请重新导出。"
             scope.launch {
                 try {
-                    val saved = withContext(Dispatchers.IO) { exportSelected(activity, choice, uri) }
-                    lastExport = saved.selection()
+                    withContext(Dispatchers.IO) { exportSelected(activity, choice, uri) }
+                    lastExport = choice
                     warning = null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     val reason = if (error is IllegalStateException) error.message else "无法完成文件写入"
-                    warning = "会话 ${choice.first()} 导出失败。\n$reason\n" +
+                    warning = "会话 ${choice.id} 导出失败。\n$reason\n" +
                         "忽略本次未写完的 ZIP，保留本地记录。请刷新核对编号、检查剩余空间，或换个位置重试。"
                     revision++
                 } finally {
@@ -147,9 +135,9 @@ internal fun rememberSessionHistory(activity: MainActivity, readConfigs: Boolean
         )
     }
 
-    return SessionHistory(listing, configs, failed, writing || pending != null, lastExport, { revision++ }) { session ->
+    return SessionHistory(listing, failed, writing || pending != null, lastExport, { revision++ }) { session ->
         if (!writing && pending == null) {
-            pending = session.selection()
+            pending = session
             lastExport = null
             try {
                 create.launch(session.fileName)
@@ -165,7 +153,7 @@ internal fun LazyListScope.sessionHistory(history: SessionHistory, profiles: Lis
     val records = history.listing
     item {
         Text("本地采集记录", style = MaterialTheme.typography.titleMedium)
-        Text("按配方和会话编号选择。导出时核对文件，画面质量还需在电脑上检查。", style = MaterialTheme.typography.bodySmall)
+        Text("按配方和会话编号选择。导出时逐个核对文件，复制到电脑后还要检查原帧和画面质量。", style = MaterialTheme.typography.bodySmall)
         OutlinedButton(onClick = history.refresh, enabled = !history.busy) { Text("刷新记录") }
         when {
             history.failed -> Text("无法读取本地目录。保留应用数据，检查存储后刷新。", color = MaterialTheme.colorScheme.error)
@@ -196,7 +184,7 @@ internal fun LazyListScope.sessionHistory(history: SessionHistory, profiles: Lis
                 session.attemptId?.let { Text("尝试 $it", style = MaterialTheme.typography.bodySmall) }
                 Text(session.calibrationId?.let { "已绑定档案 $it" } ?: "未绑定档案", style = MaterialTheme.typography.bodySmall)
                 if (profiles != null) {
-                    val hash = history.configs[session.id]
+                    val hash = session.configHash
                     val matches = profiles.filter { it.matches(hash) }
                     val note = when {
                         hash == null -> "配置不可读，无法比较档案"
@@ -207,7 +195,7 @@ internal fun LazyListScope.sessionHistory(history: SessionHistory, profiles: Lis
                 }
                 session.bindingNote?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 OutlinedButton(onClick = { history.export(session) }, enabled = !history.busy) { Text("导出 ZIP") }
-                if (history.saved != null && session.selection().contentEquals(history.saved)) {
+                if (history.saved == session) {
                     Text("会话 ZIP 已保存。请复制到电脑，运行 validate 并核对会话编号。", color = MaterialTheme.colorScheme.primary)
                 }
             }
