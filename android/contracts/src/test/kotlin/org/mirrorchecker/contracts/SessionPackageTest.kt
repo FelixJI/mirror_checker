@@ -339,6 +339,27 @@ class SessionPackageTest {
     }
 
     @Test
+    fun `标定文件名允许点或连字符开头但不能有子目录`() {
+        val path = Contracts.CALIBRATION_INDEX_PATH
+        val entries = readEntries(fixtureFile())
+        val index = Json.parseToJsonElement(entries.getValue(path).decodeToString()) as JsonObject
+        val items = index["items"] as JsonArray
+        val item = items.first() as JsonObject
+        val old = "calibration/" + item.requireString("file", path)
+        fun renamed(name: String): Map<String, ByteArray?> {
+            val files = JsonArray(listOf(withObject(item, "file", JsonPrimitive(name))) + items.drop(1))
+            return mapOf(
+                old to null, "calibration/$name" to entries.getValue(old),
+                path to withObject(index, "items", files).toString().encodeToByteArray(),
+            )
+        }
+        for (name in listOf("-camera.json", ".camera.json", "_camera.json")) {
+            rewritten(renamed(name)) { assertEquals(18, SessionPackage.open(it).totalFrames) }
+        }
+        rejects(renamed("sub/camera.json"), "items[0]", "file")
+    }
+
+    @Test
     fun `标定不匹配必须明确报错`() {
         val attempt = editJson("patches/P0001/attempts/A001/attempt.json") { obj ->
             withObject(obj, "calibration_id", JsonPrimitive("cal-synthetic-0002"))

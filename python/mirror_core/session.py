@@ -490,7 +490,7 @@ def _validate_calibration(
             raise ContractError(f"{item_where}: 必须是对象")
         if not isinstance(item.get("kind"), str) or not item["kind"]:
             raise ContractError(f"{item_where}: kind 必须是非空字符串")
-        file_ref = check_rel_path(item.get("file"), "file", item_where)
+        file_ref = _path_segment(item, "file", item_where)
         item_path = f"calibration/{file_ref}"
         if item_path not in entries:
             raise ContractError(f"{item_where}: 标定条目文件 {item_path} 不在包内")

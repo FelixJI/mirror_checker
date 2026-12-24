@@ -386,7 +386,7 @@ class SessionPackage private constructor(
                 val itemWhere = "${Contracts.CALIBRATION_INDEX_PATH}: items[$i]"
                 val item = element as? JsonObject
                     ?: throw ContractException("$itemWhere: 必须是对象")
-                val file = item.requireString("file", itemWhere)
+                val file = requireSegment(item, "file", itemWhere)
                 val itemPath = "calibration/$file"
                 if (itemPath !in entries) {
                     throw ContractException("$itemWhere: 标定条目文件 $itemPath 不在包内")

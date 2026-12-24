@@ -159,6 +159,23 @@ class CaptureRecordTests(unittest.TestCase):
         with self.assertRaisesRegex(contracts.ContractError, "complete.*至少"):
             self.open_package()
 
+    def test_calibration_file_is_a_single_name_inside_its_directory(self):
+        index_path = "calibration/index.json"
+        index = json.loads(self.entries[index_path])
+        item = index["items"][0]
+        old = "calibration/" + item["file"]
+        entry = next(e for e in self.session["files"] if e["path"] == old)
+        for name in ("-camera.json", ".camera.json", "_camera.json", "sub/camera.json"):
+            with self.subTest(name=name):
+                item["file"] = name
+                entry["path"] = "calibration/" + name
+                self.changes = {old: None, entry["path"]: self.entries[old], index_path: canonical_json_bytes(index)}
+                if "/" in name:
+                    with self.assertRaisesRegex(contracts.ContractError, "items.*file"):
+                        self.open_package()
+                else:
+                    self.assertEqual(self.open_package().total_frames, 18)
+
     def test_invalid_manifest_paths_cannot_hide_unreferenced_files(self):
         for path in ("./patches/extra", "patches//extra", "patches/../extra", "patches\\extra"):
             with self.subTest(path=path):
