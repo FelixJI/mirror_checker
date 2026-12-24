@@ -458,6 +458,48 @@ class CalibrationProfileTest {
         assertTrue(error.message, error.message!!.contains("roi"))
     }
 
+    private fun singlePoint(mean: Int, stats: String, pixels: Int = 128): JsonObject {
+        val frame = Json.parseToJsonElement(stats).jsonObject + buildJsonObject {
+            put("attempt", "P1/A1")
+            put("frame_index", 0)
+            put("pattern_id", "gray127")
+            put("n_pixels", pixels)
+            put("mean_y", mean)
+        }
+        return buildJsonObject {
+            put("level", 127)
+            put("mean_y", mean)
+            put("n_frames", 1)
+            put("frames", JsonArray(listOf(JsonObject(frame))))
+        }
+    }
+
+    @Test
+    fun `有图像尺寸时默认取样区必须位于中央，自选取样区允许偏移`() {
+        fun archive(size: String?, x: Int, y: Int, w: Int, h: Int, source: String = " default_center_half：合成") =
+            pcZip(listOf("camera_intrinsics")) { kind, doc ->
+                when {
+                    kind == "camera_intrinsics" && size != null -> doc.changed("image_size_px", Json.parseToJsonElement(size))
+                    kind == "gray_response" -> doc.changed("points.0", singlePoint(120, "{}", w * h)).changed("roi", buildJsonObject {
+                        put("source", source)
+                        put("x0", x); put("x1", x + w); put("width_px", w)
+                        put("y0", y); put("y1", y + h); put("height_px", h)
+                    })
+                    else -> doc
+                }
+            }
+        val size = "[64,48]"
+        assertEquals(ID, read(archive(size, 16, 12, 32, 24)).calibrationId)
+        assertEquals(ID, read(archive("[65,49]", 16, 12, 33, 25)).calibrationId)
+        assertEquals(ID, read(archive(size, 0, 9, 32, 24, "operator")).calibrationId)
+        assertEquals(ID, read(archive(null, 0, 9, 32, 24)).calibrationId)
+        for (invalid in listOf(archive(size, 0, 9, 32, 24), archive(size, 16, 12, 31, 24),
+            archive(size, 16, 12, 32, 23))) {
+            val error = assertThrows(ContractException::class.java) { read(invalid) }
+            assertTrue(error.message, error.message!!.contains("default_center_half"))
+        }
+    }
+
     @Test
     fun `PC 档曝光期间屏幕稳定性未知`() {
         for (bad in listOf(JsonPrimitive(true), JsonPrimitive(false), JsonPrimitive("stable"), JsonNull)) {
@@ -602,6 +644,9 @@ class CalibrationProfileTest {
             .changed("exposure_after_request_submit", JsonPrimitive(false))
         assertEquals(ID, readTiming(timing).calibrationId)
         rejectTiming(timing, "attempts.0.frames.0.exposure_after_request_submit", JsonNull)
+        rejectTiming(timing, "attempts.0.frames.0.sensor_timestamp_ns", JsonPrimitive("8"))
+        val early = timing.changed("attempts.0.frames.0.exposure_after_request_submit", JsonPrimitive(false))
+        assertEquals(ID, readTiming(early.changed("attempts.0.frames.0.sensor_timestamp_ns", JsonPrimitive("8"))).calibrationId)
         rejectTiming(timing, "attempts.0.frames.2.exposure_after_request_submit", JsonPrimitive(true))
         rejectTiming(timing, "exposure_after_request_submit", JsonNull)
         rejectTiming(timing, "callback_wait_meets_recipe_min_gap", JsonNull)
@@ -634,9 +679,10 @@ class CalibrationProfileTest {
         rejectTiming(timing, "exposure_after_request_submit", JsonNull)
         rejectTiming(timing, "attempts.0.callback_wait_ns", JsonNull)
         rejectTiming(timing, "attempts.0.frame_interval_ns.median", JsonPrimitive(10000000))
-        val large = timing.changed("attempts.0.frames.0.sensor_timestamp_ns", JsonPrimitive("0"))
-            .changed("attempts.0.frames.1.sensor_timestamp_ns", JsonPrimitive("9007199254740992"))
-            .changed("attempts.0.frames.2.sensor_timestamp_ns", JsonPrimitive("18014398509481986"))
+        // 首帧提交等待恰等于传感器时间戳，之后的间隔超过双精度整数精确表示范围。
+        val large = timing.changed("attempts.0.frames.0.sensor_timestamp_ns", JsonPrimitive("10"))
+            .changed("attempts.0.frames.1.sensor_timestamp_ns", JsonPrimitive("9007199254741002"))
+            .changed("attempts.0.frames.2.sensor_timestamp_ns", JsonPrimitive("18014398509481996"))
             .changed("attempts.0.frame_interval_ns", buildJsonObject {
                 put("min", 9007199254740992L)
                 put("max", 9007199254740994L)
@@ -644,6 +690,14 @@ class CalibrationProfileTest {
             })
         assertEquals(ID, readTiming(large).calibrationId)
         rejectTiming(large, "attempts.0.frame_interval_ns.median", JsonPrimitive(9007199254740993L))
+    }
+
+    @Test
+    fun `PC 等待策略如声明超时时长须保留会话纳秒格式`() {
+        val timing = analyses.getValue("display_exposure_timing").jsonObject
+        for (invalid in listOf(JsonPrimitive("-1"), JsonPrimitive("01"), JsonPrimitive(1000), JsonNull)) {
+            rejectTiming(timing, "recipe_wait_strategy.timeout_ns", invalid)
+        }
     }
 
     @Test
@@ -764,7 +818,9 @@ class CalibrationProfileTest {
         val level = Json.parseToJsonElement("""
             {"level":127,"mean_y":25,"n_frames":1,"repeat_std_y":null,"frames":[
               {"attempt":"P1/A1","frame_index":0,"pattern_id":"gray127","n_pixels":81,
-               "mean_y":25,"block_means_y_2x2":[[0,0],[0,81]],"max_block_spread_y":81}
+               "mean_y":25,"block_means_y_2x2":[[0,0],[0,81]],"max_block_spread_y":81,
+               "min_y":0,"max_y":81,"std_y":37.416573867739416,"zero_fraction":0.691358024691358,
+               "row_mean_range_y":45,"max_adjacent_row_jump_y":45}
             ]}
         """.trimIndent()).jsonObject
         fun odd(doc: JsonObject, point: JsonObject) = doc.changed("roi.width_px", JsonPrimitive(9))
@@ -772,6 +828,44 @@ class CalibrationProfileTest {
             .changed("roi.y1", JsonPrimitive(17)).changed("points.0", point)
         assertEquals(ID, read(pcZip { name, doc -> if (name == "gray_response") odd(doc, level) else doc }).calibrationId)
         rejectPc("gray_response", "repeat_std_y") { odd(it, level.changed("repeat_std_y", JsonPrimitive(0))) }
+    }
+
+    @Test
+    fun `行间极差和方差须与相邻行及上下两半的均值相容`() {
+        for ((mean, stats) in listOf(
+            25 to """{"row_mean_range_y":8,"max_adjacent_row_jump_y":1}""",
+            25 to """{"row_mean_range_y":49,"block_means_y_2x2":[[0,0],[50,50]]}""",
+            25 to """{"std_y":24,"block_means_y_2x2":[[0,0],[50,50]]}""",
+            1 to """{"std_y":10,"min_y":0,"max_y":100}""",
+            10 to """{"min_y":10,"max_y":20}""",
+            20 to """{"min_y":10,"max_y":20}""",
+        )) {
+            rejectPc("gray_response", "frames[0]") { it.changed("points.0", singlePoint(mean, stats)) }
+        }
+    }
+
+    @Test
+    fun `截止比例须对应像素整数计数，且不能与均值矛盾`() {
+        for ((mean, stats) in listOf(
+            0 to """{"zero_fraction":1,"min_y":0,"max_y":0}""",
+            255 to """{"full_scale_fraction":1,"min_y":255,"max_y":255}""",
+            10 to """{"min_y":10}""", 10 to """{"max_y":10}""",
+        )) {
+            val profile = read(pcZip { kind, doc ->
+                if (kind == "gray_response") doc.changed("points.0", singlePoint(mean, stats)) else doc
+            })
+            assertEquals(ID, profile.calibrationId)
+        }
+        for ((mean, stats) in listOf(
+            0 to """{"zero_fraction":0.5}""",
+            255 to """{"full_scale_fraction":0.5}""",
+            128 to """{"zero_fraction":0.5}""",
+            127 to """{"full_scale_fraction":0.5}""",
+            100 to """{"zero_fraction":0.001}""",
+            100 to """{"full_scale_fraction":0.001}""",
+        )) {
+            rejectPc("gray_response", "fraction") { it.changed("points.0", singlePoint(mean, stats)) }
+        }
     }
 
     @Test

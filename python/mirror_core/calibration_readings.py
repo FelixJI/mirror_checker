@@ -86,6 +86,8 @@ def _check_intervals(entry, stamps, sources, where):
 
 def _check_conclusions(timing, where, count, durations, after):
     wait = _object(timing.get("recipe_wait_strategy"), f"{where}: recipe_wait_strategy")
+    if "timeout_ns" in wait:
+        check_ns_timestamp(wait["timeout_ns"], "recipe_wait_strategy.timeout_ns", where)
     gap = wait.get("min_gap_ns")
     minimum = None
     if gap is not None:
@@ -161,6 +163,9 @@ def _timing_frames(where, timing):
             if flag is not None:
                 if type(flag) is not bool or not confirmed or source != "REALTIME":
                     raise ContractError(f"{path}: exposure_after_request_submit 与时钟记录不符")
+                # submit = post + wait，post 非负。没有原始回调只能核对此下界。
+                if flag and wait is not None and stamp < wait:
+                    raise ContractError(f"{path}: exposure_after_request_submit 与等待和传感器时间戳矛盾")
                 after.append(flag)
             elif confirmed and source == "REALTIME" and wait is not None:
                 raise ContractError(f"{path}: 已有提交与时钟依据却缺少 exposure_after_request_submit")
@@ -190,6 +195,10 @@ def _timing_frames(where, timing):
         _check_range(timing, key, values, where)
     _check_conclusions(timing, where, len(patterns), durations, after)
     return patterns
+
+
+def center_half_bounds(width, height):
+    return width // 4, width - width // 4, height // 4, height - height // 4
 
 
 def _pixels(roi, where):
@@ -254,20 +263,30 @@ def _bounds(record, where):
     lo, hi = record.get("min_y", 0), record.get("max_y", 255)
     if type(lo) is not int or type(hi) is not int or not 0 <= lo <= record["mean_y"] <= hi <= 255:
         raise ContractError(f"{where}: 应满足 0 ≤ min_y ≤ mean_y ≤ max_y ≤ 255")
+    if "min_y" in record and "max_y" in record and lo != hi and record["mean_y"] in (lo, hi):
+        raise ContractError(f"{where}: min_y 和 max_y 不同，mean_y 应在两者之间")
     return lo, hi
 
 
 def _frame_stats(frame, roi, where):
     lo, hi = _bounds(frame, where)
     span = hi - lo
+    mean = frame["mean_y"]
     if "std_y" in frame:
-        _within(frame["std_y"], 0, span / 2, f"{where}.std_y")
+        std = _within(frame["std_y"], 0, span / 2, f"{where}.std_y")
+        if std**2 > (mean - lo) * (hi - mean) + _STATS_EPS:
+            raise ContractError(f"{where}: std_y 与极值和均值不符")
     clipped = 0.0
     for key, extreme, endpoint in (("zero_fraction", "min_y", 0), ("full_scale_fraction", "max_y", 255)):
         if key in frame:
             fraction = _within(frame[key], 0, 1, f"{where}.{key}")
             if extreme in frame and (fraction > 0) != (frame[extreme] == endpoint):
                 raise ContractError(f"{where}: {key} 与 {extreme} 不符")
+            n = frame["n_pixels"]
+            limit = mean / 255 if endpoint else 1 - mean / 255
+            if (abs(fraction - round(fraction * n) / n) > _STATS_EPS or fraction > limit + _STATS_EPS
+                    or (mean == endpoint and abs(fraction - 1) > _STATS_EPS)):
+                raise ContractError(f"{where}: {key} 与像素数或均值不符")
             clipped += fraction
     if clipped > 1 + _STATS_EPS:
         raise ContractError(f"{where}: 黑白截止比例之和超过 1")
@@ -276,6 +295,10 @@ def _frame_stats(frame, roi, where):
         if key in frame:
             high = frame.get("row_mean_range_y", span) if key == "max_adjacent_row_jump_y" else span
             _within(frame[key], 0, high, f"{where}.{key}")
+    row_range = frame.get("row_mean_range_y")
+    jump = frame.get("max_adjacent_row_jump_y")
+    if row_range is not None and jump is not None and row_range > (roi["height_px"] - 1) * jump + _STATS_EPS:
+        raise ContractError(f"{where}: row_mean_range_y 超过相邻行最大跳变能达到的范围")
     if "max_jump_row_px" in frame:
         row = _index(frame, "max_jump_row_px", where)
         if not roi["y0"] < row < roi["y1"]:
@@ -291,6 +314,13 @@ def _frame_stats(frame, roi, where):
         areas = [y * x for y in (h // 2, h - h // 2) for x in (w // 2, w - w // 2)]
         weighted = sum(v * n for v, n in zip(values, areas)) / (w * h)
         _match(frame, "mean_y", weighted, f"{where}.block_means_y_2x2")
+        # 全帧方差至少包含块均值的方差；行均值极差应覆盖上下半幅的均值差。
+        between = sum((v - mean)**2 * n for v, n in zip(values, areas)) / (w * h)
+        if "std_y" in frame and frame["std_y"]**2 + _STATS_EPS < between:
+            raise ContractError(f"{where}: std_y 低于分块均值所需的波动")
+        half_delta = ((values[0] - values[2]) * (w // 2) + (values[1] - values[3]) * (w - w // 2)) / w
+        if row_range is not None and abs(half_delta) > row_range + _STATS_EPS:
+            raise ContractError(f"{where}: row_mean_range_y 小于上下半幅的均值差")
 
 
 def _point_stats(point, roi, where):

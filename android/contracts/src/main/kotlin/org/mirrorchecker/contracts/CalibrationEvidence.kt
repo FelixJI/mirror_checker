@@ -128,6 +128,15 @@ private fun Analysis.checkImageSize(geometry: Collection<Analysis>) {
         }
         previous = current
     }
+    val (width, height) = previous ?: return
+    if (!roi.nonBlank("source", "$path.roi").trim().startsWith("default_center_half")) return
+    fun centered(axis: String, size: Int): Boolean {
+        val inset = size / 4
+        return roi.requireInt("${axis}0", "$path.roi") == inset && roi.requireInt("${axis}1", "$path.roi") == size - inset
+    }
+    if (!centered("x", width) || !centered("y", height)) {
+        throw ContractException("$path.roi 与 default_center_half 声明不符，请核对 image_size_px 和取样边界")
+    }
 }
 
 private fun checkAnalyses(

@@ -62,7 +62,7 @@ from .calibration_evidence import (
     OBSERVED_CAMERA_FIXED, OBSERVED_CAMERA_REVIEW, ROTATIONS, observed_key, observed_value_valid,
 )
 from .calibration_items import INDEX_NAME, ITEM_STATUSES, inspect_items
-from .calibration_readings import MIN_GAMMA_LEVELS, MIN_ROI_SIDE_PX
+from .calibration_readings import MIN_GAMMA_LEVELS, MIN_ROI_SIDE_PX, center_half_bounds
 from .contracts import (
     PROVENANCES,
     SCHEMA_VERSION,
@@ -137,7 +137,7 @@ def resolve_roi(roi: dict | None, width: int, height: int) -> dict:
     """把 ROI 落到具体帧尺寸并检查边界；未指定时用帧中央 1/2×1/2 并明示来源。"""
     where = f"{MEASUREMENT_WHERE}: roi_px"
     if roi is None:
-        x0, x1, y0, y1 = width // 4, width - width // 4, height // 4, height - height // 4
+        x0, x1, y0, y1 = center_half_bounds(width, height)
         source = "default_center_half：帧中央 1/2×1/2（操作者未指定，可能包含不均匀区域）"
     else:
         x0, y0, x1, y1 = roi["x0"], roi["y0"], roi["x1"], roi["y1"]

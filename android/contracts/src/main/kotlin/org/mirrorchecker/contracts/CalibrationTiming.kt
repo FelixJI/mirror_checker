@@ -60,7 +60,7 @@ private fun JsonObject.checkFlag(key: String, expected: Boolean?, where: String)
     if (this[key] != JsonPrimitive(expected)) throw ContractException("$where: $key 与逐帧证据不符，应为 $expected")
 }
 
-private fun JsonObject.afterSubmit(comparable: Boolean, waitKnown: Boolean, where: String): Boolean? {
+private fun JsonObject.afterSubmit(comparable: Boolean, wait: BigInteger?, timestamp: BigInteger, where: String): Boolean? {
     val key = "exposure_after_request_submit"
     val after = when (this[key]) {
         JsonPrimitive(true) -> true
@@ -69,14 +69,19 @@ private fun JsonObject.afterSubmit(comparable: Boolean, waitKnown: Boolean, wher
         else -> throw ContractException("$where.$key 必须是布尔值或 null")
     }
     // 有等待值必然有提交时刻。反过来，缺少等待值可能只是没有记录上屏回调。
-    if ((after != null && !comparable) || (after == null && comparable && waitKnown)) {
+    if ((after != null && !comparable) || (after == null && comparable && wait != null)) {
         throw ContractException("$where.$key 与时钟验证、时间戳来源或回调记录不符")
+    }
+    // 上屏回调时刻非负，因此提交时刻不早于等待时长。仅在已确认同域、声称曝光不早于提交时比较。
+    if (after == true && wait != null && wait > timestamp) {
+        throw ContractException("$where.$key 与 callback_wait_ns 大于 sensor_timestamp_ns 矛盾")
     }
     return after
 }
 
 private fun JsonObject.minimumGap(where: String): BigInteger? {
     val wait = requireObject("recipe_wait_strategy", where)
+    if ("timeout_ns" in wait) Contracts.checkNsTimestamp(wait["timeout_ns"], "recipe_wait_strategy.timeout_ns", where)
     if ("min_gap_ns" !in wait || wait["min_gap_ns"] == JsonNull) return null
     val raw = wait.requireString("min_gap_ns", "$where.recipe_wait_strategy")
     if (raw.any { it !in '0'..'9' }) {
@@ -154,7 +159,7 @@ internal fun timingFrames(timing: JsonObject, where: String): MutableMap<Pair<St
             frame.duration("exposure_time_ns", at)?.let { exposures += it }
             val wait = frame.duration("callback_wait_ns", at)
             if (wait != null) attemptWaits += wait
-            frame.afterSubmit(confirmed && source == "REALTIME", wait != null, at)?.let { after += it }
+            frame.afterSubmit(confirmed && source == "REALTIME", wait, timestamp, at)?.let { after += it }
         }
         attempt.checkSources(attemptSources, path)
         attempt.checkRange("callback_wait_ns", attemptWaits, path)

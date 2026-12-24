@@ -210,6 +210,42 @@ class CalibrationEvidenceTests(TempCase):
             if len(use) == 2:
                 self.check_rejected(self.variants("camera_intrinsics", "image_size_px", [72, 48]), "image_size_px")
 
+    def test_default_roi_agrees_with_known_image_dimensions(self):
+        geometry = {"camera_intrinsics": geometry_bytes("camera_intrinsics")}
+        self.build(fixture_bytes(), measurement_doc(roi_px=None), geometry)
+        chosen = dict(x0=0, x1=32, y0=9, y1=33)
+        path = self.build(fixture_bytes(), measurement_doc(roi_px=chosen), geometry)
+        self.docs = {k: json.loads(v) for k, v in read_entries(path.read_bytes()).items()}
+        default = cal.resolve_roi(None, 64, 48)["source"]
+        self.check_rejected(self.variants("gray_response", "roi.source", default), "roi.source")
+
+    def test_row_jump_and_clipping_must_be_possible_for_recorded_pixels(self):
+        # 中央 24 行由 15 行 200、9 行 20 构成，只有一次相邻跳变。
+        frame = bytes([200]) * 64 * 27 + bytes([20]) * 64 * 21
+        data = _rewrite_full(gray_session([127]), {BASE_DIR + "/frames/0000.bin": frame})
+        self.docs = {k: json.loads(v) for k, v in read_entries(self.build(data).read_bytes()).items()}
+        prefix = "points.0.frames.0."
+        self.check_rejected(self.variants("gray_response", prefix + "max_adjacent_row_jump_y", 0), "row")
+        self.check_rejected(self.variants("gray_response", prefix + "std_y", 0), "std_y")
+        self.docs["gray_response.json"]["points"][0]["frames"][0]["max_adjacent_row_jump_y"] = 0
+        self.check_rejected(self.variants("gray_response", prefix + "row_mean_range_y", 0), "row_mean_range_y")
+        data = gray_session([0, 255], repeats=3, clip=True)
+        self.docs = {k: json.loads(v) for k, v in read_entries(self.build(data).read_bytes()).items()}
+        for i, key in enumerate(("zero_fraction", "full_scale_fraction")):
+            self.check_rejected(self.variants("gray_response", f"points.{i}.frames.0.{key}", .5), key)
+
+    def test_wait_bounds_do_not_prove_an_impossible_submit_time(self):
+        data = gray_session([127], callbacks=True)
+        timing = dict(clock_domain_relation_verified=True, method="synthetic clock")
+        path = self.build(data, measurement_doc(timing=timing))
+        self.docs = {k: json.loads(v) for k, v in read_entries(path.read_bytes()).items()}
+        kind, stamp = "display_exposure_timing", "attempts.0.frames.0.sensor_timestamp_ns"
+        self.check_rejected(self.variants(kind, stamp, "0"), "exposure_after_request_submit")
+        self.check_rejected(self.variants(kind, "recipe_wait_strategy.timeout_ns", "-9"), "timeout_ns")
+        # 若发出缓冲区的时刻恰为 0，等待时长可以等于曝光时间戳。
+        legal = self.variants(kind, stamp, "20000000")
+        cal.open_profile(_write(_zip(legal), self.tmp / "equal.zip"))
+
     def test_frame_bounds_and_pattern_cycle(self):
         data = gray_session([0, 32, 64, 128, 192, 255], repeats=3, callbacks=True)
         self.docs = {k: json.loads(v) for k, v in read_entries(self.build(data).read_bytes()).items()}

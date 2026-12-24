@@ -10,7 +10,7 @@ import json
 import math
 import sys
 
-from .calibration_readings import check_readings
+from .calibration_readings import center_half_bounds, check_readings
 from .contracts import ContractError, check_number, check_positive_int
 
 KIND_CAMERA_INTRINSICS = "camera_intrinsics"
@@ -114,7 +114,9 @@ def is_analysis_item(kind, status, body, where):
     return generated
 
 
-def _check_geometry(geometry, mapping, roi):
+def _check_geometry(geometry, mapping, gray_entry):
+    gray_path, gray = gray_entry
+    roi = gray["roi"]
     size = None
     for path, doc in geometry.values():
         if "image_size_px" not in doc:
@@ -128,6 +130,9 @@ def _check_geometry(geometry, mapping, roi):
         if roi["x1"] > value[0] or roi["y1"] > value[1]:
             raise ContractError(f"{path}: 灰阶 roi 超出 image_size_px 边界，请核对图像和取样区域")
         size = value
+    if size and roi["source"].strip().startswith("default_center_half"):
+        if (roi["x0"], roi["x1"], roi["y0"], roi["y1"]) != center_half_bounds(*size):
+            raise ContractError(f"{gray_path}: roi.source 声明默认中央取样，坐标与 image_size_px 不符")
     extrinsics = geometry.get(KIND_SCREEN_EXTRINSICS)
     if extrinsics is None:
         return
@@ -251,6 +256,6 @@ def check_evidence(index, statuses, analysis, where, geometry):
     timing = analysis["display_exposure_timing"]
     check_readings(analysis["gray_response"], timing)
     _check_camera(conditions.get("observed_camera"), where, timing[1]["frames_total"])
-    _check_geometry(geometry, analysis["screen_mapping"][1], analysis["gray_response"][1]["roi"])
+    _check_geometry(geometry, analysis["screen_mapping"][1], analysis["gray_response"])
     session_id, operator = origins["screen_mapping"]
     return {"session_id": session_id, "operator": operator}
