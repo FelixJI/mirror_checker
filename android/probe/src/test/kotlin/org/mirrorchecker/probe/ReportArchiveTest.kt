@@ -44,26 +44,58 @@ class ReportArchiveTest {
         assertTrue(legacy.none { "距离" in it || "倍率" in it })
     }
 
-    @Test
-    fun sessionSummaryUsesCountsAndLocalGuidanceOnly() {
-        val inspection = report.substringBefore("\"observation\"")
+    private fun sessionReport(withRepeat: Boolean = true): String {
+        val lower = """{"attempt_index":0,"cycle_index":0,"black_frame_index":0,"white_frame_index":1,
+            "unchanged":false,"black_mean_y":235.0,"white_mean_y":16.0}"""
+        val same = """{"attempt_index":1,"cycle_index":0,"black_frame_index":0,"white_frame_index":1,
+            "unchanged":true,"black_mean_y":16.0,"white_mean_y":16.0}"""
+        return report.substringBefore("\"observation\"")
             .replace("synthetic", "inspection_only").replace("simulation", "session")
             .replace("\"station_id\":\"plane\"", """
-                "session_id":"group","provenance":"device","capture_status":"complete","attempts":2,"frames":10
+                "session_id":"group","provenance":"device","capture_status":"complete",
+                "transfer_status":"local_only","attempts":2,"frames":10
             """.trimIndent()) + """
                 "capture_review":{"version":"raw8-1","next_step":"点击打开外部附件","attempts":2,"frames":10,
-                "pairs":2,"unchanged_pairs":1,"lower_white_pairs":1,"conflict_frames":0}}
+                "action":"${if (withRepeat) "retake" else "review"}","first_pair":$lower,"first_lower_white_pair":$lower,
+                "pairs":2,"unchanged_pairs":${if (withRepeat) 1 else 0},"first_unchanged_pair":${if (withRepeat) same else "null"},
+                "lower_white_pairs":1,"conflict_frames":0,"first_conflict":null}}
             """.trimIndent()
+    }
+
+    @Test
+    fun rejectsPairsOutsideTheAttemptOrInconsistentWithFirstEvidence() {
+        val twoFrames = sessionReport(false).replace("frames\":10", "frames\":2").replace("\"pairs\":2", "\"pairs\":1")
+        // 相同配方的两次尝试各只有一帧，不能跨尝试配成一对。
+        assertThrows(IllegalArgumentException::class.java) { read(twoFrames) }
+        val original = sessionReport()
+        for ((from, to) in listOf(
+            "frames\":10" to "frames\":9",
+            "unchanged_pairs\":1" to "unchanged_pairs\":0",
+            "attempt_index\":1" to "attempt_index\":2",
+            "cycle_index\":0" to "cycle_index\":1",
+            "attempt_index\":1" to "attempt_index\":0",
+            "black_frame_index\":0" to "black_frame_index\":1",
+            "white_frame_index\":1" to "white_frame_index\":5",
+            "conflict_frames\":0" to "conflict_frames\":1",
+            "retake" to "review"
+        )) {
+            assertThrows(from, IllegalArgumentException::class.java) { read(original.replace(from, to)) }
+        }
+    }
+
+    @Test
+    fun sessionSummaryUsesCountsAndLocalGuidanceOnly() {
+        val inspection = sessionReport()
         val lines = read(inspection)
         assertTrue(lines.any { "设备来源记录" in it && "10 帧" in it })
         assertTrue(lines.any { "相同 1 对" in it })
         assertTrue(lines.any { "未核对原包" in it && "曝光" in it })
         assertTrue(lines.none { "距离" in it || "倍率" in it || "外部附件" in it })
-        val darker = read(inspection.replace("unchanged_pairs\":1", "unchanged_pairs\":0"))
+        val darker = read(sessionReport(false))
         assertTrue(darker.any { "白帧均值低于黑帧 1 对" in it })
         assertTrue(darker.any { "不凭均值判定重采" in it })
         assertThrows(Exception::class.java) { read(inspection.replace("lower_white_pairs\":1", "lower_white_pairs\":2")) }
-        val aborted = read(inspection.replace("complete", "aborted"))
+        val aborted = read(inspection.replace("complete", "aborted").replace("retake", "recover"))
         assertTrue(aborted.any { "先找回" in it })
         val unknown = read(inspection.replace("raw8-1", "later"))
         assertTrue(unknown.any { "不支持此复核版本" in it })

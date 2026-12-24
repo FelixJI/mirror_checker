@@ -265,6 +265,8 @@ function renderRows() {
 function choose(id) {
   ++selection;
   active=id;
+  // 明确选择和提交后都要重读存档，即使复用了原来的任务编号。
+  shown='';
   setMode('archive');
   render();
 }
@@ -272,19 +274,32 @@ function pin(id) {
   baseline=id;
   render();
 }
+function clearDetails(key='') {
+  shown=key;
+  ++revision;
+  captureRequest?.abort();
+  const panel=$('summary');
+  panel.replaceChildren();
+  $('comparison').replaceChildren();
+  $('supplement').replaceChildren();
+  return panel;
+}
+function pauseCapture(id,error) {
+  const panel=clearDetails();
+  add(panel,'h2','暂停复核 · '+short(id));
+  add(panel,'output',error.message);
+  add(panel,'p','暂时无法核对原帧。请先确认完整原包和任务目录，不要据此重采。','note');
+  button(panel,'重新核对原包',render);
+  if (baseline) button(panel,'取消基准 '+short(baseline),()=>pin(null));
+}
 function render() {
   renderRows();
   syncForm();
   const j=selected(active);
   const key=[active,j?.status,baseline,selected(baseline)?.status].join(':');
   if (shown===key) return;
-  shown=key;
-  const turn=++revision;
-  captureRequest?.abort();
-  const panel=$('summary');
-  panel.replaceChildren();
-  $('comparison').replaceChildren();
-  $('supplement').replaceChildren();
+  const panel=clearDetails(key);
+  const turn=revision;
   if (active) history.replaceState(null,'','#'+active+(baseline?'/'+baseline:''));
   if (!j) {
     const guide=add(panel,'div','','empty');
@@ -340,6 +355,7 @@ function render() {
     showDetails(report,comparing?data:null);
   }).catch(error=>{
     if (revision!==turn) return;
+    if (inspection(j)) return pauseCapture(id,error);
     loading.remove();
     shown='';
     add(panel,'output',error.message);
@@ -390,6 +406,8 @@ async function submit() {
   const {eye_distance_m:eye,target_distance_m:target}=original && inspection(j)?j.parameters:
       {eye_distance_m:Number($('eye').value),target_distance_m:Number($('target').value)};
   const start=selection;
+  const rechecking=original && inspection(j);
+  if (rechecking) add(clearDetails(),'p','正在重新核对原包与报告…');
   ++listRequest;
   clearTimeout(timer);
   busy=true;
@@ -402,7 +420,10 @@ async function submit() {
     const id=(await response.json()).job_id;
     await refresh({submitted:id, turn:start});
   } catch(e) {
-    if (selection===start) fail(e);
+    if (selection===start) {
+      if (rechecking) pauseCapture(j.job_id,e);
+      else fail(e);
+    }
     if (jobs.some(j=>['queued','running'].includes(j.status))) refresh().catch(fail);
   }
   finally {busy=false;syncForm()}
@@ -629,19 +650,6 @@ async function captureViewer(area,report,path) {
   const box=add(area,'div','','stack capture');
   add(box,'h3','原帧复核');
   const loading=add(box,'p','正在读取原包…');
-  function failure(error) {
-    // 切换帧时原包或报告可能已失效。一次撤下画面、判断和两侧对照。
-    shown='';
-    const panel=$('summary');
-    panel.replaceChildren();
-    $('comparison').replaceChildren();
-    area.replaceChildren();
-    add(panel,'h2','暂停复核 · '+short(report.job_id));
-    add(panel,'output',error.message);
-    add(panel,'p','暂时无法核对原帧。请先确认完整原包和任务目录，不要据此重采。','note');
-    button(panel,'重新核对原包',render);
-    if (baseline) button(panel,'取消基准 '+short(baseline),()=>pin(null));
-  }
   try {
     const rows=await (await request(path+'capture',{signal:reader.signal})).json();
     if (version!==revision) return;
@@ -717,7 +725,7 @@ async function captureViewer(area,report,path) {
         showRawFacts(add(split,'div'),row,pair);
         add(content,'small','原文件 · '+row.path);
       } catch(error) {
-        if (version===revision && !current.signal.aborted) failure(error);
+        if (version===revision && !current.signal.aborted) pauseCapture(report.job_id,error);
       }
     }
     attempt.onchange=()=>select({attempt_index:attempt.value});
@@ -725,7 +733,7 @@ async function captureViewer(area,report,path) {
     select(first || review.first_pair);
     add(box,'p','统计取自全幅。黑白反向、条带或图案混叠时，先对照原组和配方，核对反射位置及曝光时序。','hint');
   } catch(error) {
-    if (version===revision && !reader.signal.aborted) failure(error);
+    if (version===revision && !reader.signal.aborted) pauseCapture(report.job_id,error);
   }
 }
 
@@ -772,7 +780,13 @@ $('refresh').onclick=()=>{
   if (!ready) return initialize();
   shown='';
   $('error').textContent='';
-  refresh().catch(fail);
+  const id=active;
+  const turn=selection;
+  refresh().catch(error=>{
+    if (turn!==selection) return;
+    if (id && selected(id) && inspection(selected(id))) pauseCapture(id,error);
+    else fail(error);
+  });
 };
 $('scene').onchange=()=>{$('download').href='/example/'+$('scene').value+'.zip'};
 async function initialize() {

@@ -100,31 +100,97 @@ object ReportArchive {
             attempts <= frames && (attempts == 0) == (frames == 0) &&
             unchanged <= pairs && lowerWhite <= pairs - unchanged &&
             pairs <= frames / 2 && conflicts <= frames) { "原帧复核计数不一致" }
+        review.checkEvidence(attempts, frames, pairs, unchanged, lowerWhite, conflicts)
+        val transfer = source.label("transfer_status")
+        require(transfer in setOf("local_only", "transferring", "verified")) { "未知传输状态" }
         val origin = when (source.label("provenance")) {
             "synthetic" -> "合成会话"
             "device" -> "设备来源记录"
             else -> error("未知会话来源")
         }
-        val hint = when (status) {
-            "collecting" -> "仍在采集，等待保存后导出完整组"
-            "aborted" -> "采集中止，先找回同次完整记录"
+        val action = when (status) {
+            "collecting" -> "wait"
+            "aborted" -> "recover"
             "complete" -> {
                 require(attempts > 0) { "完整会话缺少原帧" }
                 when {
-                    conflicts > 0 -> "先核对原组和导出副本"
-                    source["transfer_status"] == JsonPrimitive("transferring") -> "先确认本次传输已结束"
-                    unchanged > 0 -> "先核对黑白原帧、顺序、遮挡和曝光"
-                    lowerWhite > 0 -> "核对图案顺序与曝光时序，不凭均值判定重采"
-                    else -> "逐帧核对亮暗、条带和图案顺序"
+                    conflicts > 0 -> "check_export"
+                    transfer == "transferring" -> "check_transfer"
+                    unchanged > 0 -> "retake"
+                    else -> "review"
                 }
             }
             else -> error("未知采集状态")
+        }
+        require(review["action"] == JsonPrimitive(action)) { "复核建议与计数或状态不一致" }
+        val hint = when (action) {
+            "wait" -> "仍在采集，等待保存后导出完整组"
+            "recover" -> "采集中止，先找回同次完整记录"
+            "check_export" -> "先核对原组和导出副本"
+            "check_transfer" -> "先确认本次传输已结束"
+            "retake" -> "先核对黑白原帧、顺序、遮挡和曝光"
+            else -> if (lowerWhite > 0) "核对图案顺序与曝光时序，不凭均值判定重采" else "逐帧核对亮暗、条带和图案顺序"
         }
         return listOf(
             "$origin · $attempts 次尝试 · $frames 帧 · raw8-1",
             "黑白配对 $pairs 对，其中逐像素相同 $unchanged 对，白帧均值低于黑帧 $lowerWhite 对。亮度登记冲突 $conflicts 帧。",
             "平板未核对原包。请在电脑工作台对照原帧。$hint。"
         )
+    }
+
+    // raw8-1 中所有尝试使用同一完整配方。有配对时每轮恰好一对，编号在每次尝试内从零开始。
+    private fun JsonObject.checkEvidence(
+        attempts: Int, frames: Int, pairs: Int, unchanged: Int, lower: Int, conflicts: Int
+    ) {
+        require(attempts == 0 || (frames % attempts == 0 && pairs % attempts == 0)) { "各次尝试帧数或配对数不一致" }
+        require(pairs == 0 || frames % pairs == 0) { "每轮帧数不一致" }
+        val perAttempt = if (attempts == 0) 0 else frames / attempts
+        fun first(key: String, n: Int): JsonObject? {
+            if (n == 0) {
+                require(get(key) == JsonNull) { "$key 与计数不一致" }
+                return null
+            }
+            val point = requireNotNull(get(key) as? JsonObject) { "$key 缺少首次定位" }
+            require(point.count("attempt_index") < attempts) { "$key 的尝试越界" }
+            return point
+        }
+        first("first_conflict", conflicts)?.let {
+            require(it.count("frame_index") < perAttempt && it.requireObject("conflicts", "冲突").isNotEmpty()) {
+                "首处登记冲突与帧数不符"
+            }
+        }
+        val initial = first("first_pair", pairs)
+        val same = first("first_unchanged_pair", unchanged)
+        val darker = first("first_lower_white_pair", lower)
+        if (initial == null) return
+        val stride = frames / pairs
+        require(initial.count("attempt_index") == 0 && initial.count("cycle_index") == 0) { "首对黑白位置不符" }
+        fun order(point: JsonObject) = point.count("attempt_index") * (pairs / attempts) + point.count("cycle_index")
+        if (same != null && darker != null) {
+            require(order(same) != order(darker)) { "同一黑白对不能既完全相同又亮度反向" }
+        }
+        for (p in listOfNotNull(initial, same, darker)) {
+            val black = p.count("black_frame_index")
+            val white = p.count("white_frame_index")
+            val cycle = p.count("cycle_index")
+            require(black < perAttempt && white < perAttempt && black != white &&
+                black / stride == cycle && white / stride == cycle &&
+                black % stride == initial.count("black_frame_index") &&
+                white % stride == initial.count("white_frame_index")) { "黑白帧位置与配方轮次不符" }
+            val rank = order(p)
+            val count = when (p) {
+                same -> unchanged
+                darker -> lower
+                else -> pairs - unchanged - lower
+            }
+            require((rank != 0 || p == initial) && count > 0 && rank <= pairs - count) { "首次定位与配对计数不符" }
+            val blackY = p.requireNumber("black_mean_y", "黑帧均值")
+            val whiteY = p.requireNumber("white_mean_y", "白帧均值")
+            val identical = p["unchanged"] == JsonPrimitive(true)
+            require(blackY in 0.0..255.0 && whiteY in 0.0..255.0 &&
+                p["unchanged"] == JsonPrimitive(identical) && (!identical || blackY == whiteY) &&
+                (p == same) == identical && (p == darker) == (whiteY < blackY)) { "黑白内容与首次定位不符" }
+        }
     }
 
     private fun JsonObject.count(key: String): Int {
