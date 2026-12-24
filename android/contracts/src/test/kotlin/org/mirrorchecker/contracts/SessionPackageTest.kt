@@ -283,6 +283,22 @@ class SessionPackageTest {
             put("fields", buildJsonObject {})
         })
         rejects(changed(calibrationIndex, "applicable_conditions", otherCount), calibrationIndex, "frames_checked")
+        val focus = "focus_distance_diopters"
+        fun observation(value: JsonElement) = buildJsonObject {
+            put("frames_checked", 3)
+            put("fields", buildJsonObject { put(focus, buildJsonObject { put("status", "fixed"); put("value", value) }) })
+            put("fixed", JsonArray(listOf(JsonPrimitive(focus))))
+            put("diagnostic_review", JsonArray(emptyList()))
+        }
+        val fixed = observation(JsonPrimitive(2.0))
+        for (invalid in listOf(
+            observation(JsonNull), observation(JsonPrimitive("2.0")), observation(JsonPrimitive(-1)),
+            withObject(fixed, "fixed", JsonArray(emptyList())),
+            withObject(fixed, "status", JsonPrimitive("diagnostic_review")),
+        )) {
+            val bad = withObject(conditions, "observed_camera", invalid)
+            rejects(changed(calibrationIndex, "applicable_conditions", bad), calibrationIndex, "observed_camera")
+        }
         rewritten(changed(timing, "display_stable_during_exposure", JsonPrimitive(true))) { file ->
             val entries = readEntries(file)
             val manifest = SessionPackage.parseSessionManifest(entries.getValue("session.json"))

@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import sys
 
 from .calibration_readings import check_readings
 from .contracts import ContractError, check_number, check_positive_int
@@ -20,6 +22,8 @@ ANALYZED_FILES = {
     "display_exposure_timing": "display_exposure_timing.json",
 }
 ALL_KINDS = tuple(GEOMETRY_FILES) + tuple(ANALYZED_FILES)
+OBSERVED_CAMERA_FIXED = "fixed"
+OBSERVED_CAMERA_REVIEW = "diagnostic_review"
 GENERATOR = "mirror_cli calibrate (PR-06)"
 ROTATIONS = (0, 90, 180, 270)
 _ANALYSIS_KEYS = {
@@ -110,7 +114,21 @@ def is_analysis_item(kind, status, body, where):
     return generated
 
 
-def _check_geometry(extrinsics, mapping):
+def _check_geometry(geometry, mapping, roi):
+    size = None
+    for path, doc in geometry.values():
+        if "image_size_px" not in doc:
+            continue
+        value = doc["image_size_px"]
+        if (not isinstance(value, list) or len(value) != 2
+                or any(type(x) is not int or not 0 < x <= 2147483647 for x in value)):
+            raise ContractError(f"{path}: image_size_px 须给出图像宽高的正整数像素数")
+        if size is not None and value != size:
+            raise ContractError(f"{path}: image_size_px 与另一几何条目不符，请核对相机配置")
+        if roi["x1"] > value[0] or roi["y1"] > value[1]:
+            raise ContractError(f"{path}: 灰阶 roi 超出 image_size_px 边界，请核对图像和取样区域")
+        size = value
+    extrinsics = geometry.get(KIND_SCREEN_EXTRINSICS)
     if extrinsics is None:
         return
     path, doc = extrinsics
@@ -125,30 +143,89 @@ def _check_geometry(extrinsics, mapping):
                                 "请核对外参所用的屏幕尺寸和单位")
 
 
-def _check_camera_count(observed, total, where):
+def observed_key(value: object) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def observed_value_valid(name: str, value: object) -> bool:
+    def camera_int(v):
+        return type(v) is int and -(2**31) <= v < 2**31
+
+    if name == "focus_distance_diopters":
+        return (type(value) is int and 0 <= value <= sys.float_info.max
+                or type(value) is float and math.isfinite(value) and value >= 0)
+    if name == "distortion_correction_mode":
+        return camera_int(value)
+    if name == "crop_region_px":
+        return (isinstance(value, dict) and all(camera_int(value.get(k)) for k in ("left", "top", "width", "height"))
+                and value["width"] > 0 and value["height"] > 0)
+    return value is not None
+
+
+def _observation_counts(name, field, total, path):
+    missing, distinct = field.get("missing_frames", 0), field.get("distinct_values")
+    if type(missing) is not int or not 0 <= missing <= total:
+        raise ContractError(f"{path}.missing_frames 与总帧数不符")
+    available = total - missing
+    if "distinct_values" in field and (type(distinct) is not int or not 0 <= distinct <= available):
+        raise ContractError(f"{path}.distinct_values 超出可用帧数")
+    fixed = field["status"] == OBSERVED_CAMERA_FIXED
+    if fixed and (missing or distinct not in (None, 1)):
+        raise ContractError(f"{path}: 固定条件要求所有帧有值且一致，请核对 missing_frames 和 distinct_values")
+    if not fixed and "missing_frames" in field and distinct is not None:
+        if bool(available) != bool(distinct) or (missing == 0 and distinct == 1):
+            raise ContractError(f"{path}: diagnostic_review 与 missing_frames、distinct_values 不符")
+    if "observed_distinct_values" in field:
+        values = field["observed_distinct_values"]
+        if (not isinstance(values, list) or len(values) > min(4, available) or not all(observed_value_valid(name, v) for v in values)
+                or len({observed_key(v) for v in values}) != len(values)
+                or (distinct is not None and len(values) != min(4, distinct))
+                or (fixed and observed_key(values) != observed_key([field["value"]]))):
+            raise ContractError(f"{path}.observed_distinct_values 与声明的相机条件不符")
+
+
+def _check_camera(observed, where, total=None):
     if observed is None:
         return
-    path = f"{where}: applicable_conditions.observed_camera"
-    if not isinstance(observed, dict) or type(observed.get("frames_checked")) is not int or observed["frames_checked"] != total:
-        raise ContractError(f"{path}.frames_checked 与时序记录的 {total} 帧不一致")
-    fields = observed.get("fields")
-    if not isinstance(fields, dict):
-        raise ContractError(f"{path}.fields 必须是对象")
-    for name, record in fields.items():
-        if not isinstance(record, dict):
-            raise ContractError(f"{path}.fields.{name} 必须是对象")
-        missing = record.get("missing_frames", 0)
-        for key, limit in (("missing_frames", total), ("distinct_values", total - missing if type(missing) is int else 0)):
-            if key in record and (type(record[key]) is not int or not 0 <= record[key] <= limit):
-                raise ContractError(f"{path}.fields.{name}.{key} 与可用帧数不符")
+    ow = f"{where}: applicable_conditions.observed_camera"
+    if not isinstance(observed, dict) or not isinstance(observed.get("fields"), dict):
+        raise ContractError(f"{ow}: 必须是含 fields 的对象")
+    if total is not None and (type(observed.get("frames_checked")) is not int or observed["frames_checked"] != total):
+        raise ContractError(f"{ow}.frames_checked 与时序记录的 {total} 帧不一致")
+    fixed, review = [], []
+    for name, field in observed["fields"].items():
+        fw = f"{ow}.fields.{name}"
+        if not isinstance(field, dict):
+            raise ContractError(f"{fw}: 必须是对象")
+        status = field.get("status")
+        if status == OBSERVED_CAMERA_FIXED:
+            if field.get("value") is None:
+                raise ContractError(f"{fw}: status=fixed 的字段必须带固定值")
+            if not observed_value_valid(name, field["value"]):
+                raise ContractError(f"{fw}: 固定值与相机字段类型不符")
+            fixed.append(name)
+        elif status == OBSERVED_CAMERA_REVIEW:
+            if field.get("value") is not None:
+                raise ContractError(f"{fw}: diagnostic_review 的字段 value 必须为 null（待复核，不得当作已匹配）")
+            review.append(name)
+        else:
+            raise ContractError(f"{fw}: status 必须是 fixed 或 diagnostic_review，实际 {status!r}")
+        if total is not None:
+            _observation_counts(name, field, total, fw)
+    if observed.get("fixed") != fixed or observed.get("diagnostic_review") != review:
+        raise ContractError(f"{ow}: fixed/diagnostic_review 列表与 fields 不一致（档案损坏）")
+    status = OBSERVED_CAMERA_REVIEW if review else OBSERVED_CAMERA_FIXED
+    if total is not None and "status" in observed and observed["status"] != status:
+        raise ContractError(f"{ow}.status 与相机实际状态列表不一致")
 
 
-def check_evidence(index, statuses, analysis, where, extrinsics):
+def check_evidence(index, statuses, analysis, where, geometry):
     conditions = index["applicable_conditions"]
     if (any(status != "validated" for status in statuses.values())
             and conditions.get("quantitative_ready", False) is not False):
         raise ContractError(f"{where}: quantitative_ready 与合成或初步条目冲突，不能用于定量检测")
     if not analysis:
+        _check_camera(conditions.get("observed_camera"), where)
         return
     if any(status == "validated" for status in statuses.values()):
         raise ContractError(f"{where}: 本版诊断档不能授予 validated 资格")
@@ -171,9 +248,9 @@ def check_evidence(index, statuses, analysis, where, extrinsics):
     for i, field in enumerate(("source.session_id", "operator")):
         if len({pair[i] for pair in origins.values()}) != 1:
             raise ContractError(f"{where}: 屏幕映射、灰阶与时序的 {field} 不一致，请保留原件并用同一份记录重新生成")
-    _check_geometry(extrinsics, analysis["screen_mapping"][1])
     timing = analysis["display_exposure_timing"]
     check_readings(analysis["gray_response"], timing)
-    _check_camera_count(conditions.get("observed_camera"), timing[1]["frames_total"], where)
+    _check_camera(conditions.get("observed_camera"), where, timing[1]["frames_total"])
+    _check_geometry(geometry, analysis["screen_mapping"][1], analysis["gray_response"][1]["roi"])
     session_id, operator = origins["screen_mapping"]
     return {"session_id": session_id, "operator": operator}

@@ -20,7 +20,8 @@ private const val SCREEN = "screen_mapping"
 private const val GRAY = "gray_response"
 private const val TIMING = "display_exposure_timing"
 private val analyzedKinds = setOf(SCREEN, GRAY, TIMING)
-private val allKinds = setOf("camera_intrinsics", EXTRINSICS) + analyzedKinds
+private val geometryKinds = setOf("camera_intrinsics", EXTRINSICS)
+private val allKinds = geometryKinds + analyzedKinds
 private val generator = JsonPrimitive("mirror_cli calibrate (PR-06)")
 private val analysisFields = mapOf(
     "m_per_px_x" to SCREEN, "m_per_px_y" to SCREEN,
@@ -33,7 +34,7 @@ private data class Analysis(val path: String, val body: JsonObject)
 
 /**
  * 平铺 ZIP、已保存档案和会话内嵌标定共用。调用方按各入口的状态和路径限制读取正文。
- * 暂存三份分析和可选屏幕外参的引用，以便回查分析与尺寸，读取顺序不影响结果。
+ * 暂存三份分析和可选几何条目的引用，以便回查分析与尺寸，读取顺序不影响结果。
  */
 fun checkCalibrationItems(
     index: JsonObject,
@@ -44,7 +45,7 @@ fun checkCalibrationItems(
     if (items.isEmpty()) throw ContractException("$where: items 必须是非空数组")
     val kinds = mutableSetOf<String>()
     val analyses = mutableMapOf<String, Analysis>()
-    var extrinsics: Analysis? = null
+    val geometry = mutableMapOf<String, Analysis>()
     var validatedAt: String? = null
     var diagnostic = false
     for ((i, element) in items.withIndex()) {
@@ -65,7 +66,7 @@ fun checkCalibrationItems(
             }
         }
 
-        if (kind == EXTRINSICS) extrinsics = Analysis(path, body)
+        if (kind in geometryKinds) geometry[kind] = Analysis(path, body)
         var generated = body.optObject("source")?.get("generator") == generator
         for ((field, expectedKind) in analysisFields) {
             if (field !in body) continue
@@ -87,7 +88,11 @@ fun checkCalibrationItems(
     }
     // 早期索引仅保存配置与可选备注。保留分析核对，但不替它补写诊断声明。
     val legacy = conditions.keys.all { it == "device_config_hash" || it == "notes" }
-    if (analyses.isEmpty()) return CalibrationEvidence(missing, null, legacy)
+    val observed = conditions["observed_camera"]?.takeUnless { it == JsonNull }?.record("$conditionPath.observed_camera")
+    if (analyses.isEmpty()) {
+        if (observed != null) checkedCameraFields(observed, "$conditionPath.observed_camera")
+        return CalibrationEvidence(missing, null, legacy)
+    }
     if (validatedAt != null) throw ContractException("$validatedAt: 本生成器不允许 status=validated")
     if (analyses.keys != analyzedKinds) {
         throw ContractException("$where: items 缺少 ${analyzedKinds - analyses.keys} 分析条目或其 source.generator 与分析字段")
@@ -99,32 +104,34 @@ fun checkCalibrationItems(
             throw ContractException("$conditionPath.missing_kinds 须无重复且与实际缺项 $missing 一致")
         }
     }
-    val source = checkAnalyses(analyses, extrinsics, index, where)
-    if ("observed_camera" in conditions && conditions["observed_camera"] != JsonNull) {
-        val observed = conditions.requireObject("observed_camera", conditionPath)
+    val source = checkAnalyses(analyses, geometry, index, where)
+    if (observed != null) {
         val timing = analyses.getValue(TIMING)
-        observed.checkCounts(timing.body.requireInt("frames_total", timing.path), "$conditionPath.observed_camera")
+        checkedCameraFields(observed, "$conditionPath.observed_camera", timing.body.requireInt("frames_total", timing.path))
     }
     return CalibrationEvidence(missing, source, legacy)
 }
 
-private fun JsonObject.checkCounts(total: Int, where: String) {
-    if (requireInt("frames_checked", where) != total) {
-        throw ContractException("$where.frames_checked 与标定时序 frames_total=$total 不符")
-    }
-    for ((name, entry) in requireObject("fields", where)) {
-        val path = "$where.fields.$name"
-        val field = entry as? JsonObject ?: throw ContractException("$path 必须为对象")
-        val missing = if ("missing_frames" in field) field.requireInt("missing_frames", path) else 0
-        if (missing !in 0..total) throw ContractException("$path.missing_frames 应在 0–$total 内")
-        if ("distinct_values" in field && field.requireInt("distinct_values", path) !in 0..(total - missing)) {
-            throw ContractException("$path.distinct_values 不能为负或超过有观测值的帧数")
+private fun Analysis.checkImageSize(geometry: Collection<Analysis>) {
+    val roi = body.requireObject("roi", path)
+    var previous: Pair<Int, Int>? = null
+    for ((file, doc) in geometry) {
+        if ("image_size_px" !in doc) continue
+        val size = doc.requireArray("image_size_px", file)
+        fun dimension(i: Int): Int = (size[i] as? JsonPrimitive)?.takeUnless { it.isString }?.content
+            ?.toIntOrNull()?.takeIf { it > 0 } ?: throw ContractException("$file: image_size_px[$i] 必须为正整数")
+        if (size.size != 2) throw ContractException("$file: image_size_px 必须包含宽和高")
+        val current = dimension(0) to dimension(1)
+        if (previous != null && previous != current) throw ContractException("$file: image_size_px 与另一几何条目不符")
+        if (roi.requireInt("x1", "$path.roi") > current.first || roi.requireInt("y1", "$path.roi") > current.second) {
+            throw ContractException("$path.roi 超出 $file 声明的 image_size_px")
         }
+        previous = current
     }
 }
 
 private fun checkAnalyses(
-    analyses: Map<String, Analysis>, extrinsics: Analysis?, index: JsonObject, where: String,
+    analyses: Map<String, Analysis>, geometry: Map<String, Analysis>, index: JsonObject, where: String,
 ): CalibrationEvidence.Source {
     val created = index.nonBlank("created_utc", where)
     val screen = analyses.getValue(SCREEN)
@@ -137,8 +144,9 @@ private fun checkAnalyses(
             throw ContractException("${analysis.path}: $key 与 ${screen.path} 不一致")
         }
     }
-    screen.checkMapping(extrinsics)
+    screen.checkMapping(geometry[EXTRINSICS])
     val gray = analyses.getValue(GRAY)
+    gray.checkImageSize(geometry.values)
     if (gray.body["usable_for_quantitative_phase"] != JsonPrimitive(false)) {
         throw ContractException("${gray.path}: usable_for_quantitative_phase 必须为 false")
     }

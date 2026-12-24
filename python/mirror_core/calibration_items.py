@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .calibration_evidence import KIND_SCREEN_EXTRINSICS, check_evidence, is_analysis_item
+from .calibration_evidence import GEOMETRY_FILES, check_evidence, is_analysis_item
 from .contracts import ContractError, check_enum, json_object
 
 INDEX_NAME = "index.json"
@@ -24,7 +24,7 @@ def inspect_items(index: dict, entries: dict[str, bytes], where: str) -> tuple[d
         raise ContractError(f"{iw}: items 必须是非空数组")
     statuses: dict[str, str] = {}
     analysis = {}
-    extrinsics = None
+    geometry = {}
     listed: set[str] = set()
     for i, item in enumerate(items):
         if not isinstance(item, dict):
@@ -58,9 +58,9 @@ def inspect_items(index: dict, entries: dict[str, bytes], where: str) -> tuple[d
         path = f"{where}/{file_name}"
         if is_analysis_item(kind, status, body, path):
             analysis[kind] = path, body
-        elif kind == KIND_SCREEN_EXTRINSICS:
-            extrinsics = path, body
+        elif kind in GEOMETRY_FILES:
+            geometry[kind] = path, body
     extra = sorted(set(entries) - listed - {INDEX_NAME})
     if extra:
         raise ContractError(f"{iw}: ZIP 内存在未登记条目 {extra}（每个文件都必须列在 index.items 中）")
-    return statuses, check_evidence(index, statuses, analysis, iw, extrinsics)
+    return statuses, check_evidence(index, statuses, analysis, iw, geometry)

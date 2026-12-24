@@ -2,9 +2,11 @@
 
 import math
 import re
-from statistics import fmean, median
+from statistics import fmean, median, pstdev
 
-from .contracts import ContractError, check_ns_timestamp, check_number, check_positive_int, check_timestamp_source
+from .contracts import (
+    ContractError, check_ns_timestamp, check_number, check_positive_int, check_timestamp_source, is_pattern_id,
+)
 
 MIN_GAMMA_LEVELS = 6
 MIN_ROI_SIDE_PX = 8
@@ -120,6 +122,8 @@ def _timing_frames(where, timing):
     attempts = timing.get("attempts")
     if not isinstance(attempts, list) or not attempts:
         raise ContractError(f"{where}: attempts 必须是非空数组")
+    repeats = check_positive_int(timing.get("repeats"), "repeats", where)
+    cycle = None
     seen, sources, patterns = set(), set(), {}
     durations = {"exposure_time_ns": [], "callback_wait_ns": []}
     after = []
@@ -129,6 +133,9 @@ def _timing_frames(where, timing):
         if name in seen:
             raise ContractError(f"{at}.attempt 重复")
         seen.add(name)
+        if entry.get("capture_status") != "complete":
+            raise ContractError(f"{at}: 标定档只接受 capture_status=complete 的完整尝试")
+        sequence = []
         local_sources, stamps, waits = set(), [], []
         for frame, path in _frames(entry, at):
             index = _index(frame, "frame_index", path)
@@ -157,7 +164,18 @@ def _timing_frames(where, timing):
                 after.append(flag)
             elif confirmed and source == "REALTIME" and wait is not None:
                 raise ContractError(f"{path}: 已有提交与时钟依据却缺少 exposure_after_request_submit")
-            patterns[name, index] = _text(frame, "pattern_id", path), exposure
+            if frame.get("frame_duration_ns") is not None:
+                check_ns_timestamp(frame["frame_duration_ns"], "frame_duration_ns", path)
+            pattern = _text(frame, "pattern_id", path)
+            if not is_pattern_id(pattern):
+                raise ContractError(f"{path}: pattern_id 不符合配方图案编号")
+            sequence.append(pattern)
+            patterns[name, index] = pattern, exposure
+        if cycle is None:
+            cycle = sequence[:len(sequence) // repeats]
+        if (not cycle or len(set(cycle)) != len(cycle) or len(cycle) * repeats != len(sequence)
+                or any(p != cycle[j % len(cycle)] for j, p in enumerate(sequence))):
+            raise ContractError(f"{at}: 图案序列与 repeats 或其他轮次不符，请核对完整配方和原始帧")
         _check_sources(entry, local_sources, at)
         _check_range(entry, "callback_wait_ns", waits, at)
         _check_intervals(entry, stamps, local_sources, at)
@@ -191,7 +209,7 @@ def _check_mean(record, key, expected, where):
         raise ContractError(f"{where}: {key} 与逐帧均值不符")
 
 
-def _point_mean(point, where, pixels, patterns, exposures):
+def _point_mean(point, where, pixels, patterns, exposures, used_levels):
     values = []
     for frame, path in _frames(point, where):
         ref = _text(frame, "attempt", path), _index(frame, "frame_index", path)
@@ -199,6 +217,8 @@ def _point_mean(point, where, pixels, patterns, exposures):
         exposures.add(exposure)
         if pattern != _text(frame, "pattern_id", path):
             raise ContractError(f"{path}: attempt、frame_index 和 pattern_id 在时序中无匹配或重复引用")
+        if used_levels.setdefault(pattern, point["level"]) != point["level"]:
+            raise ContractError(f"{path}: 同一 pattern_id 不可对应不同灰阶")
         if type(frame.get("n_pixels")) is not int or frame["n_pixels"] != pixels:
             raise ContractError(f"{path}: n_pixels 与 roi 面积不符")
         mean = check_number(frame.get("mean_y"), "mean_y", path)
@@ -208,6 +228,109 @@ def _point_mean(point, where, pixels, patterns, exposures):
     value = fmean(values)
     _check_mean(point, "mean_y", value, where)
     return value
+
+
+_STATS_EPS = 1e-8
+
+
+def _within(value, lo, hi, where):
+    number = check_number(value, "灰度统计", where)
+    if not lo <= number <= hi + _STATS_EPS:
+        raise ContractError(f"{where} 超出可用范围 [{lo:g}, {hi:g}]")
+    return number
+
+
+def _match(record, key, expected, where):
+    if key not in record:
+        return
+    if expected is None:
+        if record[key] is not None:
+            raise ContractError(f"{where}: {key} 缺乏重复测量依据，须为 null")
+    elif abs(check_number(record[key], key, where) - expected) > _STATS_EPS:
+        raise ContractError(f"{where}: {key} 与所列灰度统计不符")
+
+
+def _bounds(record, where):
+    lo, hi = record.get("min_y", 0), record.get("max_y", 255)
+    if type(lo) is not int or type(hi) is not int or not 0 <= lo <= record["mean_y"] <= hi <= 255:
+        raise ContractError(f"{where}: 应满足 0 ≤ min_y ≤ mean_y ≤ max_y ≤ 255")
+    return lo, hi
+
+
+def _frame_stats(frame, roi, where):
+    lo, hi = _bounds(frame, where)
+    span = hi - lo
+    if "std_y" in frame:
+        _within(frame["std_y"], 0, span / 2, f"{where}.std_y")
+    clipped = 0.0
+    for key, extreme, endpoint in (("zero_fraction", "min_y", 0), ("full_scale_fraction", "max_y", 255)):
+        if key in frame:
+            fraction = _within(frame[key], 0, 1, f"{where}.{key}")
+            if extreme in frame and (fraction > 0) != (frame[extreme] == endpoint):
+                raise ContractError(f"{where}: {key} 与 {extreme} 不符")
+            clipped += fraction
+    if clipped > 1 + _STATS_EPS:
+        raise ContractError(f"{where}: 黑白截止比例之和超过 1")
+
+    for key in ("max_block_spread_y", "row_mean_range_y", "max_adjacent_row_jump_y"):
+        if key in frame:
+            high = frame.get("row_mean_range_y", span) if key == "max_adjacent_row_jump_y" else span
+            _within(frame[key], 0, high, f"{where}.{key}")
+    if "max_jump_row_px" in frame:
+        row = _index(frame, "max_jump_row_px", where)
+        if not roi["y0"] < row < roi["y1"]:
+            raise ContractError(f"{where}: max_jump_row_px 超出 roi 内的相邻行范围")
+    if "block_means_y_2x2" in frame:
+        blocks = frame["block_means_y_2x2"]
+        if (not isinstance(blocks, list) or len(blocks) != 2
+                or any(not isinstance(row, list) or len(row) != 2 for row in blocks)):
+            raise ContractError(f"{where}: block_means_y_2x2 必须为 2×2 块均值")
+        values = [_within(x, lo, hi, f"{where}.block_means_y_2x2") for row in blocks for x in row]
+        _match(frame, "max_block_spread_y", max(values) - min(values), where)
+        w, h = roi["width_px"], roi["height_px"]
+        areas = [y * x for y in (h // 2, h - h // 2) for x in (w // 2, w - w // 2)]
+        weighted = sum(v * n for v, n in zip(values, areas)) / (w * h)
+        _match(frame, "mean_y", weighted, f"{where}.block_means_y_2x2")
+
+
+def _point_stats(point, roi, where):
+    lo, hi = _bounds(point, where)
+    for key, high in (("pooled_std_y", (hi - lo) / 2), ("max_block_spread_y", hi - lo),
+                      ("max_zero_fraction", 1), ("max_full_scale_fraction", 1)):
+        if key in point:
+            _within(point[key], 0, high, f"{where}.{key}")
+    frames = point["frames"]
+    for i, frame in enumerate(frames):
+        _frame_stats(frame, roi, f"{where}.frames[{i}]")
+    values = [frame["mean_y"] for frame in frames]
+    _match(point, "repeat_std_y", pstdev(values) if len(values) > 1 else None, where)
+    for source, target, aggregate in (
+        ("min_y", "min_y", min), ("max_y", "max_y", max),
+        ("std_y", "pooled_std_y", lambda xs: math.sqrt(fmean(x * x for x in xs))),
+        ("zero_fraction", "max_zero_fraction", max), ("full_scale_fraction", "max_full_scale_fraction", max),
+        ("max_block_spread_y", "max_block_spread_y", max),
+    ):
+        if target in point and all(source in f for f in frames):
+            _match(point, target, aggregate(f[source] for f in frames), where)
+
+
+def _saturation(gray, where):
+    if "saturation" not in gray:
+        return
+    values = _object(gray["saturation"], f"{where}.saturation")
+    points = {p["level"]: p for p in gray["points"]}
+    for level, source, key in ((0, "max_zero_fraction", "black_zero_fraction"),
+                               (255, "max_full_scale_fraction", "white_full_scale_fraction")):
+        if key in values:
+            _within(values[key], 0, 1, f"{where}.saturation.{key}")
+            if level not in points:
+                raise ContractError(f"{where}.saturation.{key} 缺少端点")
+            frames = points[level]["frames"]
+            field = source.removeprefix("max_")
+            if source in points[level]:
+                _match(values, key, points[level][source], f"{where}.saturation")
+            elif all(field in frame for frame in frames):
+                _match(values, key, max(frame[field] for frame in frames), f"{where}.saturation")
 
 
 def _check_fit(fit, where, means, exposures):
@@ -246,14 +369,19 @@ def check_readings(gray_entry, timing_entry):
     if (not isinstance(levels, list) or not levels or not isinstance(points, list)
             or len(points) != len(levels) or _index(gray, "distinct_levels", where) != len(levels)):
         raise ContractError(f"{where}: distinct_levels、levels 与 points 需非空且数量一致")
-    means, exposures = {}, set()
+    means, exposures, used_levels = {}, set(), {}
     for i, (level, point) in enumerate(zip(levels, points)):
         path = f"{where}: points[{i}]"
         _object(point, path)
         if (type(level) is not int or not 0 <= level <= 255 or (i and level <= levels[i - 1])
                 or _index(point, "level", path) != level):
             raise ContractError(f"{path}: level 与 levels 应一致且在 0–255 内严格递增")
-        means[level] = _point_mean(point, path, pixels, patterns, exposures)
+        means[level] = _point_mean(point, path, pixels, patterns, exposures, used_levels)
+        _point_stats(point, gray["roi"], path)
+    for (attempt, index), (pattern, _) in patterns.items():
+        if pattern in used_levels:
+            raise ContractError(f"{where}: pattern_id={pattern} 缺少 {attempt} 第 {index} 号帧的灰阶统计")
+    _saturation(gray, where)
     contrast = means[255] - means[0] if 0 in means and 255 in means else None
     _check_mean(gray, "black_level_y", means.get(0), where)
     _check_mean(gray, "white_level_y", means.get(255), where)

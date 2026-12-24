@@ -8,7 +8,8 @@ from mirror_core.contracts import ContractError
 from mirror_core.session import SessionPackage
 
 from .test_calibration_profile import (
-    TempCase, _dumps, _rewrite_full, _write, _zip, geometry_bytes, gray_session, measurement_doc, run_cli,
+    BASE_DIR, TempCase, _dumps, _rewrite_full, _write, _zip, geometry_bytes, gray_session, measurement_doc,
+    run_cli, with_capture_result,
 )
 from .util import FIXTURE, fixture_bytes, read_entries
 
@@ -148,18 +149,83 @@ class CalibrationEvidenceTests(TempCase):
         timing["exposure_known"] = False
         self.check_rejected(self.variants("display_exposure_timing", "attempts.0.frames.2.exposure_time_ns", None),
                             "gamma_fit")
-        # 同一采集还包含未参与拟合、曝光未知的条纹帧。不能用全轮条件代替灰阶帧条件。
-        attempt = timing["attempts"][0]
-        last = attempt["frames"][-1]
-        attempt["frames"].append(dict(last, frame_index=len(attempt["frames"]), pattern_id="extra-stripe",
-                                      sensor_timestamp_ns=str(int(last["sensor_timestamp_ns"]) + 40000000),
-                                      exposure_time_ns=None))
-        attempt["n_frames"] += 1
-        timing["frames_total"] += 1
-        self.docs["index.json"]["applicable_conditions"].pop("observed_camera")
-        files = {k: _dumps(v) for k, v in self.docs.items()}
-        checked = cal.open_profile(_write(_zip(files), self.tmp / "extra.zip"))
+        # 0、6、12 是同一图案。不能删掉一个曝光未知的重复而把另外两个拿去拟合。
+        timing = self.docs["display_exposure_timing.json"]
+        timing["attempts"][0]["frames"][12]["exposure_time_ns"] = None
+        point = self.docs["gray_response.json"]["points"][0]
+        point["frames"].pop()
+        point["n_frames"] -= 1
+        self.check_rejected({k: _dumps(v) for k, v in self.docs.items()}, "pattern_id")
+
+    def test_non_gray_frames_do_not_have_to_match_the_fitted_exposure(self):
+        # 使用完整配方和三次重复，条纹不参与灰阶统计。
+        data = gray_session([0, 32, 64, 128, 192, 255], repeats=3, callbacks=True, fringes=True)
+        entries = read_entries(data)
+        stripe = next(p["pattern_id"] for p in json.loads(entries["recipe.json"])["patterns"] if p["kind"] == "fringe")
+        attempt = json.loads(entries[f"{BASE_DIR}/attempt.json"])
+        frame = next(f for f in attempt["frames"] if f["pattern_id"] == stripe)
+        frame["exposure_time_ns"] = "7000000"
+        data = _rewrite_full(data, {f"{BASE_DIR}/attempt.json": _dumps(attempt)})
+        checked = cal.open_profile(self.build(data))
         self.assertIn("γ=2.", "\n".join(cal.summarize(checked)))
+        self.docs = {k: json.loads(v) for k, v in checked["entries"].items()}
+        timing = self.docs["display_exposure_timing.json"]
+        timing["exposure_known"] = False
+        timing["exposure_time_ns"]["max"] = 5000000
+        timing["attempts"][0]["frames"][frame["frame_index"]]["exposure_time_ns"] = None
+        files = {k: _dumps(v) for k, v in self.docs.items()}
+        lines = cal.summarize(cal.open_profile(_write(_zip(files), self.tmp / "unknown.zip")))
+        self.assertIn("γ=2.", "\n".join(lines))
+        self.assertIn("1 帧曝光未知", "\n".join(lines))
+
+    def test_observed_focus_cannot_be_fixed_while_missing_or_changing(self):
+        data = with_capture_result(fixture_bytes(), lambda _, f: dict(f["capture_result"], focus_distance_diopters=0.0))
+        self.docs = {k: json.loads(v) for k, v in read_entries(self.build(data).read_bytes()).items()}
+        base = "applicable_conditions.observed_camera."
+        for key, value in (("missing_frames", 18), ("distinct_values", 2), ("value", None),
+                           ("observed_distinct_values", [.2]), ("observed_distinct_values", [0])):
+            with self.subTest(key=key):
+                files = self.variants("index", base + "fields.focus_distance_diopters." + key, value)
+                self.check_rejected(files, "observed_camera")
+        self.check_rejected(self.variants("index", base + "fixed", []), "observed_camera")
+        self.check_rejected(self.variants("index", base + "status", "fixed"), "observed_camera")
+
+    def test_camera_values_must_be_readable_on_device(self):
+        data = with_capture_result(fixture_bytes(), lambda _, f: dict(
+            f["capture_result"], distortion_correction_mode=0, crop_region_px=dict(left=0, top=0, width=64, height=48)))
+        self.docs = {k: json.loads(v) for k, v in read_entries(self.build(data).read_bytes()).items()}
+        base = "applicable_conditions.observed_camera.fields."
+        for path, value in (("crop_region_px.value.width", 2**31), ("distortion_correction_mode.value", -2**31 - 1)):
+            with self.subTest(path=path):
+                self.check_rejected(self.variants("index", base + path, value), "observed_camera")
+
+    def test_known_image_sizes_must_cover_the_same_roi(self):
+        extra = {k: geometry_bytes(k) for k in cal.GEOMETRY_FILES}
+        for use in (extra, {"camera_intrinsics": extra["camera_intrinsics"]}):
+            saved = self.build(fixture_bytes(), geometry=use)
+            self.docs = {k: json.loads(v) for k, v in read_entries(saved.read_bytes()).items()}
+            for size in ([32, 48], [64, 28], [None, 48], [64.0, 48]):
+                with self.subTest(size=size, kinds=tuple(use)):
+                    self.check_rejected(self.variants("camera_intrinsics", "image_size_px", size), "image_size_px")
+            if len(use) == 2:
+                self.check_rejected(self.variants("camera_intrinsics", "image_size_px", [72, 48]), "image_size_px")
+
+    def test_frame_bounds_and_pattern_cycle(self):
+        data = gray_session([0, 32, 64, 128, 192, 255], repeats=3, callbacks=True)
+        self.docs = {k: json.loads(v) for k, v in read_entries(self.build(data).read_bytes()).items()}
+        for key, value in (("attempts.0.capture_status", "aborted"), ("repeats", 999), ("repeats", 1),
+                           ("attempts.0.frames.1.frame_duration_ns", "-9")):
+            with self.subTest(key=key, value=value):
+                self.check_rejected(self.variants("display_exposure_timing", key, value), "display_exposure_timing")
+        for key, value in (("frames.0.max_y", 5), ("frames.0.min_y", -1), ("min_y", 0),
+                           ("frames.0.max_jump_row_px", 9), ("frames.0.full_scale_fraction", 0.9),
+                           ("frames.0.std_y", 190), ("frames.0.max_block_spread_y", 13),
+                           ("frames.0.block_means_y_2x2", [[1, 1], [1, 1]]),
+                           ("frames.0.max_adjacent_row_jump_y", -1), ("repeat_std_y", 30),
+                           ("max_full_scale_fraction", 0.5), ("pooled_std_y", .8)):
+            with self.subTest(key=key):
+                self.check_rejected(self.variants("gray_response", "points.0." + key, value), "gray_response")
+        self.check_rejected(self.variants("gray_response", "saturation.black_zero_fraction", .9), "saturation")
 
     def test_attempt_and_session_time_claims_have_frame_evidence(self):
         data = gray_session([0, 32, 64, 128, 192, 255], repeats=3, callbacks=True)

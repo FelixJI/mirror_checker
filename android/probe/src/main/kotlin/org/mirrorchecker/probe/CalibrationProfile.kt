@@ -1,6 +1,5 @@
 package org.mirrorchecker.probe
 
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -13,6 +12,7 @@ import org.mirrorchecker.contracts.ContractException
 import org.mirrorchecker.contracts.ContractMetadata
 import org.mirrorchecker.contracts.Contracts
 import org.mirrorchecker.contracts.checkCalibrationItems
+import org.mirrorchecker.contracts.checkedCameraFields
 import org.mirrorchecker.contracts.requireObject
 import org.mirrorchecker.contracts.requireString
 import java.util.Locale
@@ -158,56 +158,19 @@ class ObservedCamera(
 
         /**
          * 解析 applicable_conditions.observed_camera（PC 形状）；[element] 为 null 时返回 null（旧 preliminary 档案）。
-         * 校验与 Python `_validate_observed_camera` 一致：status 只能是 fixed（须带值）或 diagnostic_review（值须为 null），
-         * fixed/diagnostic_review 列表若给出须与 fields 一致。
+         * 校验与 Python `calibration_evidence._check_camera` 一致：status 只能是 fixed（须带值）或 diagnostic_review（值须为 null），
+         * fixed/diagnostic_review 列表须与 fields 一致。PC 帧数与计数由 checkCalibrationItems 核对。
          */
         fun parse(element: JsonElement?, where: String): ObservedCamera? {
             if (element == null || element is JsonNull) return null
             val obj = element as? JsonObject
                 ?: throw ContractException("$where: observed_camera 必须是含 fields 的对象，实际为 $element")
-            val fieldsObj = obj["fields"] as? JsonObject
-                ?: throw ContractException("$where: observed_camera 必须是含 fields 的对象，实际为 $element")
-            val parsed = LinkedHashMap<String, Field>()
-            val fixed = ArrayList<String>()
-            val review = ArrayList<String>()
-            fieldsObj.forEach { (name, raw) ->
-                val fieldObj = raw as? JsonObject ?: throw ContractException("$where: observed_camera.fields.$name 必须是对象，实际为 $raw")
-                val status = (fieldObj["status"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                val value = fieldObj["value"] ?: JsonNull
-                val reason = (fieldObj["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                when (status) {
-                    STATUS_FIXED -> {
-                        if (value is JsonNull) throw ContractException("$where: observed_camera.fields.$name status=fixed 的字段必须带固定值")
-                        if (name == "focus_distance_diopters" && value.toFocus() == null) {
-                            throw ContractException("$where: observed_camera.fields.$name 固定值必须是数值且有限、非负，实际为 $value")
-                        }
-                        if (name == "distortion_correction_mode" && value.toMode() == null) {
-                            throw ContractException("$where: observed_camera.fields.$name 固定值必须是整数，实际为 $value")
-                        }
-                        if (name == "crop_region_px" && (value as? JsonObject)?.toCrop() == null) {
-                            throw ContractException("$where: observed_camera.fields.$name 固定值必须是 {left, top, width, height} 整数，实际为 $value")
-                        }
-                        fixed += name
-                    }
-                    STATUS_REVIEW -> {
-                        if (value !is JsonNull) {
-                            throw ContractException("$where: observed_camera.fields.$name diagnostic_review 的字段 value 必须为 null（待复核，不得当作已匹配），实际为 $value")
-                        }
-                        review += name
-                    }
-                    else -> throw ContractException("$where: observed_camera.fields.$name status 必须是 fixed 或 diagnostic_review，实际为 $status")
-                }
-                parsed[name] = Field(name, status!!, value, reason)
+            val path = "$where: observed_camera"
+            val parsed = checkedCameraFields(obj, path).mapValues { (name, raw) ->
+                val field = raw as JsonObject
+                val reason = (field["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                Field(name, field.requireString("status", path), field["value"] ?: JsonNull, reason)
             }
-            fun checkList(key: String, expected: List<String>) {
-                val raw = obj[key] ?: throw ContractException("$where: observed_camera 缺少 $key 列表")
-                val listed = (raw as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull }
-                if (listed != expected) {
-                    throw ContractException("$where: observed_camera.$key 列表 $raw 与 fields 不一致（档案损坏）")
-                }
-            }
-            checkList("fixed", fixed)
-            checkList("diagnostic_review", review)
             val framesChecked = obj["frames_checked"].toMode()
             return ObservedCamera(parsed, framesChecked)
         }

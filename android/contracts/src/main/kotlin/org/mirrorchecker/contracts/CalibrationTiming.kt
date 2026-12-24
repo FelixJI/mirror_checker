@@ -99,6 +99,9 @@ internal fun timingFrames(timing: JsonObject, where: String): MutableMap<Pair<St
     }
     val attempts = timing.requireArray("attempts", where)
     if (attempts.isEmpty()) throw ContractException("$where: attempts 不能为空")
+    val repeats = timing.requirePositiveInt("repeats", where)
+    val cycle = mutableListOf<String>()
+    val cycleIds = mutableSetOf<String>()
     val ids = mutableSetOf<String>()
     val records = mutableMapOf<Pair<String, Int>, JsonObject>()
     val sources = mutableSetOf<JsonPrimitive>()
@@ -110,16 +113,35 @@ internal fun timingFrames(timing: JsonObject, where: String): MutableMap<Pair<St
         val attempt = item.record(path)
         val id = attempt.nonBlank("attempt", path)
         if (!ids.add(id)) throw ContractException("$path.attempt 重复")
+        if (attempt["capture_status"] != JsonPrimitive("complete")) {
+            throw ContractException("$path.capture_status 必须为 complete")
+        }
+        val frames = attempt.frames(path)
+        // 仅由实际帧数推导周期，不能按外部声明的 repeats 分配列表。
+        val period = frames.size / repeats
+        if (frames.size % repeats != 0 || (i > 0 && period != cycle.size)) {
+            throw ContractException("$path.n_frames 与 repeats 或其他轮次的图案周期不符")
+        }
         val attemptSources = mutableSetOf<JsonPrimitive>()
         val attemptWaits = mutableListOf<BigInteger>()
         val timestamps = mutableListOf<BigInteger>()
-        for ((j, value) in attempt.frames(path).withIndex()) {
+        for ((j, value) in frames.withIndex()) {
             val at = "$path.frames[$j]"
             val frame = value.record(at)
             if (frame.requireInt("frame_index", at) != j) {
                 throw ContractException("$at.frame_index 必须与数组下标一致")
             }
-            frame.nonBlank("pattern_id", at)
+            val pattern = frame.nonBlank("pattern_id", at)
+            if (!Contracts.isPatternId(pattern)) throw ContractException("$at.pattern_id 格式不合法")
+            if (i == 0 && j < period) {
+                if (!cycleIds.add(pattern)) throw ContractException("$at.pattern_id 在同一周期内重复，请核对 repeats")
+                cycle += pattern
+            } else if (pattern != cycle[j % period]) {
+                throw ContractException("$at.pattern_id 与首轮图案顺序或 repeats 不符")
+            }
+            if ("frame_duration_ns" in frame && frame["frame_duration_ns"] != JsonNull) {
+                Contracts.checkNsTimestamp(frame["frame_duration_ns"], "frame_duration_ns", at)
+            }
             records[id to j] = frame
             val source = frame.requireString("timestamp_source", at)
             Contracts.checkEnum(source, Contracts.TIMESTAMP_SOURCES, "timestamp_source", at)

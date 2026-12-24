@@ -437,6 +437,28 @@ class CalibrationProfileTest {
     }
 
     @Test
+    fun `几何图像尺寸须相同且容纳灰阶取样区`() {
+        val size = JsonArray(listOf(JsonPrimitive(32), JsonPrimitive(16)))
+        fun archive(camera: JsonElement, screen: JsonElement = size) =
+            pcZip(listOf("camera_intrinsics", "screen_extrinsics")) { name, doc ->
+                when (name) {
+                    "camera_intrinsics" -> doc.changed("image_size_px", camera)
+                    "screen_extrinsics" -> doc.changed("image_size_px", screen)
+                    else -> doc
+                }
+            }
+        assertEquals(ID, read(archive(size)).calibrationId)
+        for (invalid in listOf(JsonNull, JsonArray(size.take(1)), Json.parseToJsonElement("[0,16]"),
+            Json.parseToJsonElement("[32.0,16]"), Json.parseToJsonElement("[64,16]"))) {
+            val error = assertThrows(ContractException::class.java) { read(archive(invalid)) }
+            assertTrue(error.message, error.message!!.contains("image_size_px"))
+        }
+        val small = Json.parseToJsonElement("[32,15]")
+        val error = assertThrows(ContractException::class.java) { read(archive(small, small)) }
+        assertTrue(error.message, error.message!!.contains("roi"))
+    }
+
+    @Test
     fun `PC 档曝光期间屏幕稳定性未知`() {
         for (bad in listOf(JsonPrimitive(true), JsonPrimitive(false), JsonPrimitive("stable"), JsonNull)) {
             rejectPc("display_exposure_timing", "display_stable_during_exposure") {
@@ -492,7 +514,7 @@ class CalibrationProfileTest {
             if (depth == keys.size) return value
             val key = keys[depth]
             return when (node) {
-                is JsonObject -> JsonObject(node + (key to update(node.getValue(key), depth + 1)))
+                is JsonObject -> JsonObject(node + (key to if (depth == keys.lastIndex) value else update(node.getValue(key), depth + 1)))
                 is JsonArray -> JsonArray(node.toMutableList().apply {
                     val i = key.toInt()
                     this[i] = update(this[i], depth + 1)
@@ -654,6 +676,120 @@ class CalibrationProfileTest {
     }
 
     @Test
+    fun `PC 固定相机条件与待复核条件不能矛盾`() {
+        val observed = observed(fixedFocus, frames = 3)
+        val fixed = "fields.focus_distance_diopters"
+        val review = "fields.crop_region_px"
+        fun reject(value: JsonObject) = rejectPc("conditions", "observed_camera") { it.changed("observed_camera", value) }
+        reject(observed(fixedFocus, fixedMode, frames = 3)
+            .changed("fields.distortion_correction_mode.value", Json.parseToJsonElement("1e1")))
+        reject(observed.changed("$fixed.missing_frames", JsonPrimitive(3)))
+        reject(observed.changed("$fixed.distinct_values", JsonPrimitive(2)))
+        reject(observed.changed("$fixed.observed_distinct_values", JsonArray(listOf(JsonPrimitive(3.0)))))
+        reject(observed.changed("status", JsonPrimitive("fixed")))
+        reject(observed.changed("$review.missing_frames", JsonPrimitive(2)))
+        reject(observed.changed("$review.observed_distinct_values", JsonArray(listOf(fixedCrop))))
+        val one = observed.changed("$review.missing_frames", JsonPrimitive(0))
+            .changed("$review.distinct_values", JsonPrimitive(1))
+            .changed("$review.observed_distinct_values", JsonArray(listOf(fixedCrop)))
+        reject(one)
+        val partial = one.changed("$review.missing_frames", JsonPrimitive(1))
+        assertEquals(ID, read(pcZip { name, doc ->
+            if (name == "conditions") doc.changed("observed_camera", partial) else doc
+        }).calibrationId)
+        reject(partial.changed("$review.observed_distinct_values", JsonArray(listOf(JsonPrimitive(0)))))
+        reject(partial.changed("$review.distinct_values", JsonPrimitive(2))
+            .changed("$review.observed_distinct_values", JsonArray(listOf(fixedCrop, fixedCrop))))
+    }
+
+    @Test
+    fun `PC 图案周期和各次尝试须完整，帧时长不允许负值`() {
+        val timing = analyses.getValue("display_exposure_timing").jsonObject
+        rejectTiming(timing, "attempts.0.capture_status", JsonPrimitive("aborted"))
+        rejectTiming(timing, "repeats", JsonPrimitive(Int.MAX_VALUE))
+        rejectTiming(timing, "repeats", JsonPrimitive(3))
+        rejectTiming(timing, "attempts.0.frames.2.pattern_id", JsonPrimitive("gray127"))
+        val duration = "attempts.0.frames.0.frame_duration_ns"
+        rejectTiming(timing, duration, JsonPrimitive("-1"))
+        rejectTiming(timing, duration, JsonPrimitive(1))
+        assertEquals(ID, readTiming(timing.changed(duration, JsonPrimitive("1" + "0".repeat(310)))).calibrationId)
+    }
+
+    @Test
+    fun `PC 多轮同图案的灰阶引用必须完整且归入同一级`() {
+        val timing = analyses.getValue("display_exposure_timing").jsonObject
+        val first = timing.getValue("attempts").jsonArray.single().jsonObject
+        val second = first.changed("attempt", JsonPrimitive("P1/A2"))
+        val two = timing.changed("attempts", JsonArray(listOf(first, second))).changed("frames_total", JsonPrimitive(6))
+        val gray = analyses.getValue("gray_response").jsonObject
+        val point = gray.getValue("points").jsonArray.single().jsonObject
+        val frames = point.getValue("frames").jsonArray
+        val more = JsonArray(frames.map { it.jsonObject.changed("attempt", JsonPrimitive("P1/A2")) })
+        val all = gray.changed("points.0.frames", JsonArray(frames + more)).changed("points.0.n_frames", JsonPrimitive(4))
+        fun open(g: JsonObject, t: JsonObject = two) = read(pcZip { kind, doc ->
+            when (kind) {
+                "gray_response" -> JsonObject(doc + g)
+                "display_exposure_timing" -> JsonObject(doc + t)
+                else -> doc
+            }
+        })
+        assertEquals(ID, open(all).calibrationId)
+        assertThrows(ContractException::class.java) { open(gray) }
+        // 同一轮重复两次，第二个周期的帧号紧接第一个周期。
+        val cycle = first.getValue("frames").jsonArray
+        val repeated = JsonArray(cycle + cycle.mapIndexed { i, value ->
+            value.jsonObject.changed("frame_index", JsonPrimitive(i + 3))
+                .changed("sensor_timestamp_ns", JsonPrimitive((40000000 + i).toString()))
+        })
+        val attempt = first.changed("frames", repeated).changed("n_frames", JsonPrimitive(6))
+        val twice = two.changed("repeats", JsonPrimitive(2)).changed("attempts", JsonArray(listOf(attempt)))
+        val again = JsonArray(frames + frames.mapIndexed { i, value ->
+            value.jsonObject.changed("frame_index", JsonPrimitive(i + 3))
+        })
+        val complete = all.changed("points.0.frames", again)
+        assertEquals(ID, open(complete, twice).calibrationId)
+        assertThrows(ContractException::class.java) { open(gray, twice) }
+        val wrong = twice.changed("attempts.0.frames.5.pattern_id", JsonPrimitive("other"))
+        assertThrows(ContractException::class.java) { open(complete, wrong) }
+        val next = point.changed("level", JsonPrimitive(128)).changed("frames", more)
+        val split = gray.changed("levels", Json.parseToJsonElement("[127,128]"))
+            .changed("distinct_levels", JsonPrimitive(2)).changed("points", JsonArray(listOf(point, next)))
+        assertThrows(ContractException::class.java) { open(split) }
+        assertThrows(ContractException::class.java) { open(all, two.changed("attempts.1.frames.2.pattern_id", JsonPrimitive("other"))) }
+    }
+
+    @Test
+    fun `奇数边长 ROI 按各块实际面积核对均值，单帧没有重复离散度`() {
+        // 9×9 中右下 5×5 为 81，其余像素为 0，整帧均值为 25。
+        val level = Json.parseToJsonElement("""
+            {"level":127,"mean_y":25,"n_frames":1,"repeat_std_y":null,"frames":[
+              {"attempt":"P1/A1","frame_index":0,"pattern_id":"gray127","n_pixels":81,
+               "mean_y":25,"block_means_y_2x2":[[0,0],[0,81]],"max_block_spread_y":81}
+            ]}
+        """.trimIndent()).jsonObject
+        fun odd(doc: JsonObject, point: JsonObject) = doc.changed("roi.width_px", JsonPrimitive(9))
+            .changed("roi.height_px", JsonPrimitive(9)).changed("roi.x1", JsonPrimitive(25))
+            .changed("roi.y1", JsonPrimitive(17)).changed("points.0", point)
+        assertEquals(ID, read(pcZip { name, doc -> if (name == "gray_response") odd(doc, level) else doc }).calibrationId)
+        rejectPc("gray_response", "repeat_std_y") { odd(it, level.changed("repeat_std_y", JsonPrimitive(0))) }
+    }
+
+    @Test
+    fun `PC 不采信与帧或图块相矛盾的像素统计`() {
+        val first = "points.0.frames.0"
+        for ((path, value) in listOf(
+            "$first.min_y" to 119, "$first.max_y" to 117, "points.0.min_y" to 117, "points.0.max_y" to 125,
+            "points.0.repeat_std_y" to 0, "points.0.pooled_std_y" to 0,
+            "points.0.max_zero_fraction" to 1, "points.0.max_block_spread_y" to 3,
+            "$first.zero_fraction" to 1, "$first.full_scale_fraction" to 1,
+            "$first.std_y" to 3, "$first.block_means_y_2x2.0.0" to 117,
+            "$first.max_block_spread_y" to 2, "$first.max_adjacent_row_jump_y" to 1, "$first.max_jump_row_px" to 16,
+        )) {
+            rejectPc("gray_response", "points") { it.changed(path, JsonPrimitive(value)) }
+        }
+    }
+
+    @Test
     fun `PC 灰阶逐帧核对像素数、均值和时序引用`() {
         val first = "points.0.frames.0"
         for ((path, wrong) in listOf(
@@ -682,6 +818,8 @@ class CalibrationProfileTest {
             put("pattern_id", "solid-$level")
             put("mean_y", means[i])
             put("n_pixels", 128)
+            put("zero_fraction", 0)
+            put("full_scale_fraction", 0)
             put("timestamp_source", "REALTIME")
             put("sensor_timestamp_ns", "1844674407370955162$i")
             put("exposure_after_request_submit", true)
@@ -704,6 +842,7 @@ class CalibrationProfileTest {
             put("black_level_y", 3)
             put("white_level_y", 228)
             put("contrast_y", 225)
+            put("saturation", buildJsonObject { put("black_zero_fraction", 0); put("white_full_scale_fraction", 0) })
             put("gamma_fit", buildJsonObject {
                 put("gamma", 2)
                 put("a", 3)
@@ -724,6 +863,7 @@ class CalibrationProfileTest {
             put("clock_domain_relation_verified", true)
             put("clock_domain_method", "合成验证")
             put("frames_total", 7)
+            put("repeats", 1)
             put("timestamp_sources", realtime)
             put("exposure_time_ns", buildJsonObject { put("min", 5000000); put("max", 5000000) })
             put("exposure_known", false)
@@ -734,28 +874,22 @@ class CalibrationProfileTest {
             put("attempts", buildJsonArray {
                 add(buildJsonObject {
                     put("attempt", "P1/A1")
-                    put("n_frames", 6)
+                    put("capture_status", "complete")
+                    put("n_frames", 7)
                     put("timestamp_sources", realtime)
                     put("frame_interval_ns", buildJsonObject { put("min", 1); put("max", 1); put("median", 1) })
                     put("callback_wait_ns", waits)
-                    put("frames", JsonArray(frames))
-                })
-                // 条纹帧不参与拟合，曝光和回调时刻可以未知。
-                add(buildJsonObject {
-                    put("attempt", "P1/A2")
-                    put("n_frames", 1)
-                    put("timestamp_sources", realtime)
-                    put("frame_interval_ns", JsonNull)
-                    put("callback_wait_ns", JsonNull)
-                    put("frames", buildJsonArray { add(buildJsonObject {
-                        put("frame_index", 0)
+                    // 同一个周期内，条纹帧不参与拟合，曝光和回调时刻可以未知。
+                    val stripe = buildJsonObject {
+                        put("frame_index", 6)
                         put("pattern_id", "stripes")
-                        put("sensor_timestamp_ns", "0")
+                        put("sensor_timestamp_ns", "18446744073709551626")
                         put("timestamp_source", "REALTIME")
                         put("exposure_time_ns", JsonNull)
                         put("callback_wait_ns", JsonNull)
                         put("exposure_after_request_submit", JsonNull)
-                    }) })
+                    }
+                    put("frames", JsonArray(frames + stripe))
                 })
             })
         }
@@ -784,6 +918,7 @@ class CalibrationProfileTest {
             "gamma_fit.gamma" to JsonPrimitive(1.995), "gamma_fit.gamma" to JsonPrimitive(2.001),
             "gamma_fit.a" to JsonPrimitive(3.01), "gamma_fit.b" to JsonPrimitive(224.9),
             "gamma_fit.rms_residual_y" to JsonPrimitive(0.01),
+            "saturation.black_zero_fraction" to JsonPrimitive(0.5), "saturation.white_full_scale_fraction" to JsonPrimitive(0.2),
             "gamma_fit.levels_used" to JsonArray(levels.reversed()), "contrast_y" to JsonPrimitive(200),
             "black_level_y" to JsonPrimitive(1), "white_level_y" to JsonPrimitive(254),
         )) {

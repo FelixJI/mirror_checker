@@ -59,7 +59,7 @@ from typing import Any
 
 from .calibration_evidence import (
     ALL_KINDS, ANALYZED_FILES, GENERATOR, GEOMETRY_FILES, KIND_CAMERA_INTRINSICS, KIND_SCREEN_EXTRINSICS,
-    ROTATIONS,
+    OBSERVED_CAMERA_FIXED, OBSERVED_CAMERA_REVIEW, ROTATIONS, observed_key, observed_value_valid,
 )
 from .calibration_items import INDEX_NAME, ITEM_STATUSES, inspect_items
 from .calibration_readings import MIN_GAMMA_LEVELS, MIN_ROI_SIDE_PX
@@ -670,24 +670,7 @@ def build_screen_mapping(package: SessionPackage, screen_input: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 OBSERVED_CAMERA_FIELDS = ("focus_distance_diopters", "distortion_correction_mode", "crop_region_px")
-OBSERVED_CAMERA_FIXED = "fixed"
-OBSERVED_CAMERA_REVIEW = "diagnostic_review"
 _OBSERVED_LABELS = {"focus_distance_diopters": "焦点距离", "distortion_correction_mode": "畸变校正模式", "crop_region_px": "裁切区域"}
-
-
-def _canonical_key(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False)
-
-
-def _observed_value_valid(name: str, value: Any) -> bool:
-    if name == "focus_distance_diopters":
-        return type(value) in (int, float) and math.isfinite(value) and value >= 0
-    if name == "distortion_correction_mode":
-        return type(value) is int
-    if name == "crop_region_px":
-        return (isinstance(value, dict) and all(type(value.get(k)) is int for k in ("left", "top", "width", "height"))
-                and value["width"] > 0 and value["height"] > 0)
-    return value is not None
 
 
 def observed_camera_conditions(package: SessionPackage) -> dict:
@@ -705,11 +688,11 @@ def observed_camera_conditions(package: SessionPackage) -> dict:
         for frame in frames:
             result = frame.get("capture_result") if isinstance(frame, dict) else None
             value = result.get(name) if isinstance(result, dict) else None
-            values.append(value if _observed_value_valid(name, value) else None)
+            values.append(value if observed_value_valid(name, value) else None)
         present = [v for v in values if v is not None]
         distinct: list[Any] = []
         for value in present:
-            if _canonical_key(value) not in {_canonical_key(d) for d in distinct}:
+            if observed_key(value) not in {observed_key(d) for d in distinct}:
                 distinct.append(value)
         if present and len(present) == len(values) and len(distinct) == 1:
             fields[name] = {"status": OBSERVED_CAMERA_FIXED, "value": present[0]}
@@ -745,32 +728,6 @@ def observed_camera_conditions(package: SessionPackage) -> dict:
             else "焦点距离、畸变校正模式与裁切区域在全部帧一致可读，已记为固定条件；条件改变后须重新验证"
         ),
     }
-
-
-def _validate_observed_camera(observed: Any, where: str) -> None:
-    ow = f"{where}: applicable_conditions.observed_camera"
-    if not isinstance(observed, dict) or not isinstance(observed.get("fields"), dict):
-        raise ContractError(f"{ow}: 必须是含 fields 的对象")
-    fixed, review = [], []
-    for name, field in observed["fields"].items():
-        fw = f"{ow}.fields.{name}"
-        if not isinstance(field, dict):
-            raise ContractError(f"{fw}: 必须是对象")
-        status = field.get("status")
-        if status == OBSERVED_CAMERA_FIXED:
-            if field.get("value") is None:
-                raise ContractError(f"{fw}: status=fixed 的字段必须带固定值")
-            if not _observed_value_valid(name, field["value"]):
-                raise ContractError(f"{fw}: 固定值与相机字段类型不符")
-            fixed.append(name)
-        elif status == OBSERVED_CAMERA_REVIEW:
-            if field.get("value") is not None:
-                raise ContractError(f"{fw}: diagnostic_review 的字段 value 必须为 null（待复核，不得当作已匹配）")
-            review.append(name)
-        else:
-            raise ContractError(f"{fw}: status 必须是 fixed 或 diagnostic_review，实际 {status!r}")
-    if observed.get("fixed") != fixed or observed.get("diagnostic_review") != review:
-        raise ContractError(f"{ow}: fixed/diagnostic_review 列表与 fields 不一致（档案损坏）")
 
 
 def _format_observed_value(name: str, value: Any) -> str:
@@ -1335,8 +1292,6 @@ def open_profile(path: str | Path, *, device_config_hash: str | None = None) -> 
     bound = check_sha256(conditions.get("device_config_hash"), "applicable_conditions.device_config_hash", iw)
     if device_config_hash is not None and bound != device_config_hash:
         raise ContractError(f"{iw}: device_config_hash={bound} 与给定 {device_config_hash} 不匹配，标定档不适用于该配置")
-    if conditions.get("observed_camera") is not None:
-        _validate_observed_camera(conditions["observed_camera"], iw)
     source = conditions.get("source_device")
     if source is not None and (not isinstance(source, dict)
                                or (source.get("device_id") is not None and not isinstance(source["device_id"], str))):
@@ -1482,6 +1437,8 @@ def summarize(profile: dict) -> list[str]:
     else:
         lines.append("未识别本版三项分析，来源未核对。使用前请找回原会话与测量记录。")
     lines.append("按已登记的五类条目核对，缺项: " + (", ".join(missing) + "（不能用于定量采集）" if missing else "无"))
+    if any(k in GEOMETRY_FILES for k in profile["statuses"]):
+        lines.append("几何数值为外部记录。重开不重新求解内外参或验证留出精度，请对照原始几何观测。")
     if missing:
         lines.append("下一步请按缺项找回对应原件或补齐测量与独立验证，再重新生成档案。")
     else:

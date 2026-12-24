@@ -17,10 +17,17 @@
     "levels": [127],
     "distinct_levels": 1,
     "points": [{
-      "level": 127, "n_frames": 2, "mean_y": 121,
+      "level": 127, "n_frames": 2, "mean_y": 121, "min_y": 116, "max_y": 124,
+      "repeat_std_y": 3, "pooled_std_y": 1.4142135623730951,
+      "max_zero_fraction": 0, "max_full_scale_fraction": 0, "max_block_spread_y": 4,
       "frames": [
-        {"attempt": "P1/A1", "frame_index": 0, "pattern_id": "gray127", "n_pixels": 128, "mean_y": 118},
-        {"attempt": "P1/A1", "frame_index": 1, "pattern_id": "gray127", "n_pixels": 128, "mean_y": 124}
+        {"attempt": "P1/A1", "frame_index": 0, "pattern_id": "gray127", "n_pixels": 128, "mean_y": 118,
+         "min_y": 116, "max_y": 120, "std_y": 2, "zero_fraction": 0, "full_scale_fraction": 0,
+         "block_means_y_2x2": [[116,120],[116,120]], "max_block_spread_y": 4,
+         "row_mean_range_y": 0, "max_adjacent_row_jump_y": 0, "max_jump_row_px": 9},
+        {"attempt": "P1/A1", "frame_index": 1, "pattern_id": "gray127b", "n_pixels": 128, "mean_y": 124,
+         "min_y": 124, "max_y": 124, "std_y": 0, "zero_fraction": 0, "full_scale_fraction": 0,
+         "block_means_y_2x2": [[124,124],[124,124]], "max_block_spread_y": 0}
       ]
     }],
     "black_level_y": null, "white_level_y": null, "contrast_y": null, "gamma_fit": null
@@ -28,7 +35,7 @@
   "display_exposure_timing": {
     "display_stable_during_exposure": "unknown",
     "clock_domain_relation_verified": false, "clock_domain_method": null,
-    "frames_total": 3,
+    "frames_total": 3, "repeats": 1,
     "recipe_wait_strategy": {"min_gap_ns": "10", "timeout_ns": "500000000"},
     "callback_wait_meets_recipe_min_gap": null,
     "exposure_after_request_submit": null,
@@ -37,13 +44,13 @@
     "exposure_time_ns": {"min": 5000000, "max": 9000000},
     "callback_wait_ns": null,
     "attempts": [{
-      "attempt": "P1/A1", "n_frames": 3,
+      "attempt": "P1/A1", "n_frames": 3, "capture_status": "complete",
       "timestamp_sources": ["REALTIME", "UNKNOWN"],
       "callback_wait_ns": null, "frame_interval_ns": null,
       "frames": [
         {"frame_index": 0, "pattern_id": "gray127", "timestamp_source": "REALTIME", "sensor_timestamp_ns": "10000000",
-         "exposure_time_ns": "5000000", "callback_wait_ns": null, "exposure_after_request_submit": null},
-        {"frame_index": 1, "pattern_id": "gray127", "timestamp_source": "REALTIME", "sensor_timestamp_ns": "20000000",
+         "exposure_time_ns": "5000000", "frame_duration_ns": "10000000", "callback_wait_ns": null, "exposure_after_request_submit": null},
+        {"frame_index": 1, "pattern_id": "gray127b", "timestamp_source": "REALTIME", "sensor_timestamp_ns": "20000000",
          "exposure_time_ns": "9000000", "callback_wait_ns": null, "exposure_after_request_submit": null},
         {"frame_index": 2, "pattern_id": "stripes", "timestamp_source": "UNKNOWN", "sensor_timestamp_ns": "30000001",
          "exposure_time_ns": null, "callback_wait_ns": null, "exposure_after_request_submit": null}
