@@ -129,6 +129,16 @@ def _rotation_angle(rotation) -> float:
     return math.atan2(sine, cosine)
 
 
+def strip_planes(left, right):
+    """比较两条位姿的法线和法向距离，区分共面、平行错层与相交。"""
+    nl = left.apply_vector((0, 0, 1))
+    nr = right.apply_vector((0, 0, 1))
+    parallel = min(math.dist(nl, nr), math.dist(nl, tuple(-v for v in nr))) < 1e-8
+    delta = (b - a for a, b in zip(left.translation_m, right.translation_m))
+    same_plane = parallel and abs(sum(n * d for n, d in zip(nl, delta))) < 1e-9
+    return parallel, same_plane
+
+
 def resolve_strip_poses(strips, template, relations, assumptions):
     """在同一 L 系中求两条顶端的位置和姿态。显式位姿作为锚点。"""
     ids = [s["strip_id"] for s in strips]
@@ -221,10 +231,7 @@ def resolve_strip_poses(strips, template, relations, assumptions):
         if tilt != UNKNOWN and _rotation_angle(relative.compose(expected_rotation.inverse()).rotation) > tilt.get("error_estimate_rad", 0) + 1e-9:
             raise ContractError("relative_tilt 与两条显式位姿冲突")
 
-    nl = pl.apply_vector((0, 0, 1))
-    nr = pr.apply_vector((0, 0, 1))
-    parallel = min(math.dist(nl, nr), math.dist(nl, tuple(-v for v in nr))) < 1e-8
-    same_plane = parallel and abs(sum(n * d for n, d in zip(nl, delta))) < 1e-9
+    parallel, same_plane = strip_planes(pl, pr)
     if coplanarity == "checked_coplanar" and not same_plane:
         raise ContractError("checked_coplanar 与条带位姿或相对倾斜冲突")
     if coplanarity == "not_coplanar" and (same_plane or (not both_measured and parallel)):
@@ -478,7 +485,10 @@ def review_assumptions(doc: dict) -> list[str]:
                 continue
             axes = record.get("measured") if isinstance(record, dict) else None
             if not isinstance(axes, dict) or not all(isinstance(axes.get(k), dict) for k in missing):
-                break  # 旧单一边长或独立角点没有分轴依据，保留原有说明
+                # 旧单一边长或独立角点没有分轴依据，不能同时声称精确的逐轴计数。
+                if any(note.startswith(f"{sid}.tag_side 未实测的标记数为") for note in notes):
+                    raise ContractError(f"layout.json: {sid} 无完整分轴记录，无法核对 measurement.assumptions")
+                break
             for key in missing:
                 if "source" in axes[key]:
                     missing[key] += 1

@@ -1,9 +1,10 @@
 """比对打印清单、登记位姿和投影将用到的实际角点。只验证输入中已有的依据。"""
 
+from bisect import bisect_right
 import math
 
 from .contracts import ContractError, check_number
-from .layout import resolve_strip_poses
+from .layout import resolve_strip_poses, strip_planes
 from .transforms import Transform
 
 
@@ -137,6 +138,12 @@ def _local_corners(strip, pose):
 
 
 def _check_along_strip(strip, ref, local, scale_y):
+    # 条内重叠由实际角点决定，缺少旧模板或纵向缩放时也能检查。
+    ordered = sorted(local, key=lambda tag: local[tag][0][1], reverse=True)
+    for a, b in zip(ordered, ordered[1:]):
+        if local[a][3][1] - local[b][0][1] < -_TOL:
+            raise ContractError(f"{strip['strip_id']} #{a} 与 #{b} 黑边重叠，请核对纵向边长、"
+                                "print_scale.y、接缝和毫米/米单位")
     # 从顶端沿条带向下。没有实测拼缝时，中心距按打印缩放；有实测拼缝时，直接核对两条黑边。
     if not ref or scale_y is None or not all("center_s_mm" in m for m in ref["markers"]):
         return
@@ -160,9 +167,6 @@ def _check_along_strip(strip, ref, local, scale_y):
         points = local[tag]
         y = sum(p[1] for p in points) / 4
         gap = gaps.pop((previous, tag), None)
-        if previous is not None and local[previous][3][1] - points[0][1] < -_TOL:
-            raise ContractError(f"{strip['strip_id']} #{previous} 与 #{tag} 黑边重叠，请核对纵向边长、"
-                                "print_scale.y、接缝和毫米/米单位")
         error = ((last_y - y) - (s - last_s) * scale_y / 1000 if gap is None else
                  (local[previous][3][1] - points[0][1]) - gap)
         if abs(error) > _TOL:
@@ -170,6 +174,37 @@ def _check_along_strip(strip, ref, local, scale_y):
         previous, last_s, last_y = tag, s, y
     if gaps:
         raise ContractError("layout.strips.seams 的边距未对应相邻标记")
+
+
+def _check_between_strips(strips, poses):
+    """只比较同一平面的黑边矩形。沿两条各自的横、纵轴投影，四轴都有交集才重叠。"""
+    if len(strips) != 2 or len(poses) != 2:
+        return
+    first, second = (poses[s["strip_id"]] for s in strips)
+    if not strip_planes(first, second)[1]:
+        return
+    axes = [pose.apply_vector(axis) for pose in (first, second) for axis in ((0, 1, 0), (1, 0, 0))]
+
+    def spans(strip):
+        for marker in strip["markers"]:
+            bounds = []
+            for axis in axes:
+                points = [sum(x * v for x, v in zip(point, axis)) for point in marker["corners_layout_m"]]
+                bounds.append((min(points), max(points)))
+            yield bounds, marker["tag_id"]
+
+    # 第一条的相邻标记已经核对过，沿它的纵轴查找可能相交的区间。
+    ordered = sorted(spans(strips[0]))
+    ends = [bounds[0][1] for bounds, _ in ordered]
+    for b, second_id in spans(strips[1]):
+        start = bisect_right(ends, b[0][0] + _TOL)
+        for i in range(start, len(ordered)):
+            a, first_id = ordered[i]
+            if a[0][0] >= b[0][1] - _TOL:
+                break
+            if all(min(u, v) - max(l, r) > _TOL for (l, u), (r, v) in zip(a, b)):
+                raise ContractError(f"按登记位姿，跨条标记 #{first_id} 与 #{second_id} 黑边重叠，"
+                                    "请核对中线间距、顶端高差、倾角与单位")
 
 
 def _check_resolved_tilt(tilt, pair):
@@ -275,27 +310,65 @@ def _nominal_sides(template, scales):
 
 
 def check_recorded_size(marker, where, nominal=None):
-    """只在明确回退的轴上使用标称 × 打印缩放。旧版单一标量不能说明每个方向。"""
-    record = marker.get("side_length_m")
-    meta = record.get("measured") if isinstance(record, dict) else {}
+    """区分旧单一边长、旧双轴数值与现有分轴记录。仅明确回退的轴使用标称值。"""
+    if "side_length_m" not in marker:
+        return  # 独立角点可能没有测量记录
+    record = marker["side_length_m"]
+    meta = {} if record == "unknown" else record.get("measured") if isinstance(record, dict) else None
     if not isinstance(meta, dict):
         raise ContractError(f"{where} 需要 measured 或 unknown")
     corners = marker["corners_layout_m"]
+    detailed = "horizontal" in meta or "vertical" in meta
+    lengths, measured, all_edges = [], [], []
     for dim, axis, edges in (("x", "horizontal", ((0, 1), (3, 2))), ("y", "vertical", ((0, 3), (1, 2)))):
-        detail = meta.get(axis, {})
+        detail = meta.get(axis)
         values = {}
-        if isinstance(detail, dict) and "value" in detail:
-            values[axis] = check_number(detail["value"], f"{axis}.value", where, minimum=0)
+        fallback = record == "unknown"
+        if detailed:
+            if not isinstance(detail, dict):
+                raise ContractError(f"{where}: {axis} 必须是分轴测量或标称回退记录")
+            values[axis] = check_number(detail.get("value"), f"{axis}.value", where, minimum=0)
+            if "source" in detail:
+                if detail["source"] != f"nominal tag_side_mm × print_scale.{dim}（非实测）":
+                    raise ContractError(f"{where}: {axis}.source 不是对应轴的标称回退依据")
+                fallback = True
+            else:
+                measured.append(values[axis])
+            lengths.append(values[axis])
         if axis + "_m" in meta:
             values[axis + "_m"] = check_number(meta[axis + "_m"], axis + "_m", where, minimum=0)
-        fallback = record == "unknown" or (
-            isinstance(detail, dict) and str(detail.get("source", "")).startswith("nominal tag_side_mm")
-        )
         if fallback and nominal and dim in nominal:
             values[f"tag_side_mm × print_scale.{dim}"] = nominal[dim]
+        actual = [math.dist(corners[i], corners[j]) for i, j in edges]
+        all_edges.extend(actual)
         for label, size in values.items():
-            if any(abs(math.dist(corners[i], corners[j]) - size) > _TOL for i, j in edges):
+            if any(abs(length - size) > _TOL for length in actual):
                 raise ContractError(f"{where}: {label} 与 corners_layout_m 不符，请核对原登记表和布局版本")
+    if record == "unknown":
+        return
+    value = check_number(meta.get("value"), "measured.value", where, minimum=0)
+    if detailed:
+        if not measured:
+            raise ContractError(f"{where}: 两轴均未测，不能声明 measured")
+        # 早期登记器对两个轴取均值，之后只平均实测轴。原件不能用任一规则解释时才拒绝。
+        expected = (sum(lengths) / 2, sum(measured) / len(measured))
+        if not any(math.isclose(value, candidate, rel_tol=1e-12) for candidate in expected):
+            raise ContractError(f"{where}: measured.value 与分轴记录不符")
+    elif {"horizontal_m", "vertical_m"} <= meta.keys():
+        if not math.isclose(value, (meta["horizontal_m"] + meta["vertical_m"]) / 2, rel_tol=1e-12):
+            raise ContractError(f"{where}: measured.value 与旧版双轴均值不符")
+    elif not min(all_edges) - _TOL <= value <= max(all_edges) + _TOL:
+        raise ContractError(f"{where}: measured.value 与旧版角点边长不符")
+
+
+def _check_families(doc, template):
+    expected = template.get("marker_family", {})
+    recorded = doc.get("marker_family", {})
+    if not isinstance(expected, dict) or not isinstance(recorded, dict):
+        raise ContractError("layout.json: marker_family 必须是标记族对象")
+    for key in expected.keys() & recorded.keys():
+        if expected[key] != recorded[key] or type(expected[key]) is not type(recorded[key]):
+            raise ContractError(f"layout.json: marker_family.{key} 与 template.marker_family.{key} 不符，请核对打印引用")
 
 
 def check_nominal_centers(template):
@@ -317,6 +390,7 @@ def check_layout_geometry(doc):
     """仅在读文件时比对冗余声明，不要求手工提供的独立角点或旧档补全历史信息。"""
     template = doc.get("template", {})
     source = check_inventory(template, doc["strips"])
+    _check_families(doc, template)
     if doc.get("provenance", "unknown") not in ("synthetic", "device", "unknown"):
         raise ContractError("layout.json: provenance 来源须为 synthetic、device 或 unknown")
     mirror = rigid_pose(doc["mirror_reference"]["T_M_L"], "layout.json: mirror_reference.T_M_L")
@@ -345,4 +419,5 @@ def check_layout_geometry(doc):
         local = _local_corners(strip, pose)
         _check_along_strip(strip, reference.get(sid), local, scales.get("y"))
     _check_relations(doc, reference, poses, measurement)
+    _check_between_strips(doc["strips"], poses)
     return source

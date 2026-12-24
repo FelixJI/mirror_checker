@@ -102,6 +102,46 @@ class LayoutIntakeTests(unittest.TestCase):
             self.assertIn("assumptions", message)
             self.assertNotIn("通过", message)
 
+    def test_reopen_rejects_conflicting_axes_claims_inventory_and_duplicate_footprints(self):
+        registered = layout.build_layout(self.template, self.record)
+
+        def no_scale(doc):
+            del doc["measurement"]["print_scale"]["y"]
+            markers = doc["strips"][0]["markers"]
+            markers[2] = {**markers[1], "tag_id": markers[2]["tag_id"]}
+
+        def mark(doc):
+            return doc["strips"][0]["markers"][0]
+
+        for name, mutate, field in (
+            ("axis", lambda r: mark(r)["side_length_m"]["measured"].update(horizontal=None), "horizontal"),
+            ("mean", lambda r: mark(r)["side_length_m"]["measured"].update(value=1000), "measured.value"),
+            ("bad", lambda r: mark(r).update(side_length_m="bad"), "side_length_m"),
+            ("overlap", no_scale, "重叠"),
+            ("family", lambda r: r["template"]["marker_family"].update(family="sofast16h4"), "marker_family.family"),
+        ):
+            with self.subTest(name=name):
+                doc = copy.deepcopy(registered)
+                mutate(doc)
+                answer = self.command("check", self.save(name, doc), code=1)
+                self.assertIn(field, answer)
+                self.assertNotIn("通过", answer)
+
+    def test_cross_strip_overlap_is_rejected_but_separate_planes_remain_valid(self):
+        m = self.record
+        m["strips"] = [{"strip_id": name} for name in ("left", "right")]
+        m["strip_relations"] = {"center_separation_m": {"measured": {"value": .002}}}
+        answer = self.register(self.save("close", m), code=1)
+        self.assertIn("重叠", answer)
+        self.assertFalse(self.registry.exists())
+
+        for i, strip in enumerate(m["strips"]):
+            pose = {"from_frame": "S_" + strip["strip_id"].upper(), "to_frame": "L", "convention": "T_A_B",
+                    "rotation": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "translation_m": [i*.002, 0, i*.005]}
+            strip["pose"] = {"T_L_S": pose}
+        m["strip_relations"]["coplanarity"] = "not_coplanar"
+        self.assertIn("登记为不共面", self.register(self.save("separate", m)))
+
     def test_per_tag_coverage_and_historical_retry_do_not_change_originals(self):
         # 逐枚提供两轴，不填条带均值。旧版在这种情况下仍给出整条未测提示。
         data = self.record

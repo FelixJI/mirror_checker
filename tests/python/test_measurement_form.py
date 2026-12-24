@@ -11,6 +11,7 @@ import unittest
 from mirror_core import layout, targets
 from mirror_core.contracts import ContractError, SCHEMA_VERSION
 from mirror_core.markers import builtin_family
+from mirror_core.layout_geometry import check_layout_geometry
 
 
 def printed_page(template, root):
@@ -200,6 +201,26 @@ return {titles:page.sections.flat().map(group=>group.title),
         self.assertFalse(doc["strip_relations"])
         self.assertEqual(layout.build_layout(template, doc)["strips"][0]["T_L_S"]["translation_m"], [0, 0, 0])
 
+    def test_reserved_side_names_and_custom_strips_survive_registration(self):
+        for ids, expected in ((("main", "left"), [100, -100]), (("right", "main"), [100, -100]),
+                              (("left",), [0]), (("right",), [0])):
+            with self.subTest(ids=ids):
+                template = targets.build_template("bench_A", strips=tuple((sid, i*20) for i, sid in enumerate(ids)))
+                html = printed_page(template, self.root / "_".join(ids))
+                self.assertEqual([s["x_center_layout_mm"] for s in template["strips"]], expected)
+                result = run_sheet(html, """
+const data=page.collect({...values,...payload.v});
+return {sides:page.sides, doc:JSON.parse(data.json)};
+""", v=synthetic())
+                self.assertEqual(len(set(result["sides"].values())), len(ids))
+                doc = layout.build_layout(template, result["doc"])
+                check_layout_geometry(doc)
+                self.assertEqual([s["T_L_S"]["translation_m"][0] * 1000 for s in doc["strips"]], sorted(expected))
+
+        for ids in (("main-a", "main-b"), ("left", "LEFT"), ("a", "b", "c")):
+            with self.subTest(ids=ids), self.assertRaises(ContractError):
+                targets.build_template("bench_A", strips=tuple((sid, i*10) for i, sid in enumerate(ids)))
+
     def test_fields_are_distinct_for_strip_names_ending_in_digits(self):
         template = targets.build_template("bench_A", strips=(("main", 0), ("main2", 20)))
         html = printed_page(template, self.root / "custom")
@@ -241,6 +262,27 @@ return [{leftY:'300'},{left1Y:'100'},{leftY:'59.88'},{left3Y:'70',left4Y:'70',le
         for result in results[2:]:
             self.assertEqual(result["issues"], [])
             layout.build_layout(self.bench, json.loads(result["json"]))
+
+    def test_coplanar_rectangles_must_be_separated_on_at_least_one_axis(self):
+        v = dict(synthetic(), separation="2", offset="0", plane="checked_coplanar",
+                 spacingTool="演练尺", spacingRes=".1", spacingErr=".1",
+                 axis="z", angle="0", tiltTool="演练量角器", tiltRes=".1", tiltErr=".1")
+        # 间距 2 mm、边长 30 mm，重叠 28 mm。高差 30 mm 时仅相接。
+        # 右条绕 z 轴 −90° 后 #20 中心移到左侧 30 mm 处，高差 −30 mm 则正好遮住左 #0。
+        results = run_sheet(self.page, """
+return [{},{offset:'30'},{separation:'30'},{separation:'30',offset:'-30',angle:'-90'},
+        {separation:'30',offset:'-30',angle:'90'}].map(p=>page.collect({...values,...payload.v,...p}));
+""", v=v)
+        for i in (0, 3):
+            self.assertIsNone(results[i]["json"])
+            self.assertIn("#20", next(e["message"] for e in results[i]["issues"] if e["key"] == "separation"))
+        for i in (1, 2, 4):
+            self.assertFalse(results[i]["issues"])
+            check_layout_geometry(layout.build_layout(self.bench, json.loads(results[i]["json"])))
+        # 以实测接缝改变页间距，重叠判断不能继续按标称节距。
+        v.update(offset="30", leftGap1="0", leftSeamTool="演练尺", leftSeamRes=".1", leftSeamErr=".1")
+        state = run_sheet(self.page, "return page.collect({...values,...payload.v})", v=v)
+        self.assertTrue(any("#4 " in e["message"] and "#24 " in e["message"] for e in state["issues"]))
 
     def test_known_rotation_and_signed_pose(self):
         v = synthetic()

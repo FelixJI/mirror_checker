@@ -110,6 +110,26 @@ function measurementSheet(referenceText, schemaVersion) {
     return data;
   }
 
+  // 条带的局部 s 轴朝下。在同一平面上分别沿两条的横纵轴检查黑边投影。
+  function crossing(left,right,dx,dy,axis,angle) {
+    if (axis!=='z' && Math.abs(Math.sin(angle))>=1e-8) return;
+    const radians=axis==='z'?angle:0;
+    const c=Math.cos(radians), s=Math.sin(radians);
+    const flipped=axis==='x' && Math.cos(angle)<0;
+    const sum=(a,b,d)=>a+b-Math.abs(d)>2e-6;
+    const projected=(u,v)=>Math.abs(c)*u+Math.abs(s)*v;
+    for (const b of right) {
+      const x=dx+b.center*s;
+      const y=dy+(flipped?1:-1)*b.center*c;
+      for (const a of left) {
+        const distance=y+a.center;
+        if (sum(a.x,projected(b.x,b.y),x) && sum(a.y,projected(b.y,b.x),distance)
+            && sum(b.x,projected(a.x,a.y),c*x+s*distance)
+            && sum(b.y,projected(a.y,a.x),c*distance-s*x)) return [a.id,b.id];
+      }
+    }
+  }
+
   function collect(values) {
     const issues=[], readings=[], unknown=[], numbers={}, usedTools=new Set();
     const get=key=>(values[key] || '').trim();
@@ -165,6 +185,7 @@ function measurementSheet(referenceText, schemaVersion) {
     const radians=n=>n/180*Math.PI;
     const scale={x:measure('scaleX','scale',100),y:measure('scaleY','scale',100)};
     for (const k of ['scaleX','scaleY']) if (!get(k)) unknown.push(fields.get(k).title+' 未量，按 100% 计算');
+    const rectangles=[];
     const strips=ref.strips.map(strip=>{
       const sid=stripKey(strip.strip_id), side=sides[strip.strip_id];
       const tag_side={}, tags={};
@@ -180,28 +201,36 @@ function measurementSheet(referenceText, schemaVersion) {
         }
         if (missing) unknown.push(side+' '+missing+' 枚'+(axis==='X'?'横':'纵')+'向未量，按标称边长和打印比例计算');
       }
-      const joint=new Set();
+      const joint=new Map();
       const seams=strip.seams.map(({seam_index,tag_below})=>{
         const key=sid+'Gap'+seam_index;
         const gap=measure(key,sid+'Seam');
         if (gap==='unknown') unknown.push(side+' '+fields.get(key).title+' 未量，按缩放后的位置计算');
-        else joint.add(tag_below);
+        else joint.set(tag_below,gap.measured.value);
         return {seam_index,edge_gap_m:gap};
       });
       // 有实测接缝时，两标记之间的距离由黑边间隙决定。其他相邻对用缩放后的中心距。
-      const sy=scale.y.measured?.value ?? 1;
-      const height=id=>tags[id]?.vertical_m?.measured?.value
-        ?? tag_side.vertical_m.measured?.value ?? ref.strip.tag_side_mm*sy/1000;
+      const sx=scale.x.measured?.value ?? 1, sy=scale.y.measured?.value ?? 1;
+      const half=(id,axis,factor)=>(tags[id]?.[axis]?.measured?.value
+        ?? tag_side[axis].measured?.value ?? ref.strip.tag_side_mm*factor/1000)/2;
       const ordered=[...strip.markers].sort((a,b)=>a.center_s_mm-b.center_s_mm);
-      for (let i=1;i<ordered.length;i++) {
-        const a=ordered[i-1], b=ordered[i];
-        if (joint.has(b.tag_id)) continue;
-        const pitch=(b.center_s_mm-a.center_s_mm)*sy/1000;
-        if ((height(a.tag_id)+height(b.tag_id))/2-pitch>2e-6) {
-          const key=[a,b].map(m=>sid+m.tag_id+'Y').find(k=>get(k)) ?? sid+'Y';
-          fail(key,side+' #'+a.tag_id+' 与 #'+b.tag_id+' 黑边重叠。请核对纵向边长、检查线、接缝和毫米单位');
+      const boxes=[];
+      for (const m of ordered) {
+        const id=m.tag_id, prev=boxes.at(-1);
+        const x=half(id,'horizontal_m',sx), y=half(id,'vertical_m',sy);
+        const nominal=m.center_s_mm*sy/1000;
+        let center=nominal;
+        if (prev) {
+          const pitch=joint.has(id)?prev.y+y+joint.get(id):nominal-prev.nominal;
+          center=prev.center+pitch;
+          if (prev.y+y-pitch>2e-6) {
+            const key=[prev.id,id].map(tag=>sid+tag+'Y').find(k=>get(k)) ?? sid+'Y';
+            fail(key,side+' #'+prev.id+' 与 #'+id+' 黑边重叠。请核对纵向边长、检查线、接缝和毫米单位');
+          }
         }
+        boxes.push({id,center,nominal,x,y});
       }
+      rectangles[strip.x_center_layout_mm>0?1:0]=boxes;
       return {strip_id:strip.strip_id,tag_side,tags,seams};
     });
 
@@ -232,7 +261,13 @@ function measurementSheet(referenceText, schemaVersion) {
         if (plane==='not_coplanar') fail('axis','不共面需实测倾角，平行错层请用高级 JSON 登记');
       }
     }
-    if (ref.strips.length>2) fail('layout','电脑登记仅支持单条或双条。请核对模板配置。');
+    if (!single && !issues.length) {
+      const dx=relations.center_separation_m.measured?.value ?? ref.nominal_center_separation_mm/1000;
+      const dy=relations.longitudinal_origin_offset_m.measured?.value ?? 0;
+      const pair=crossing(...rectangles,dx,dy,get('axis'),relations.relative_tilt.angle_rad ?? 0);
+      if (pair) fail('separation','按所填位置与未知项假设，左条 #'+pair[0]+' 与右条 #'+pair[1]+
+        ' 黑边重叠。请核对中线间距、高差、边长和倾角。平行错层请用高级 JSON 登记');
+    }
 
     if (get('rotation')==='aligned' && matrix.fields.some(f=>get(f.key))) {
       fail('rotation','还有矩阵读数。请选用矩阵，或核实并清空原读数后确认同向');
