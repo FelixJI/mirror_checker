@@ -4,7 +4,9 @@ from bisect import bisect_right
 import math
 
 from .contracts import ContractError, check_number
-from .layout import parse_measurement_value, resolve_strip_poses, strip_planes
+from .layout import (
+    check_instrument, check_mirror_reference, parse_measurement_value, resolve_strip_poses, strip_planes,
+)
 from .transforms import Transform
 
 
@@ -197,7 +199,8 @@ def _check_along_strip(strip, ref, local, scale_y):
         pair = seam["tag_above"], seam["tag_below"]
         if pair not in adjacent:
             raise ContractError(f"{strip['strip_id']} 接缝 {index} 的相邻编号与角点顺序不符")
-        gap = _measured(seam.get("edge_gap_m", "unknown"), "edge_gap_m")
+        where = f"{strip['strip_id']} 接缝 {index} 的 edge_gap_m"
+        gap = _measured(seam.get("edge_gap_m", "unknown"), where)
         if gap is not None:
             a, b = pair
             if gap < 0 or pair in gaps or abs(local[a][3][1] - local[b][0][1] - gap) > _TOL:
@@ -278,6 +281,10 @@ def _check_relations(doc, reference, poses, readings):
     raw = readings.get("strip_relations")
     if not isinstance(resolved, dict) or (raw is not None and not isinstance(raw, dict)):
         raise ContractError("layout.json: strip_relations 应为条带关系对象")
+    for rel in (resolved, raw or {}):
+        tilt = rel.get("relative_tilt")
+        if isinstance(tilt, dict):
+            check_instrument(tilt, "strip_relations.relative_tilt", "rad")
     plane = resolved.get("coplanar_assumption", "unknown")
     if plane != "unknown":
         if type(plane) is not bool:
@@ -329,6 +336,14 @@ def _check_relations(doc, reference, poses, readings):
     for key, value in relations.items():
         if key not in resolved:
             continue
+        # 直接测量同时保存在原始记录与派生关系中。由双位姿推导的量已按误差单独核对。
+        if isinstance(value, dict) and isinstance(resolved[key], dict):
+            original, saved = value, resolved[key]
+            if key == "center_separation_m":
+                original, saved = original["measured"], saved["measured"]
+            for field in ("tool", "resolution_m", "error_estimate_m", "resolution_rad", "error_estimate_rad"):
+                if field in original and field in saved and original[field] != saved[field]:
+                    raise ContractError(f"layout.json: strip_relations.{key}.{field} 与原测量不符")
         if (resolved[key] == "unknown") != (value == "unknown") or (
                 key == "coplanar_assumption" and resolved[key] != value):
             raise ContractError(f"layout.json: strip_relations.{key} 与位姿或原测量不符")
@@ -426,6 +441,33 @@ def check_recorded_size(marker, where, nominal=None):
         raise ContractError(f"{where}: measured.value 与旧版角点边长不符")
 
 
+def _check_summary_fields(doc, template):
+    installation = doc.get("installation", {})
+    if not isinstance(installation, dict):
+        raise ContractError("layout.json: installation 必须是对象")
+    for obj, key in ((installation, "operator"), (installation, "installed_utc"), (template, "template_id")):
+        if key in obj and not isinstance(obj[key], str):
+            raise ContractError(f"layout.json: {key} 必须是字符串")
+    if "template_version" in template and type(template["template_version"]) is not int:
+        raise ContractError("layout.json: template_version 必须是整数")
+    nominal = template.get("nominal", {})
+    if not isinstance(nominal, dict):
+        raise ContractError("layout.json: template.nominal 必须是对象")
+    for group, key, name in (
+        ("page", "size", "page_size"), ("page", "segment_mm", "segment_mm"),
+        ("strip", "width_mm", "strip_width_mm"), ("strip", "pitch_mm", "pitch_mm"),
+        (None, "nominal_center_separation_mm", "nominal_center_separation_mm"),
+    ):
+        source = template.get(group, {}) if group else template
+        if name not in nominal or not isinstance(source, dict) or key not in source:
+            continue
+        if name != "page_size":
+            check_number(nominal[name], name, "template.nominal", minimum=0)
+            check_number(source[key], key, "template", minimum=0)
+        if nominal[name] != source[key]:
+            raise ContractError(f"layout.json: template.nominal.{name} 与打印模板引用不一致")
+
+
 def _check_families(doc, template):
     expected = template.get("marker_family", {})
     recorded = doc.get("marker_family", {})
@@ -456,6 +498,8 @@ def check_layout_geometry(doc):
     template = doc.get("template", {})
     source = check_inventory(template, doc["strips"])
     _check_families(doc, template)
+    _check_summary_fields(doc, template)
+    check_mirror_reference(doc["mirror_reference"], "layout.json")
     if doc.get("provenance", "unknown") not in ("synthetic", "device", "unknown"):
         raise ContractError("layout.json: provenance 来源须为 synthetic、device 或 unknown")
     mirror = rigid_pose(doc["mirror_reference"]["T_M_L"], "layout.json: mirror_reference.T_M_L")

@@ -105,6 +105,10 @@ def _cmd_layout_register(args: argparse.Namespace) -> int:
     path, created, index = records.register_layout(layout, args.output)
     print(f"{'布局已登记' if created else '已存在且内容一致（幂等，未重写）'}: {layout['layout_id']}")
     print(f"  文件 {path}（登记表 {len(index['layouts'])} 条）")
+    if index.get("unreadable"):
+        skipped = index["unreadable"]
+        print(f"  另有 {len(skipped)} 份 JSON 无法列入索引，已保留原件。请先在目录中核对 "
+              + "、".join(repr(name) for name in skipped[:5]) + (" 等文件" if len(skipped) > 5 else ""))
     _print_layout_summary(layout, layout["measurement"]["assumptions"])
     return 0
 

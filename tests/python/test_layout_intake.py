@@ -82,6 +82,20 @@ class LayoutIntakeTests(unittest.TestCase):
         self.assertEqual(index.read_bytes(), b"{other")
         self.assertEqual((self.registry / "index.json.damaged").read_bytes(), b"{torn")
 
+    def test_foreign_json_cannot_poison_the_registrys_own_index(self):
+        self.registry.mkdir()
+        other = self.registry / "sample.json"
+        original = '{"layout_id":"other","template":{"template_version":"1"}}'
+        other.write_text(original, encoding="utf-8")
+        self.assertIn("sample.json", self.register(self.source))
+        self.assertIn("幂等", self.register(self.source))
+        self.record["installation"]["installation_id"] = "moved"
+        self.register(self.save("moved", self.record))
+        index = layout.load_registry(self.registry)
+        self.assertEqual(index["unreadable"], ["sample.json"])
+        self.assertEqual(len(index["layouts"]), 2)
+        self.assertEqual(other.read_text(encoding="utf-8"), original)
+
     def test_drafts_damaged_templates_and_zero_count_do_not_start_an_installation(self):
         draft = self.save("unfinished", {"kind": "mirror_checker.layout_draft", "version": 1})
         message = self.register(draft, code=1)
@@ -177,13 +191,39 @@ class LayoutIntakeTests(unittest.TestCase):
             ("axis", lambda r: axis(r).update(error_estimate_m=-1), "error_estimate_m"),
             ("ruler", lambda r: r["measurement"]["print_scale"]["x"]["measured"].update(resolution_m=-1),
              "resolution_m"),
-            ("seam", lambda r: seam(r)["edge_gap_m"]["measured"].update(resolution_m=-1), "resolution_m"),
+            ("seam", lambda r: seam(r)["edge_gap_m"]["measured"].update(resolution_m=-1), "left 接缝 1"),
             ("glass", lambda r: r["mirror_reference"].update(glass_thickness=2.), "glass_thickness"),
         ):
             with self.subTest(mistake=name):
                 doc = copy.deepcopy(record)
                 mutate(doc)
                 answer = self.command("check", self.save(name, doc), code=1)
+                self.assertIn(field, answer)
+                self.assertNotIn("通过", answer)
+
+    def test_instruments_and_displayed_fields_are_checked_before_reporting_success(self):
+        mirror = self.record["mirror_reference"]
+        mirror["uncertainty"] = {"translation_m": {"resolution_m": -1, "tool": "ruler"}}
+        self.assertIn("uncertainty.translation_m", self.register(self.save("raw", self.record), code=1))
+        self.assertFalse(self.registry.exists())
+        mirror["uncertainty"]["translation_m"]["resolution_m"] = .001
+        self.record["strip_relations"]["relative_tilt"].update(tool="level", resolution_rad=.002)
+        original = json.dumps(layout.build_layout(self.template, self.record))
+        for name, mutate, field in (
+            ("ruler", lambda r: r["mirror_reference"]["uncertainty"]["translation_m"].update(tool=False),
+             "uncertainty.translation_m"),
+            ("tilt", lambda r: r["strip_relations"]["relative_tilt"].update(error_estimate_rad=-1),
+             "error_estimate_rad"),
+            ("resolution", lambda r: r["strip_relations"]["relative_tilt"].update(resolution_rad=.1),
+             "resolution_rad"),
+            ("method", lambda r: r["mirror_reference"].update(method=[]), "method"),
+            ("operator", lambda r: r["installation"].update(operator={}), "operator"),
+            ("nominal", lambda r: r["template"]["nominal"].update(pitch_mm=300), "pitch_mm"),
+        ):
+            with self.subTest(field=field):
+                record = json.loads(original)
+                mutate(record)
+                answer = self.command("check", self.save(name, record), code=1)
                 self.assertIn(field, answer)
                 self.assertNotIn("通过", answer)
 

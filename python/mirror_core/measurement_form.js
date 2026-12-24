@@ -224,8 +224,11 @@ function measurementSheet(referenceText, schemaVersion) {
           const pitch=joint.has(id)?prev.y+y+joint.get(id):nominal-prev.nominal;
           center=prev.center+pitch;
           if (prev.y+y-pitch>2e-6) {
-            const key=[prev.id,id].map(tag=>sid+tag+'Y').find(k=>get(k)) ?? sid+'Y';
-            fail(key,side+' #'+prev.id+' 与 #'+id+' 黑边重叠。请核对纵向边长、检查线、接缝和毫米单位');
+            for (const tag of [prev.id,id]) {
+              const individual=sid+tag+'Y';
+              const key=get(individual)?individual:get(sid+'Y')?sid+'Y':'scaleY';
+              fail(key,side+' #'+prev.id+' 与 #'+id+' 黑边重叠。请核对纵向边长、检查线、接缝和毫米单位');
+            }
           }
         }
         boxes.push({id,center,nominal,x,y});

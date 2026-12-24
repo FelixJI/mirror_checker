@@ -263,6 +263,17 @@ return [{leftY:'300'},{left1Y:'100'},{leftY:'59.88'},{left3Y:'70',left4Y:'70',le
             self.assertEqual(result["issues"], [])
             layout.build_layout(self.bench, json.loads(result["json"]))
 
+    def test_overlap_links_to_each_reading_including_an_inherited_mean(self):
+        keys = run_sheet(self.page, """
+const v={...values,...payload.v};
+return [{left5Y:'30',left6Y:'100'},
+        {leftY:'100',left0Y:'29',left2Y:'29',left3Y:'29',left4Y:'29',left5Y:'29',left6Y:'29'},
+        {leftY:'',left6Y:'100'},{leftY:'300'}].map(p=>page.collect({...v,...p}).issues
+          .filter(i=>i.message.includes('重叠')).map(i=>i.key));
+""", v=filled_readings())
+        self.assertEqual(keys, [["left5Y", "left6Y"], ["left0Y", "leftY", "left2Y"],
+                                ["scaleY", "left6Y"], ["leftY"]])
+
     def test_coplanar_rectangles_must_be_separated_on_at_least_one_axis(self):
         v = dict(synthetic(), separation="2", offset="0", plane="checked_coplanar",
                  spacingTool="演练尺", spacingRes=".1", spacingErr=".1",

@@ -46,6 +46,32 @@ LOCK_WAIT_S = 10.0
 # ---------------------------------------------------------------------------
 
 
+def check_instrument(metadata: dict, where: str, unit: str = "m") -> None:
+    """量具信息可以缺省，已提供的分辨率和误差要带正确单位且为正。"""
+    if "tool" in metadata and not isinstance(metadata["tool"], str):
+        raise ContractError(f"{where}.tool 必须是字符串")
+    for key in (f"resolution_{unit}", f"error_estimate_{unit}"):
+        if key in metadata:
+            check_number(metadata[key], key, where, minimum=0)
+
+
+def check_mirror_reference(mirror: dict, where: str, *, require_method=False) -> None:
+    method = mirror.get("method")
+    if (require_method or "method" in mirror) and (not isinstance(method, str) or not method.strip()):
+        raise ContractError(f"{where}: mirror_reference.method 必须是非空字符串（说明参考关系如何得到）")
+    uncertainty = mirror.get("uncertainty", UNKNOWN)
+    if uncertainty == UNKNOWN:
+        return
+    path = f"{where}: mirror_reference.uncertainty"
+    if not isinstance(uncertainty, dict):
+        raise ContractError(f'{path} 必须是对象或 "unknown"')
+    # 仅核对有量具记录的分量，旧档和外部工具还可能保存独立的不确定度说明。
+    for key, unit in (("translation_m", "m"), ("rotation", "rad")):
+        reading = uncertainty.get(key)
+        if isinstance(reading, dict):
+            check_instrument(reading, f"{path}.{key}", unit)
+
+
 def parse_measurement_value(value: object, where: str, *, allow_unknown: bool = True) -> dict | str:
     """校验 ``{"measured": {"value", "tool", "resolution_m", "error_estimate_m"}}`` 或 ``"unknown"``。"""
     if value == UNKNOWN:
@@ -56,12 +82,7 @@ def parse_measurement_value(value: object, where: str, *, allow_unknown: bool = 
         raise ContractError(f'{where}: 必须是 {{"measured": {{"value": ...}}}} 或 "unknown"')
     m = value["measured"]
     check_number(m.get("value"), "measured.value", where)
-    for key in ("tool",):
-        if key in m and not isinstance(m[key], str):
-            raise ContractError(f"{where}: measured.{key} 必须是字符串")
-    for key in ("resolution_m", "error_estimate_m"):
-        if key in m:
-            check_number(m[key], f"measured.{key}", where, minimum=0)
+    check_instrument(m, f"{where}: measured")
     return {"measured": m}
 
 
@@ -178,9 +199,7 @@ def resolve_strip_poses(strips, template, relations, assumptions):
         if not isinstance(axis, list) or len(axis) != 3:
             raise ContractError("relative_tilt.axis 必须包含三个有限数值")
         axis = [check_number(v, "axis", "relative_tilt") for v in axis]
-        for key in ("resolution_rad", "error_estimate_rad"):
-            if key in tilt:
-                check_number(tilt[key], key, "relative_tilt", minimum=0)
+        check_instrument(tilt, "relative_tilt", "rad")
         expected_rotation = Transform.from_pose("L", "L", rotation_from_axis_angle(axis, angle), (0, 0, 0))
     coplanarity = relations.get("coplanarity", UNKNOWN)
     if coplanarity not in (UNKNOWN, "checked_coplanar", "not_coplanar"):
@@ -397,15 +416,12 @@ def build_layout(template: dict, measurement: dict) -> dict:
     T_M_L = Transform.from_mapping(mirror_in.get("T_M_L"), f"{where}: mirror_reference.T_M_L")
     if T_M_L.from_frame != "L" or T_M_L.to_frame != "M":
         raise ContractError(f"{where}: mirror_reference.T_M_L 的 from/to 必须是 L -> M")
-    method = mirror_in.get("method")
-    if not isinstance(method, str) or not method:
-        raise ContractError(f"{where}: mirror_reference.method 必须是非空字符串（说明参考关系如何得到）")
+    check_mirror_reference(mirror_in, where, require_method=True)
+    method = mirror_in["method"]
     glass = mirror_in.get("glass_thickness", UNKNOWN)
     if glass != UNKNOWN:
         check_number(_measured_number(glass, f"{where}: glass_thickness"), "glass_thickness", where, minimum=0)
     unc = mirror_in.get("uncertainty", UNKNOWN)
-    if unc != UNKNOWN and not isinstance(unc, dict):
-        raise ContractError(f"{where}: mirror_reference.uncertainty 必须是对象或 \"unknown\"")
 
     inst = measurement["installation"]
     if not isinstance(inst, dict) or not isinstance(inst.get("installed_utc"), str) or not isinstance(inst.get("operator"), str):
@@ -687,22 +703,34 @@ def _index_entry(doc: dict, file_name: str) -> dict:
     }
 
 
+def _record_filename(name) -> bool:
+    return (isinstance(name, str) and name.lower().endswith(".json") and "\0" not in name
+            and Path(name).name == name and Path(name) != Path(INDEX_NAME))
+
+
+def _index_row_valid(row) -> bool:
+    return (isinstance(row, dict) and row.keys() == _index_entry({}, "").keys()
+            and _record_filename(row["path"]) and isinstance(row["layout_id"], str)
+            and all(v is None or type(v) is (int if k == "template_version" else str) for k, v in row.items()))
+
+
 def rebuild_index(registry_dir: str | Path) -> dict:
     """由目录内的布局文件重建索引（索引只是派生缓存，记录文件才是事实来源）。"""
     registry_dir = Path(registry_dir)
     entries: list[dict] = []
     unreadable: list[str] = []
     for path in sorted(registry_dir.glob("*.json")):
-        if path.name == INDEX_NAME or path.name.endswith(".tmp"):
+        if path == registry_dir / INDEX_NAME:
             continue
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             doc = None
-        if not isinstance(doc, dict) or not isinstance(doc.get("layout_id"), str):
+        row = _index_entry(doc, path.name) if isinstance(doc, dict) else None
+        if not _index_row_valid(row):
             unreadable.append(path.name)
             continue
-        entries.append(_index_entry(doc, path.name))
+        entries.append(row)
     entries.sort(key=lambda e: (str(e["installed_utc"]), str(e["layout_id"])))
     index: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "layouts": entries}
     if unreadable:
@@ -718,18 +746,6 @@ def _check_registry_files(folder: Path, retry: bool) -> bytes | None:
     if not index.exists():
         return
 
-    def filename(name):
-        return (isinstance(name, str) and name.lower().endswith(".json") and name.lower() != INDEX_NAME
-                and not any(c in name for c in ("/", "\\", "\0")))
-
-    fields = _index_entry({}, "").keys()
-
-    def entry(row):
-        return (isinstance(row, dict) and row.keys() == fields and filename(row["path"])
-                and isinstance(row["layout_id"], str)
-                and all(v is None or type(v) is (int if k == "template_version" else str)
-                        for k, v in row.items()))
-
     try:
         original = index.read_bytes()
         prior = json.loads(original.decode("utf-8"))
@@ -742,9 +758,9 @@ def _check_registry_files(folder: Path, retry: bool) -> bytes | None:
         raise ContractError(f"{index}: 不能读取原索引（{exc}）") from exc
     if (not isinstance(prior, dict) or prior.get("schema_version") != SCHEMA_VERSION
             or prior.keys() - {"layouts", "schema_version", "unreadable"}
-            or not isinstance(prior.get("layouts"), list) or not all(map(entry, prior["layouts"]))
+            or not isinstance(prior.get("layouts"), list) or not all(map(_index_row_valid, prior["layouts"]))
             or not isinstance(prior.get("unreadable", []), list)
-            or not all(map(filename, prior.get("unreadable", [])))):
+            or not all(map(_record_filename, prior.get("unreadable", [])))):
         raise ContractError(f"{index}: 不能确认为布局索引，请保留原件并换用独立登记目录")
 
 
@@ -788,7 +804,7 @@ def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool,
 
 
 def _record_files(registry_dir: Path) -> set[str]:
-    return {p.name for p in registry_dir.glob("*.json") if p.name != INDEX_NAME and not p.name.endswith(".tmp")}
+    return {p.name for p in registry_dir.glob("*.json") if p != registry_dir / INDEX_NAME}
 
 
 def load_registry(registry_dir: str | Path, *, refresh: bool = False) -> dict:
@@ -826,7 +842,9 @@ def load_layout(path: str | Path) -> dict:
 __all__ = [
     "UNKNOWN",
     "build_layout",
+    "check_instrument",
     "check_layout_id",
+    "check_mirror_reference",
     "layout_id_for",
     "load_json_document",
     "load_layout",
