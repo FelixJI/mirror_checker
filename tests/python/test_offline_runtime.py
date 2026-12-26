@@ -119,20 +119,27 @@ class OfflineRuntimeTests(unittest.TestCase):
                     self.assertIn("完整", msg)
                     self.assertFalse(dest.exists())
 
-    def test_invalid_compressed_marker_reports_recovery(self):
+    def test_invalid_compressed_member_reports_recovery_before_any_output(self):
         broken = self.folder / "压缩错误.pyz"
         dest = self.folder / "损坏版本"
-        with ZipFile(self.kit) as kit:
-            marker = kit.getinfo("mirror_core/_offline.json")
-        data = bytearray(self.kit.read_bytes())
-        # 跳过 ZIP 本地文件头，将第一个 DEFLATE 块类型设为保留值。
-        data[marker.header_offset + 30 + len(marker.filename) + len(marker.extra)] |= 6
-        broken.write_bytes(data)
         src = self.folder / "损坏测试.zip"
         self.cli("station", "--case", "plane", "--output", src)
-        message = self.cli("solve", src, "--output", dest, exe=broken, code=1)
-        self.assertIn("完整的离线", message)
-        self.assertFalse(dest.exists())
+        with ZipFile(self.kit) as kit:
+            for part, args in (
+                ("mirror_core/_offline.json", ("solve", src, "--output")),
+                ("mirror_core/runtime.py", ("workbench", "--directory")),
+                ("mirror_cli/workbench.html", ("workbench", "--directory")),
+                ("mirror_core/measurement_form.js", ("template", "--output")),
+            ):
+                with self.subTest(part=part):
+                    member = kit.getinfo(part)
+                    data = bytearray(self.kit.read_bytes())
+                    # 跳过 ZIP 本地文件头，将第一个 DEFLATE 块类型设为保留值。
+                    data[member.header_offset + 30 + len(member.filename) + len(member.extra)] |= 6
+                    broken.write_bytes(data)
+                    message = self.cli(*args, dest, exe=broken, code=1)
+                    self.assertIn("完整的离线", message)
+                    self.assertFalse(dest.exists())
 
     def test_partial_or_unknown_kit_cannot_change_a_job(self):
         with ZipFile(self.kit) as original:
@@ -146,6 +153,7 @@ class OfflineRuntimeTests(unittest.TestCase):
         job = saved.submit(src.read_bytes())
         before = saved.list()
         for field, value in ((info, None), (info, b'{"format":"mirror_checker.offline/1","code_commit":"?"}'),
+                             ("mirror_core/runtime.py", None),
                              ("mirror_core/observation.py", None),
                              ("mirror_core/requirements-lock.txt", None)):
             with self.subTest(field=field, value=value):

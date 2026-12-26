@@ -17,15 +17,22 @@ import zipfile
 ROOT = Path(__file__).resolve().parent
 PACKAGES = ("python/mirror_cli/", "python/mirror_core/")
 LOCK = "python/requirements-lock.txt"
-ENTRY = b"""import sys
+ENTRY = """import sys
 
 if sys.version_info < (3, 11):
     raise SystemExit("Mirror Checker requires Python 3.11+")
 
-from mirror_cli.__main__ import main
+try:
+    from mirror_core.runtime import provenance
+
+    # 工作台页面和表单可能在打开任务库之前读取，所有命令共用启动检查。
+    provenance()
+    from mirror_cli.__main__ import main
+except Exception as exc:
+    raise SystemExit(f"离线程序启动或版本检查失败（{exc}）。请保留原任务目录，改用完整的离线 .pyz 启动包。") from None
 
 raise SystemExit(main(sys.argv[1:] or ["workbench"]))
-"""
+""".encode("utf-8")
 
 
 def _git(*args: str) -> bytes:
