@@ -1,9 +1,13 @@
 """用实际命令和独立的原始帧对照，验证标定记录、成对输出与只读复算。"""
 
+from functools import reduce
 import json
+import math
+from operator import add
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from mirror_core import calibration as cal
 from mirror_core.session import SessionPackage
@@ -187,6 +191,31 @@ class CalibrationReportTests(unittest.TestCase):
                 self.assertIn(key, self.check(status=1))
         self.report.write_bytes(b'{"format": "other",' + _dumps(original).lstrip()[1:])
         self.assertIn("format", self.check(status=1))
+
+    def test_gamma_replay_does_not_depend_on_interpreter_float_sum(self):
+        points = [{"level": x, "mean_y": round(16 + 220 * (x / 255) ** 2.2)}
+                  for x in (0, 32, 64, 96, 128, 160, 192, 224, 255)]
+        with patch.object(cal, "sum", lambda values: reduce(add, values, 0), create=True):
+            sequential = cal.fit_gamma(points)
+        with patch.object(cal, "sum", math.fsum, create=True):
+            self.assertEqual(cal.fit_gamma(points), sequential)
+
+    def test_legacy_translation_norm_replays_both_historical_sums_only(self):
+        package = SessionPackage.open(self.src)
+        kind = "screen_extrinsics"
+        doc = json.loads(geometry_bytes(kind))
+        doc["T_C_D"]["translation_m"] = [0.0128, 0.073, -0.003]
+        doc["center_distance_error_m"] = abs(0.07417438911106716 - 0.0742)
+        geometry = _dumps(doc)
+        index, files = cal.build_profile(package, measurement_doc(), {kind: geometry})
+        cal.write_profile_zip(self.archive, index, files)
+        summary = cal.geometry_summary(geometry)
+        for norm, status in ((0.07417438911106716, 0), (0.07417438911106718, 0), (0.07417, 1)):
+            summary["screen"]["translation_norm_m"] = norm
+            self.report.write_bytes(_dumps(dict(index=index, geometry={kind: summary}, source_session="old.zip",
+                                               session_id=package.session_id)))
+            with self.subTest(norm=norm):
+                self.check(status=status)
 
     def test_legacy_report_can_only_compare_fields_that_were_kept(self):
         package = SessionPackage.open(self.src)

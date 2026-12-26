@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
 import stat
@@ -218,6 +219,17 @@ def _legacy(document, index, contents, source_name):
         "session_id": document["session_id"], "source_session": source_name, "index": index,
         "geometry": {k: cal.geometry_summary(v) for k, v in _geometry(contents).items()},
     }
+    # 旧版以 sqrt(sum(x²)) 写入平移模。仅重现旧解释器的两种累加结果，
+    # 原始三轴向量、实测距离、误差及其余报告字段仍须完全一致。
+    screen = expected["geometry"].get("screen_extrinsics", {}).get("screen")
+    if screen and screen["translation_norm_m"] is not None:
+        try:
+            declared = document["geometry"]["screen_extrinsics"]["screen"]["translation_norm_m"]
+            x, y, z = (float(t) ** 2 for t in screen["T_C_D"]["translation_m"])
+            if type(declared) is float and declared in (math.sqrt(x + y + z), math.sqrt(math.fsum((x, y, z)))):
+                screen["translation_norm_m"] = declared
+        except (KeyError, TypeError, OverflowError):
+            pass  # 缺项、格式错误或溢出不参与旧版兼容，交给下方逐字段检查。
     _compare(document, expected, "旧版报告")
     return ["旧版报告仅对上会话编号、索引和几何摘要。无法核实 ROI、灰阶及时序结果，未重读原帧。",
             "请保留旧件，用原始会话和测量记录生成新的一对文件。"]

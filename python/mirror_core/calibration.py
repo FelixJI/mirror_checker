@@ -282,8 +282,9 @@ def fit_gamma(points: list[dict]) -> dict:
     while gamma <= 3.0 + 1e-9:
         xs = [x**gamma for x in xs_level]
         mx, my = fmean(xs), fmean(ys)
-        sxx = sum((x - mx) ** 2 for x in xs)
-        sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+        # 不依赖不同 Python 版本内置 sum 的浮点累加顺序。
+        sxx = math.fsum((x - mx) ** 2 for x in xs)
+        sxy = math.fsum((x - mx) * (y - my) for x, y in zip(xs, ys))
         b = sxy / sxx if sxx else 0.0
         a = my - b * mx
         rms = fmean((y - (a + b * x)) ** 2 for x, y in zip(xs, ys)) ** 0.5
@@ -1135,7 +1136,7 @@ def geometry_summary(data: bytes) -> dict:
         summary["screen"] = {
             "T_C_D": doc.get("T_C_D"),
             "rotation_uncertainty_convention": doc.get("rotation_uncertainty_convention"),
-            "translation_norm_m": math.sqrt(sum(float(x) ** 2 for x in translation)) if isinstance(translation, list) and len(translation) == 3 and all(isinstance(x, (int, float)) for x in translation) else None,
+            "translation_norm_m": math.hypot(*translation) if isinstance(translation, list) and len(translation) == 3 and all(isinstance(x, (int, float)) for x in translation) else None,
             "screen_axes": doc.get("screen_axes"),
             "width_m": numeric(doc.get("width_m")),
             "height_m": numeric(doc.get("height_m")),
