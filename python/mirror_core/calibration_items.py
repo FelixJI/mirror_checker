@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .calibration_evidence import GEOMETRY_FILES, check_evidence, is_analysis_item
 from .contracts import ContractError, check_enum, json_object
+from .geometry_evidence import check_geometry_evidence
 
 INDEX_NAME = "index.json"
 ITEM_STATUSES = ("synthetic", "preliminary", "validated")
@@ -59,6 +60,12 @@ def inspect_items(index: dict, entries: dict[str, bytes], where: str) -> tuple[d
         if is_analysis_item(kind, status, body, path):
             analysis[kind] = path, body
         elif kind in GEOMETRY_FILES:
+            try:
+                check_geometry_evidence(kind, body, path)
+            except ContractError as exc:
+                raise ContractError(
+                    f"{exc}。请保留原档，核对原始观测与独立测距，重新解算后另存。传输不全时请先重传原档。"
+                ) from exc
             geometry[kind] = path, body
     extra = sorted(set(entries) - listed - {INDEX_NAME})
     if extra:

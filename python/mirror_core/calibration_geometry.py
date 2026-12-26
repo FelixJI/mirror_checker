@@ -11,6 +11,7 @@ import tempfile
 from .transforms import Transform
 
 
+MIN_OBSERVABILITY_RATIO = 1e-6
 _CAMERA_PARAMETER_UNITS = {
     "fx": "px", "fy": "px", "cx": "px", "cy": "px", "skew": "px",
     "k1": "1", "k2": "1", "p1": "1", "p2": "1", "k3": "1",
@@ -192,7 +193,7 @@ def _camera(board, views, size, limit):
         raise ValueError("拟合标定板姿态缺少相互倾斜的视角")
     singular = np.linalg.svd(np.vstack(columns), compute_uv=False)
     ratio = float(singular[-1] / singular[0]) if singular[0] > 0 else 0
-    if ratio < 1e-6:
+    if ratio < MIN_OBSERVABILITY_RATIO:
         raise ValueError("标定板视角或覆盖退化，内参与畸变不可辨识")
     return K, distortion, reports, ratio
 

@@ -66,7 +66,10 @@ fun checkCalibrationItems(
             }
         }
 
-        if (kind in geometryKinds) geometry[kind] = Analysis(path, body)
+        if (kind in geometryKinds) {
+            checkGeometryEvidence(kind, body, path)
+            geometry[kind] = Analysis(path, body)
+        }
         var generated = body.optObject("source")?.get("generator") == generator
         for ((field, expectedKind) in analysisFields) {
             if (field !in body) continue
@@ -117,11 +120,7 @@ private fun Analysis.checkImageSize(geometry: Collection<Analysis>) {
     var previous: Pair<Int, Int>? = null
     for ((file, doc) in geometry) {
         if ("image_size_px" !in doc) continue
-        val size = doc.requireArray("image_size_px", file)
-        fun dimension(i: Int): Int = (size[i] as? JsonPrimitive)?.takeUnless { it.isString }?.content
-            ?.toIntOrNull()?.takeIf { it > 0 } ?: throw ContractException("$file: image_size_px[$i] 必须为正整数")
-        if (size.size != 2) throw ContractException("$file: image_size_px 必须包含宽和高")
-        val current = dimension(0) to dimension(1)
+        val current = doc.geometryImageSize(file)
         if (previous != null && previous != current) throw ContractException("$file: image_size_px 与另一几何条目不符")
         if (roi.requireInt("x1", "$path.roi") > current.first || roi.requireInt("y1", "$path.roi") > current.second) {
             throw ContractException("$path.roi 超出 $file 声明的 image_size_px")
