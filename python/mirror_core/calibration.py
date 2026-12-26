@@ -355,7 +355,7 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
     by_level: dict[int, list[dict]] = {}
     rois: list[dict] = []
     solid_frames = []
-    with zipfile.ZipFile(package.path) as zf:
+    with package.frame_reader() as read_frame:
         for attempt in package.attempts:
             base_dir = attempt["_path"].rsplit("/", 1)[0]
             for frame in attempt["frames"]:
@@ -365,7 +365,7 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
                 solid_frames.append((attempt["_path"], frame))
                 roi = resolve_roi(roi_spec, frame["width_px"], frame["height_px"])
                 rois.append(roi)
-                stats = roi_stats(zf.read(f"{base_dir}/{frame['file']}"), frame["width_px"], roi)
+                stats = roi_stats(read_frame(f"{base_dir}/{frame['file']}"), frame["width_px"], roi)
                 by_level.setdefault(level, []).append(
                     {
                         "attempt": f"{attempt['_patch_id']}/{attempt['attempt_id']}",

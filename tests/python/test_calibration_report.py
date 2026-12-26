@@ -1,6 +1,8 @@
 """用实际命令和独立的原始帧对照，验证标定记录、成对输出与只读复算。"""
 
+from contextlib import redirect_stderr, redirect_stdout
 from functools import reduce
+import io
 import json
 import math
 from operator import add
@@ -13,7 +15,7 @@ from mirror_core import calibration as cal
 from mirror_core.session import SessionPackage
 
 from .test_calibration_profile import (
-    BASE_DIR, _dumps, _rewrite_full, _write, geometry_bytes, measurement_doc, run_cli,
+    BASE_DIR, _dumps, _rewrite_full, _write, geometry_bytes, gray_session, measurement_doc, run_cli,
 )
 from .util import fixture_bytes, read_entries
 
@@ -82,6 +84,40 @@ class CalibrationReportTests(unittest.TestCase):
         self.measured.write_bytes(_dumps(reading))
         self.assertIn("roi", self.check(replay=True, status=1).lower())
         self.assertEqual((self.archive.read_bytes(), self.report.read_bytes()), original)
+
+    def test_replaced_source_after_validation_never_mixes_manifest_and_frames(self):
+        from mirror_cli.__main__ import main
+
+        original = gray_session((0, 128, 255))
+        field = BASE_DIR + "/frames/0000.bin"
+        replaced = _rewrite_full(original, {field: bytes([42]) * len(read_entries(original)[field])})
+        SessionPackage.open(_write(replaced, self.root / "另一批.zip"))
+        analyze = cal.analyze_gray_response
+
+        def swap(package, roi):
+            self.src.write_bytes(replaced)
+            return analyze(package, roi)
+
+        for replay in (False, True):
+            self.src.write_bytes(original)
+            if replay:
+                self.create()
+                saved = (self.archive.read_bytes(), self.report.read_bytes())
+                args = ["check-calibration", self.archive, "--session", self.src]
+            else:
+                args = ["calibrate", self.src, "--output", self.archive]
+            args.extend(["--report", self.report, "--measurement", self.measured])
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(cal, "analyze_gray_response", swap), redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(main(list(map(str, args))), 1)
+            self.assertIn("0000.bin", err.getvalue())
+            self.assertIn("重试", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            if replay:
+                self.assertEqual((self.archive.read_bytes(), self.report.read_bytes()), saved)
+            else:
+                self.assertFalse(self.archive.exists())
+                self.assertFalse(self.report.exists())
 
     def test_replay_identifies_changed_pixel_even_outside_roi(self):
         self.create()
