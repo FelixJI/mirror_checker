@@ -52,11 +52,15 @@ class OfflineBuilderTests(unittest.TestCase):
                 "format": "mirror_checker.offline/1", "code_commit": commit,
                 "members": sorted(expected - {"mirror_core/_offline.json"}),
             })
-            for name in ("requirements-lock.txt", "mirror_cli/workbench.html", "mirror_core/jobs.py"):
+            for name, target in (
+                ("offline_main.py", "__main__.py"),
+                ("requirements-lock.txt", "mirror_core/requirements-lock.txt"),
+                ("mirror_cli/workbench.html", "mirror_cli/workbench.html"),
+                ("mirror_core/jobs.py", "mirror_core/jobs.py"),
+            ):
                 data = subprocess.check_output(
                     ["git", "cat-file", "--filters", f"{commit}:python/{name}"], cwd=ROOT,
                 )
-                target = "mirror_core/requirements-lock.txt" if name == "requirements-lock.txt" else name
                 self.assertEqual(archive.read(target), data)
 
         moved = self.directory / "离线 电脑" / "运行.pyz"
