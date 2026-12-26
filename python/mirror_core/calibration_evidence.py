@@ -12,9 +12,8 @@ import sys
 
 from .calibration_readings import center_half_bounds, check_readings
 from .contracts import ContractError, check_number, check_positive_int
+from .geometry_evidence import KIND_CAMERA_INTRINSICS, KIND_SCREEN_EXTRINSICS
 
-KIND_CAMERA_INTRINSICS = "camera_intrinsics"
-KIND_SCREEN_EXTRINSICS = "screen_extrinsics"
 GEOMETRY_FILES = {KIND_CAMERA_INTRINSICS: "camera_intrinsics.json", KIND_SCREEN_EXTRINSICS: "screen_extrinsics.json"}
 ANALYZED_FILES = {
     "screen_mapping": "screen_mapping.json",
