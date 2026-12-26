@@ -66,6 +66,15 @@ class CalibrationReportTests(unittest.TestCase):
         self.assertNotIn("未重读", text)
         self.assertNotIn("未重做拟合", text)
 
+    def test_gamma_replay_distinguishes_refit_from_readback(self):
+        self.src.write_bytes(gray_session((0, 32, 64, 96, 128, 160, 192, 224, 255)))
+        self.create()
+        self.assertIn("未搜索最优 γ", self.check())
+        replayed = self.check(replay=True)
+        self.assertIn("重新搜索 γ", replayed)
+        self.assertNotIn("未搜索最优 γ", replayed)
+        self.assertIn("独立留出帧", replayed)
+
     def test_moved_archive_and_measurement_without_explicit_time(self):
         reading = measurement_doc(roi_px={"x0": 8, "y0": 8, "x1": 32, "y1": 24})
         reading.pop("created_utc", None)

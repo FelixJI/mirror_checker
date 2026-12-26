@@ -1329,7 +1329,7 @@ def _fmt(value: Any, spec: str = ".4g") -> str:
     return "未知" if value is None else format(value, spec)
 
 
-def _item_lines(item: dict, data: bytes) -> list[str]:
+def _item_lines(item: dict, data: bytes, *, replayed: bool) -> list[str]:
     kind = item["kind"]
     doc = json_object(data, item["file"])
     if kind == "gray_response" and "roi" in doc and "distinct_levels" in doc:
@@ -1339,7 +1339,11 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
         ends = f"黑 {black:.1f} / 白 {white:.1f} Y" if black is not None and white is not None else "黑/白端点缺失"
         roi = doc["roi"]
         if g is not None:
-            guidance = "已按档中 γ 和灰阶均值核对系数及同批残差，未搜索最优 γ。请用独立留出帧验证，勿据此判定定量精度。"
+            guidance = (
+                "已用指定会话的灰阶均值重新搜索 γ，复算系数及同批残差。"
+                if replayed else "回读时按档中 γ 和灰阶均值核对系数及同批残差，未搜索最优 γ。"
+            )
+            guidance += "请用独立留出帧验证，勿据此判定定量精度。"
         elif doc["distinct_levels"] < MIN_GAMMA_LEVELS or black is None or white is None:
             guidance = (f"若要拟合 γ，先找回含黑、白且至少 {MIN_GAMMA_LEVELS} 级的记录。"
                         "缺少此类帧时用 H05 标定配方采集，仅检查数据包无需重采。")
@@ -1463,7 +1467,7 @@ def summarize(profile: dict, *, replayed: bool = False) -> list[str]:
             lines.append(f"{item['kind']}: 旧版或外部记录，无 PR-06 分析字段组合可供核对，仅列登记状态。")
             continue
         try:
-            lines.extend(_item_lines(item, entries[item["file"]]))
+            lines.extend(_item_lines(item, entries[item["file"]], replayed=replayed))
         except ContractError:
             raise
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
