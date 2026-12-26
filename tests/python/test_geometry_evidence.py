@@ -50,6 +50,8 @@ class GeometryEvidenceTests(TempCase):
         path = self.build(fixture_bytes(), geometry={CAMERA: _dumps(camera), SCREEN: _dumps(screen)})
         files = read_entries(path.read_bytes())
         checked = self.reopen(files)
+        camera["observability_ratio"] = 1e-6
+        self.reopen({**files, CAMERA + ".json": _dumps(camera)})
         summary = cal.geometry_summary(checked["entries"][SCREEN + ".json"])
         self.assertEqual(summary["screen"]["translation_norm_m"], 13/128)
         self.assertEqual(summary["views"]["max_rms_px_holdout"], 0.05)
@@ -121,6 +123,7 @@ class GeometryEvidenceTests(TempCase):
             (CAMERA, "distortion_order.0", "fx", "distortion_order"),
             (SCREEN, "screen_axes", "origin at top left; x left, y down, z away from viewer", "screen_axes"),
             (CAMERA, "observability_ratio", 1.01, "observability_ratio"),
+            (CAMERA, "observability_ratio", 1e-9, "observability_ratio"),
             (CAMERA, "parameter_uncertainty", {}, "parameter_uncertainty"),
             (SCREEN, "T_C_D.from_frame", "C", "from_frame"),
             (SCREEN, "T_C_D.rotation.0.0", 1, "行列式"),

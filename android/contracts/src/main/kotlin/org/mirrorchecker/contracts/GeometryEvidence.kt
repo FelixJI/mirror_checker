@@ -186,8 +186,8 @@ private fun checkIntrinsics(doc: JsonObject, size: Pair<Int, Int>, where: String
         }
     }
     doc.label("board_source", where)
-    if (doc.positive("observability_ratio", where) > 1) {
-        throw ContractException("$where: observability_ratio 不能超过 1")
+    if (doc.requireNumber("observability_ratio", where) !in 1e-6..1.0) {
+        throw ContractException("$where: observability_ratio 必须在 1e-6 至 1 之间")
     }
 }
 

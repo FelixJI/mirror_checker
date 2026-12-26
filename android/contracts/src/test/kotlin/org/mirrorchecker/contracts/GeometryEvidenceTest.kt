@@ -157,6 +157,9 @@ class GeometryEvidenceTest {
         camera.with("distortion_order", """["fx","k2","p1","p2","k3"]""").rejected("distortion_order")
         screen.with("screen_axes", """"origin at top left; x left, y down, z away from viewer"""").rejected("screen_axes")
         camera.with("observability_ratio", "0").rejected("observability_ratio")
+        camera.with("observability_ratio", "1e-9").rejected("observability_ratio")
+        assertTrue(camera.with("observability_ratio", "1e-6").check())
+        assertTrue(camera.with("observability_ratio", "1").check())
         camera.with("observability_ratio", "1.01").rejected("observability_ratio")
     }
 

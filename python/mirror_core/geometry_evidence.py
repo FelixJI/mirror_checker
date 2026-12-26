@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .calibration_geometry import MIN_OBSERVABILITY_RATIO, read_parameter_uncertainty
 from .contracts import ContractError, check_number
 from .transforms import Transform
 
@@ -143,8 +144,9 @@ def _validate_camera_intrinsics(doc: dict, where: str, size: list[int], limit: f
         if name in by_name and by_name[name] != 0:
             raise ContractError(f"{where}: fixed_zero 声明 {name}=0，但系数为 {by_name[name]}")
     _text(doc.get("board_source"), where, "board_source")
-    if _number(doc.get("observability_ratio"), where, "observability_ratio", positive=True) > 1:
-        raise ContractError(f"{where}: observability_ratio 不能超过 1")
+    ratio = _number(doc.get("observability_ratio"), where, "observability_ratio")
+    if not MIN_OBSERVABILITY_RATIO <= ratio <= 1:
+        raise ContractError(f"{where}: observability_ratio={ratio} 必须在 {MIN_OBSERVABILITY_RATIO} 至 1 之间")
     _split_views(doc.get("views"), limit, where, plane_required=False)
 
 
@@ -205,8 +207,6 @@ def _validate_screen_extrinsics(doc: dict, where: str, limit: float, measurement
 
 def _geometry_uncertainty(doc: dict, where: str) -> dict | None:
     """旧几何条目可缺少整项；新版逐参数记录复用解算器的单位与证据契约。"""
-    from .calibration_geometry import read_parameter_uncertainty
-
     try:
         return read_parameter_uncertainty(doc)
     except ValueError as exc:
