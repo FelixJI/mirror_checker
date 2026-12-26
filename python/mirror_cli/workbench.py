@@ -1,11 +1,13 @@
 """仅绑定环回地址。页面和命令行使用同一归档与回放路径。"""
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.resources import files
 import json
-from pathlib import Path
 import re
 from urllib.parse import urlsplit, parse_qs
+import zipfile
 
+from mirror_core.contracts import ContractError
 from mirror_core.jobs import Jobs, LIMIT, example, inspect_input, report_zip
 from mirror_core.optics.cases import CASES
 
@@ -39,7 +41,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         jobs = self.server.jobs
         if self.path == "/":
-            return self._reply(Path(__file__).with_name("workbench.html").read_bytes(), "text/html; charset=utf-8")
+            return self._reply(self.server.page, "text/html; charset=utf-8")
         if self.path == "/jobs":
             return self._reply(jobs.list(summaries=True))
         if self.path.startswith("/compare/"):
@@ -112,6 +114,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Workbench(HTTPServer):
+    def __init__(self, *args, **kwargs):
+        try:
+            self.page = files("mirror_cli").joinpath("workbench.html").read_bytes()
+            if not self.page.strip():
+                raise ValueError("工作台页面为空")
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+            raise ContractError("缺少工作台页面，请使用完整的离线包或重新取得仓库文件。") from exc
+        super().__init__(*args, **kwargs)
+
     def get_request(self):
         sock, addr = super().get_request()
         sock.settimeout(30)
@@ -125,6 +136,7 @@ def serve(port, directory):
         for job_id in server.jobs.recover():
             worker.submit(server.jobs.process, job_id)
         print(f"镜面工作台 http://127.0.0.1:{server.server_port}/", flush=True)
+        print(f"程序提交 {server.jobs.commit}，任务保存在 {server.jobs.directory.resolve()}。按 Ctrl+C 停止。", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

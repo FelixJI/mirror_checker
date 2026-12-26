@@ -29,6 +29,11 @@ PYTHONPATH=python python -m unittest discover -s tests -p "test_*.py" -t .
 
 或 `pip install -e .`（`pyproject.toml` 已把 `python/` 映射为包目录）。
 
+要在没有 Git 的电脑上使用工作台与 `solve`，请按[离线启动说明](workbench.md)在准备电脑上
+用 `python build_offline.py --output mirror-checker.pyz` 从已提交版本构建。
+普通 wheel 与直接复制的源码没有任务所需的已知提交和运行依赖锁。离线启动包沿用既有任务记录，
+可选的几何标定环境仍需另行准备。
+
 ## Android / Kotlin
 
 | 项 | 版本 | 锁定位置 |
