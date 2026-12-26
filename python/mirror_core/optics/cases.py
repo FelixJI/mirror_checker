@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -345,27 +346,62 @@ def replay_document(run: CaseRun) -> dict:
     }
 
 
-def export_case(run: CaseRun, output_dir: Path) -> list[Path]:
-    """把案例的四个 JSON 文档写入输出目录(确定性字节)。
+def _publish_case(output_dir: Path, files: dict[Path, bytes]) -> None:
+    """只复用整套相同的普通文件，缺件或冲突时保留现场。"""
+    recovery = "请保留原结果，改用新目录导出。"
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        folder = output_dir.lstat()
+        if not stat.S_ISDIR(folder.st_mode) or getattr(folder, "st_reparse_tag", 0):
+            raise ContractError(f"{output_dir}: 输出目录是链接。{recovery}")
 
-    目录不存在则创建;已存在时覆盖同名文件。
-    """
+        matched = 0
+        for path, data in files.items():
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ContractError(f"{path}: 输出文件是链接或非普通文件。{recovery}")
+            with path.open("rb") as stream:
+                if stream.read(len(data) + 1) != data:
+                    raise ContractError(f"{path}: 已有内容与本次导出不同。{recovery}")
+            matched += 1
+
+        if matched:
+            if matched != len(files):
+                raise ContractError(f"{output_dir}: 已有合成结果不完整。{recovery}")
+            return
+
+        # 各进程按同一顺序排他创建，只有抢先创建 case.json 的进程能继续。
+        for path, data in files.items():
+            with path.open("xb") as stream:
+                stream.write(data)
+    except OSError as exc:
+        raise ContractError(f"{output_dir}: 无法检查或写入合成结果（{exc}）。{recovery}") from exc
+
+
+def export_case(
+    run: CaseRun, output_dir: Path, *, protect_existing: bool = False
+) -> list[Path]:
+    """导出四份确定性 JSON。默认覆盖同名文件，CLI 启用整套保护。"""
     output_dir = Path(output_dir)
-    if output_dir.exists() and not output_dir.is_dir():
-        raise ContractError(f"输出路径已存在且不是目录:{output_dir}")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    documents = {
-        "case.json": case_document(run),
-        "forward.json": forward_document(run),
-        "replay.json": replay_document(run),
-        "verify.json": verify_case(run),
+    if not protect_existing:
+        if output_dir.exists() and not output_dir.is_dir():
+            raise ContractError(f"输出路径已存在且不是目录:{output_dir}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+    files = {
+        output_dir / "case.json": _json_bytes(case_document(run)),
+        output_dir / "forward.json": _json_bytes(forward_document(run)),
+        output_dir / "replay.json": _json_bytes(replay_document(run)),
+        output_dir / "verify.json": _json_bytes(verify_case(run)),
     }
-    written: list[Path] = []
-    for filename in ("case.json", "forward.json", "replay.json", "verify.json"):
-        path = output_dir / filename
-        path.write_bytes(_json_bytes(documents[filename]))
-        written.append(path)
-    return written
+    if protect_existing:
+        _publish_case(output_dir, files)
+    else:
+        for path, data in files.items():
+            path.write_bytes(data)
+    return list(files)
 
 
 def run_case(name: str) -> CaseRun:

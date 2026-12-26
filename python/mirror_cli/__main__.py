@@ -259,7 +259,7 @@ def _cmd_make_sample(args: argparse.Namespace) -> int:
 
 def _cmd_simulate(args: argparse.Namespace) -> int:
     run = optics_cases.run_case(args.case)
-    written = optics_cases.export_case(run, Path(args.output))
+    written = optics_cases.export_case(run, Path(args.output), protect_existing=True)
     verify = optics_cases.verify_case(run)
     print(f"合成案例已执行并导出: {args.case}")
     print(f"  输出目录: {args.output}")
