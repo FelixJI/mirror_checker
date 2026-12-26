@@ -168,14 +168,17 @@ private fun checkIntrinsics(doc: JsonObject, size: Pair<Int, Int>, where: String
         throw ContractException("$where: distortion_model 必须为 brown_conrady")
     }
     val order = doc.names("distortion_order", where)
-    if (order.isEmpty() || order.toSet().size != order.size) {
-        throw ContractException("$where: distortion_order 必须非空且系数名不重复")
+    if (order != listOf("k1", "k2", "p1", "p2", "k3")) {
+        throw ContractException("$where: distortion_order 应为 k1, k2, p1, p2, k3")
     }
     val coefficients = doc.requireArray("distortion_coefficients", where)
     if (coefficients.size != order.size) {
         throw ContractException("$where: distortion_coefficients 与 distortion_order 必须一一对应")
     }
-    val fixed = doc.names("fixed_zero", where).toSet()
+    val fixed = doc.names("fixed_zero", where)
+    if (fixed.size != 2 || fixed.toSet() != setOf("k3", "skew")) {
+        throw ContractException("$where: fixed_zero 必须声明 k3 和 skew")
+    }
     for ((i, name) in order.withIndex()) {
         val value = coefficients[i].number("$where: distortion_coefficients[$i]")
         if (name in fixed && value != 0.0) {
@@ -206,7 +209,9 @@ private fun checkExtrinsics(doc: JsonObject, where: String) {
         throw ContractException("$where: T_C_D 必须 from_frame=D、to_frame=C")
     }
     checkRotation(transform.rotation, "$where: T_C_D.rotation")
-    doc.label("screen_axes", where)
+    if (doc.label("screen_axes", where) != "center; x right, y up, z toward viewer") {
+        throw ContractException("$where: screen_axes 必须以屏幕中心为原点，x 向右、y 向上、z 朝观察者")
+    }
     doc.positive("width_m", where)
     doc.positive("height_m", where)
     doc.label("display_measurement_source", where)

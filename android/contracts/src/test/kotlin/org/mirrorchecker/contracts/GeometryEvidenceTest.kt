@@ -153,6 +153,9 @@ class GeometryEvidenceTest {
         camera.with("distortion_coefficients", "[0]").rejected("distortion_coefficients")
         camera.with("distortion_coefficients", "[0,0,0,0,0.01]").rejected("fixed_zero")
         camera.with("fixed_zero", "[false]").rejected("fixed_zero")
+        camera.with("fixed_zero", """["k3","skew","fx"]""").rejected("fixed_zero")
+        camera.with("distortion_order", """["fx","k2","p1","p2","k3"]""").rejected("distortion_order")
+        screen.with("screen_axes", """"origin at top left; x left, y down, z away from viewer"""").rejected("screen_axes")
         camera.with("observability_ratio", "0").rejected("observability_ratio")
         camera.with("observability_ratio", "1.01").rejected("observability_ratio")
     }

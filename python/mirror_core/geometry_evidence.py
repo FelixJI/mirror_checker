@@ -129,20 +129,17 @@ def _validate_camera_intrinsics(doc: dict, where: str, size: list[int], limit: f
     if doc.get("distortion_model") != "brown_conrady":
         raise ContractError(f"{where}: distortion_model={doc.get('distortion_model')!r} 不被支持（只接受 brown_conrady）")
     order = doc.get("distortion_order")
-    if (not isinstance(order, list) or not order
-            or any(not isinstance(n, str) or not n.strip() for n in order)
-            or len(set(order)) != len(order)):
-        raise ContractError(f"{where}: distortion_order 必须是非空、不重复的系数名数组，实际为 {order!r}")
+    if order != ["k1", "k2", "p1", "p2", "k3"]:
+        raise ContractError(f"{where}: distortion_order 应为 k1, k2, p1, p2, k3，实际为 {order!r}")
     raw = doc.get("distortion_coefficients")
     if not isinstance(raw, list) or len(raw) != len(order):
         raise ContractError(f"{where}: distortion_coefficients 必须与 distortion_order 一一对应（{len(order)} 项），实际为 {raw!r}")
     coefficients = [_number(c, where, f"distortion_coefficients[{i}]") for i, c in enumerate(raw)]
     fixed = doc.get("fixed_zero")
-    if not isinstance(fixed, list):
-        raise ContractError(f"{where}: fixed_zero 必须是数组，实际为 {fixed!r}")
+    if fixed not in (["k3", "skew"], ["skew", "k3"]):
+        raise ContractError(f"{where}: fixed_zero 必须声明 k3 和 skew，实际为 {fixed!r}")
     by_name = dict(zip(order, coefficients))
-    for i, name in enumerate(fixed):
-        _text(name, where, f"fixed_zero[{i}]")
+    for name in fixed:
         if name in by_name and by_name[name] != 0:
             raise ContractError(f"{where}: fixed_zero 声明 {name}=0，但系数为 {by_name[name]}")
     _text(doc.get("board_source"), where, "board_source")
@@ -172,7 +169,8 @@ def _validate_screen_extrinsics(doc: dict, where: str, limit: float, measurement
     )
     if abs(det - 1.0) > _ORTHONORMAL_TOL:
         raise ContractError(f"{where}: T_C_D.rotation 行列式 {det:.6f} ≠ +1（不是右手旋转）")
-    _text(doc.get("screen_axes"), where, "screen_axes")
+    if doc.get("screen_axes") != "center; x right, y up, z toward viewer":
+        raise ContractError(f"{where}: screen_axes 必须以屏幕中心为原点，x 向右、y 向上、z 朝观察者")
     for axis in ("width_m", "height_m"):
         value = _number(doc.get(axis), where, axis, positive=True)
         if measurement is None:
