@@ -1414,7 +1414,7 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
     return [f"{kind}: 非 PC 分析条目（status={doc.get('status')}），无 PR-06 分析字段"]
 
 
-def summarize(profile: dict) -> list[str]:
+def summarize(profile: dict, *, replayed: bool = False) -> list[str]:
     """生成供 CLI 打印的中文摘要行。"""
     index = profile["index"]
     entries = profile["entries"]
@@ -1432,8 +1432,13 @@ def summarize(profile: dict) -> list[str]:
     if "missing_kinds" not in conditions:
         lines.append("缺项: 索引未声明 missing_kinds（1.0 旧版索引）")
     if origin:
-        lines.append(f"三项分析来自会话 {origin['session_id']}，记录人 {origin['operator']}。只核对档内记录，未重读源帧。")
-        lines.append("已按档内逐帧记录核对灰阶均值与时序。未重做拟合，未验证时钟或屏幕稳定性。")
+        lines.append(f"三项分析来自会话 {origin['session_id']}，记录人 {origin['operator']}。")
+        if replayed:
+            lines.append("本次已重新读取指定的会话帧。复算不能验证物理时钟或屏幕稳定性。")
+        else:
+            lines.append("只核对档内记录，未重读源帧。已按档内逐帧记录核对灰阶均值与时序。未重做拟合，未验证时钟或屏幕稳定性。")
+            if "replay" in conditions:
+                lines.append("要核对成对记录，请用 check-calibration 加 --report 并指定随附的报告。")
     else:
         lines.append("未识别本版三项分析，来源未核对。使用前请找回原会话与测量记录。")
     lines.append("按已登记的五类条目核对，缺项: " + (", ".join(missing) + "（不能用于定量采集）" if missing else "无"))
