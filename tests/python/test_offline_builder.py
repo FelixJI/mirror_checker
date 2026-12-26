@@ -50,6 +50,7 @@ class OfflineBuilderTests(unittest.TestCase):
             self.assertCountEqual(archive.namelist(), expected)
             self.assertEqual(json.loads(archive.read("mirror_core/_offline.json")), {
                 "format": "mirror_checker.offline/1", "code_commit": commit,
+                "members": sorted(expected - {"mirror_core/_offline.json"}),
             })
             for name in ("requirements-lock.txt", "mirror_cli/workbench.html", "mirror_core/jobs.py"):
                 data = subprocess.check_output(

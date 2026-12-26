@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import zipfile
+import zlib
 from zipimport import zipimporter
 
 from .contracts import ContractError
@@ -33,13 +34,19 @@ def _offline(path: Path) -> tuple[str, bytes]:
             if names.count(marker) != 1 or names.count(lock) != 1:
                 raise ValueError("版本记录或运行依赖锁缺失或重复")
             data = json.loads(kit.read(marker))
+            if (not isinstance(data, dict) or len(set(names)) != len(names)
+                    or data.get("members") != sorted(set(names) - {marker})):
+                raise ValueError("离线程序文件清单不符")
+            # 求解模块按需导入，须在认领已有任务之前确认各成员可解压。
+            if damaged := kit.testzip():
+                raise ValueError(f"离线程序文件损坏：{damaged}")
             content = kit.read(lock)
-        if (not isinstance(data, dict) or data.get("format") != "mirror_checker.offline/1"
+        if (data.get("format") != "mirror_checker.offline/1"
                 or not isinstance(data.get("code_commit"), str) or not _COMMIT.fullmatch(data["code_commit"])
                 or not content.strip()):
             raise ValueError("程序提交、格式或运行依赖锁无效")
         return data["code_commit"], content
-    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error, RuntimeError) as exc:
         raise ContractError(f"离线程序无法核对版本（{exc}）。{_RECOVER}") from exc
 
 

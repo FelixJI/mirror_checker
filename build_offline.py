@@ -76,6 +76,7 @@ def _snapshot() -> tuple[str, dict[str, bytes]]:
     files["__main__.py"] = ENTRY
     files["mirror_core/_offline.json"] = json.dumps({
         "format": "mirror_checker.offline/1", "code_commit": commit,
+        "members": sorted(files),
     }).encode("utf-8")
     return commit, files
 
