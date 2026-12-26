@@ -76,7 +76,7 @@ class CalibrationProfileStore(root: File) {
                                 profiles.add(profile)
                             }
                         } catch (error: Exception) {
-                            problems.add("档案目录 $name 无法读取，已跳过：${error.message}")
+                            problems.add("档案目录 $name 无法读取，已跳过：${error.message}。请保留原档，在电脑核对源记录并用新编号重新生成后导入。")
                         }
                     }
                     else -> problems.add("无关条目 $name，已忽略")
@@ -96,15 +96,14 @@ class CalibrationProfileStore(root: File) {
         synchronized(lock) {
             val target = File(root, directoryName(profile.calibrationId))
             if (Files.exists(target.toPath(), NOFOLLOW_LINKS)) {
-                val existing = runCatching {
+                val existing = try {
                     CalibrationProfileArchive.readDirectory(target, "档案目录 ${target.name}")
-                }.getOrNull()
-                if (existing != null && sameContent(existing, profile)) return
-                if (existing == null) {
+                } catch (error: Exception) {
                     throw IllegalStateException(
-                        "目标目录 ${target.name} 已存在但无法读取（损坏或非档案），未覆盖；请保留该目录交回软件侧检查"
+                        "目标目录 ${target.name} 已存在但无法读取，未覆盖。请保留该目录交回软件侧检查。${error.message}", error,
                     )
                 }
+                if (sameContent(existing, profile)) return
                 throw IllegalStateException(
                     "已有同 ID 但内容不同的档案 ${profile.calibrationId}，未覆盖；" +
                         "如需更新请在电脑端换用新的 calibration_id 后再导入"

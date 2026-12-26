@@ -152,13 +152,17 @@ python -m mirror_cli calibrate path\to\session.zip --measurement measurement.jso
 标定档已生成并通过回读校验: cal-tablet01.zip
   calibration_id=cal-synthetic-0001  provenance=synthetic  created_utc=2026-12-01T08:00:00Z
   device_config_hash=42e8c5fe…
+  与本次提供的设备配置一致。仍需核实设备身份和实际拍摄条件。
   条目: screen_mapping=synthetic, gray_response=synthetic, display_exposure_timing=synthetic
-  缺项: camera_intrinsics, screen_extrinsics（不能用于定量采集）
+  三项分析来自会话 5f2c1a4e-8b3d-4c6a-9e0f-1a2b3c4d5e6f，记录人 测试操作者。只核对档内记录，未重读源帧。
+  已按档内逐帧记录核对灰阶均值与时长范围。未重做拟合，未验证时钟或屏幕稳定性。
+  按已登记的五类条目核对，缺项: camera_intrinsics, screen_extrinsics（不能用于定量采集）
   相机实际状态（18 帧 CaptureResult）: 焦点距离 待复核（全部 18 帧的 capture_result 都没有 focus_distance_diopters（相机未上报或采集端未写入））；畸变校正模式 待复核（…）；裁切区域 待复核（…）
           待复核字段未建立固定条件，不得视为已匹配；几何条目与灰度响应仅在焦点/裁切/校正固定时有效
   屏幕映射: 0.2000 m × 0.1350 m / 1280×800 px → 156.2 × 168.8 µm/px（±0.78 / ±1.25）
-  灰阶响应: 1 级 [127]，黑/白端点缺失，γ 未拟合（详见条目原因）；ROI [16,48)×[12,36)（operator）
-  时序: 曝光 5.00–5.00 ms；无回调等待记录；时钟域映射未验证；曝光窗口内屏幕稳定: unknown
+  灰阶响应: 1 级 [127]，黑/白端点缺失，γ 未拟合，ROI [16,48)×[12,36)（operator）
+  若要拟合 γ，先找回含黑、白且至少 6 级的记录。缺少此类帧时用 H05 标定配方采集，仅检查数据包无需重采。
+  时序: 曝光 5.00–5.00 ms，无回调等待记录，时钟域映射未验证，曝光窗口内屏幕稳定: unknown
   备注: 合成预标定档：条目状态 synthetic，不授予定量检测资格；缺少几何条目 camera_intrinsics, screen_extrinsics。
   安卓不可导入：provenance=synthetic，合成档案仅用于契约回归，不能套用到真机
 ```
@@ -177,7 +181,7 @@ python -m mirror_cli calibrate path\to\session.zip --measurement measurement.jso
 3. `相机实际状态`：三个字段都应显示「固定=…」；出现「待复核」说明该会话的焦点/裁切/校正没有建立
    固定条件（自动对焦、相机不上报或旧采集端），几何条目不能视为在该配置下已验证，需按 §2.5 重采。
 4. `几何条目`：`holdout` 视图数必须 ≥1，留出 RMS 小于上限；`T_C_D` 的屏幕尺寸应与实测输入一致。
-5. `灰阶响应`：诊断 APK 的黑/白/128 只有 3 级，γ 不会拟合；要得到响应曲线需采集 ≥6 级灰
+5. `灰阶响应`　H03 的黑、白和灰 128 只有 3 级，γ 不会拟合。[H05 标定配方](h05-android-calibration.md) 包含黑白和 9 个中间灰阶。要得到响应曲线需采集 ≥6 级灰
    并保持设备固定亮度与配方一致。真实采集需选手动或 AE 锁定模式，每帧有对应 CaptureResult，实际曝光时间与 ISO 均固定。拟合结果记录上述条件，留出检查仍待独立完成。
 6. `时序`：「曝光窗口内屏幕稳定」必须显示 `unknown`；若显示「时钟域映射已验证」，确认
    measurement.json 中记录了实测方法。
@@ -186,11 +190,36 @@ python -m mirror_cli calibrate path\to\session.zip --measurement measurement.jso
 
 ## 5. 核对与导入
 
+先单独打开 ZIP。假设标定档名为 `cal-tablet01.zip`，在仓库根目录执行以下命令。
+
 ```powershell
-python -m mirror_cli check-calibration cal-tablet01.zip --device-config-hash <device.json 中的 64 位哈希>
+$env:PYTHONPATH='python'
+python -m mirror_cli check-calibration cal-tablet01.zip
 ```
 
-预期 `标定档校验通过`；哈希不匹配时退出码 1 并报「不匹配」。核对内容与安卓导入器同一规则：
+把摘要中的来源会话号、记录人和创建时间与原始测量表核对。**本次准备采集的会话号可以不同**。
+还要核对使用条件时，在下面的提示中粘贴第 1 节 `validate` 对目标会话显示的 `device_config_hash`。
+不要从待核对的标定档自己复制这个值。
+
+```powershell
+$config = Read-Host '粘贴目标会话的 device_config_hash'
+python -m mirror_cli check-calibration cal-tablet01.zip --device-config-hash $config
+```
+
+第一条只检查档内已有记录。第二条还将设备配置与提供的值对照，不匹配时返回退出码 1。
+两条命令都不能确认实物设备身份。先看以下三处，再决定下一步。
+
+| 核对项 | 可以从档内确认 | 需要另找的证据 |
+| --- | --- | --- |
+| 来源与缺项 | 屏幕映射、灰阶和时序来自同一声明的会话，创建时间和记录人一致。缺项按五类实际登记条目列出。 | 原会话 ZIP 与人工记录。几何条目可来自另一独立会话。缺内参、外参时先找回已有几何资料。 |
+| 尺度 | 0.2 m ÷ 1280 px 得 156.25 µm/px，0.001 m 的误差估计对应约 0.78 µm/px。横纵两轴分别计算。 | 量具记录、方向、实际发光区和显示区域。把一整组值一起抄错仍可能自洽。 |
+| 相机条件和图像范围 | 声明为固定的条件不能同时记有缺帧或多个取值。已给出的内外参图像宽高必须一致且容纳取样区。若标为默认中央取样，按图像宽高复核坐标。 | 需要原始逐帧相机结果及对应分辨率。缺图像尺寸时，不能从档案独立确认取样区没有超出画面。 |
+| 灰阶与时间 | 按轮次、图案和帧号核重复次数与覆盖，检查像素数、取样范围和均值。核对逐轮间隔、回调等待、缺失曝光与声明。若列出 γ，按灰阶帧核曝光，按所报 γ 和均值核系数及残差。 | 源图像、取样区域是否合适、亮度和 ISO 的实际值、最优 γ 与留出结果、时钟映射实测和屏幕稳定证据。回调为负先看帧顺序与时钟。等待或先后矛盾时请找回原始回调时刻。若极差、行跳变或全黑白比例矛盾，请核对原图和取样区，先排除档案混用。 |
+
+旧档没有这些分析依据时会明确说明来源未核对。只有数据包检查需求时，缺少 γ 或几何条目无需重采。
+需要响应曲线时先找回 H05 的多灰阶原包，复核固定亮度、实际曝光和 ISO。确认缺帧或条件不满足后再安排采集。
+
+### 5.1 文件与导入范围
 
 - 先核对 ZIP 清单：条目数 ≤ 32、单文件声明 ≤ 1 MiB、总量 ≤ 4 MiB、根目录安全文件名
   （字母数字开头，仅 `[A-Za-z0-9._-]`，无路径分隔、无 `..`）、无目录条目、无重名；
@@ -200,11 +229,10 @@ python -m mirror_cli check-calibration cal-tablet01.zip --device-config-hash <de
 - 每个条目文件存在、为 JSON 对象、无未登记文件、kind 不重复；条目正文的 `kind/status/provenance`
   及 `device_config_hash/calibration_id/schema_version` 若存在必须与索引登记一致（旧版 1.0 条目没有这些字段时跳过）。
 
-**适用边界**：`check-calibration` 通过只表示档案结构完好、绑定到给定 `device_config_hash`；
-它**不等于**安卓可导入。摘要末行按安卓 `CalibrationProfile` 的规则给出结论：只有
-`provenance=device` 且全部条目 `preliminary` 的档案才可导入安卓；`synthetic` 档案（包括
-`make-sample` 与本工具对合成会话的产物）只用于契约回归，含 `validated` 的档案只能核对结构，
-资格由 PR-12 授予。安卓导入后也只用于诊断与布局检查，不授予定量资格。
+`标定档校验通过` 的范围限于这些文件检查。摘要末行另给出安卓导入判断。
+只有来源为 `device` 且全部条目为 `preliminary` 的档案才可导入安卓。合成档案（包括
+`make-sample` 与本工具对合成会话的产物）只用于演练和回归。当前电脑生成器不能给分析条目授予
+`validated`，旧档的状态声明也不能替代独立验证。安卓导入后仅用于诊断与布局检查。
 
 工具在写文件前检查 ZIP 和报告路径，禁止任一输出与原包、测量记录、几何输入或另一输出指向同一文件，包括软链接与硬链接。ZIP 在同目录的临时文件中写入并回读，成功后原子替换目标。
 
@@ -226,6 +254,8 @@ screen_extrinsics.json   （可选，原样转发）
 
 | 提示 | 原因 | 处理 |
 | --- | --- | --- |
+| `missing_kinds`、`source.session_id`、`operator` 或资格冲突 | 索引与条目对不上，或把诊断档标为可定量 | 保留原 ZIP。找回同一来源的档案和测量记录，在独立目录重新生成。勿只修改标签。 |
+| `m_per_px_x`、`roi`、`points` 或 `exposure_time_ns` 与记录矛盾 | 尺度、取样或时序不能从档内复核 | 按错误中的文件和字段与原始记录核对。先重新导出或重新计算，证据确实缺失才补采。 |
 | 包内 `provenance`、`source_device.device_id`、`applicable_calibration_id` 或配置冲突 | 清单、设备、配方或档案指向不同来源或条件 | 保留原包，核对会话编号，从同一次完整记录重新导出。不要修改来源标签或拼接条目。仍有冲突才按正确配置重采。 |
 | 纳秒值或帧间隔超出标定计算范围 | 时间戳可以排序，但当前机器无法计算这组时序统计 | 记录提示中的尝试和帧号，核对时钟、单位与导出程序，重新导出。不要删位、改写时间或关闭解释器限制。 |
 | `provenance=… 与会话 … 不一致（合成包与真实来源隔离）` | 实测输入或几何条目的来源与会话不同 | 真机会话用 `device`，合成会话用 `synthetic`；不得混用 |

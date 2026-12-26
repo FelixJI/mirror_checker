@@ -106,6 +106,11 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
         scope.launch {
             try {
                 listing = withContext(Dispatchers.IO) { profiles.list() }
+                if (selected != null && listing.profiles.none { it.calibrationId == selected?.calibrationId }) {
+                    pendingCamera = null
+                    selected = null
+                    message = "原选档案无法重开，已取消选用。请查看档案列表中的问题。"
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -238,6 +243,7 @@ fun CalibrationScreen(activity: MainActivity, onExit: () -> Unit) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(profile.calibrationId, style = MaterialTheme.typography.titleMedium)
                     Text("条目：${profile.summary()} · 配置 ${profile.shortHash()}", style = MaterialTheme.typography.bodySmall)
+                    Text(profile.evidenceNote(), style = MaterialTheme.typography.bodySmall)
                     Text(
                         history.comparison(profile),
                         style = MaterialTheme.typography.bodySmall,
@@ -354,6 +360,6 @@ private suspend fun importProfile(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (error: Exception) {
-        report("导入失败：${error.message}；已有档案保持不变。")
+        report("导入失败：${error.message}。已有档案保持不变。请保留原包，在电脑核对源会话和实测记录，换新编号重新生成并复核后再导入。")
     }
 }

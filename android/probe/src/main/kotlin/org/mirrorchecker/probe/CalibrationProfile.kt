@@ -1,6 +1,5 @@
 package org.mirrorchecker.probe
 
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -8,11 +7,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
+import org.mirrorchecker.contracts.CalibrationEvidence
 import org.mirrorchecker.contracts.ContractException
 import org.mirrorchecker.contracts.ContractMetadata
 import org.mirrorchecker.contracts.Contracts
-import org.mirrorchecker.contracts.JsonUtil
-import org.mirrorchecker.contracts.requireArray
+import org.mirrorchecker.contracts.checkCalibrationItems
+import org.mirrorchecker.contracts.checkedCameraFields
 import org.mirrorchecker.contracts.requireObject
 import org.mirrorchecker.contracts.requireString
 import java.util.Locale
@@ -158,56 +158,19 @@ class ObservedCamera(
 
         /**
          * 解析 applicable_conditions.observed_camera（PC 形状）；[element] 为 null 时返回 null（旧 preliminary 档案）。
-         * 校验与 Python `_validate_observed_camera` 一致：status 只能是 fixed（须带值）或 diagnostic_review（值须为 null），
-         * fixed/diagnostic_review 列表若给出须与 fields 一致。
+         * 校验与 Python `calibration_evidence._check_camera` 一致：status 只能是 fixed（须带值）或 diagnostic_review（值须为 null），
+         * fixed/diagnostic_review 列表须与 fields 一致。PC 帧数与计数由 checkCalibrationItems 核对。
          */
         fun parse(element: JsonElement?, where: String): ObservedCamera? {
             if (element == null || element is JsonNull) return null
             val obj = element as? JsonObject
                 ?: throw ContractException("$where: observed_camera 必须是含 fields 的对象，实际为 $element")
-            val fieldsObj = obj["fields"] as? JsonObject
-                ?: throw ContractException("$where: observed_camera 必须是含 fields 的对象，实际为 $element")
-            val parsed = LinkedHashMap<String, Field>()
-            val fixed = ArrayList<String>()
-            val review = ArrayList<String>()
-            fieldsObj.forEach { (name, raw) ->
-                val fieldObj = raw as? JsonObject ?: throw ContractException("$where: observed_camera.fields.$name 必须是对象，实际为 $raw")
-                val status = (fieldObj["status"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                val value = fieldObj["value"] ?: JsonNull
-                val reason = (fieldObj["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                when (status) {
-                    STATUS_FIXED -> {
-                        if (value is JsonNull) throw ContractException("$where: observed_camera.fields.$name status=fixed 的字段必须带固定值")
-                        if (name == "focus_distance_diopters" && value.toFocus() == null) {
-                            throw ContractException("$where: observed_camera.fields.$name 固定值必须是数值且有限、非负，实际为 $value")
-                        }
-                        if (name == "distortion_correction_mode" && value.toMode() == null) {
-                            throw ContractException("$where: observed_camera.fields.$name 固定值必须是整数，实际为 $value")
-                        }
-                        if (name == "crop_region_px" && (value as? JsonObject)?.toCrop() == null) {
-                            throw ContractException("$where: observed_camera.fields.$name 固定值必须是 {left, top, width, height} 整数，实际为 $value")
-                        }
-                        fixed += name
-                    }
-                    STATUS_REVIEW -> {
-                        if (value !is JsonNull) {
-                            throw ContractException("$where: observed_camera.fields.$name diagnostic_review 的字段 value 必须为 null（待复核，不得当作已匹配），实际为 $value")
-                        }
-                        review += name
-                    }
-                    else -> throw ContractException("$where: observed_camera.fields.$name status 必须是 fixed 或 diagnostic_review，实际为 $status")
-                }
-                parsed[name] = Field(name, status!!, value, reason)
+            val path = "$where: observed_camera"
+            val parsed = checkedCameraFields(obj, path).mapValues { (name, raw) ->
+                val field = raw as JsonObject
+                val reason = (field["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                Field(name, field.requireString("status", path), field["value"] ?: JsonNull, reason)
             }
-            fun checkList(key: String, expected: List<String>) {
-                val raw = obj[key] ?: throw ContractException("$where: observed_camera 缺少 $key 列表")
-                val listed = (raw as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull }
-                if (listed != expected) {
-                    throw ContractException("$where: observed_camera.$key 列表 $raw 与 fields 不一致（档案损坏）")
-                }
-            }
-            checkList("fixed", fixed)
-            checkList("diagnostic_review", review)
             val framesChecked = obj["frames_checked"].toMode()
             return ObservedCamera(parsed, framesChecked)
         }
@@ -353,6 +316,7 @@ class CalibrationProfile private constructor(
     val indexBytes: ByteArray,
     val observedCamera: ObservedCamera?,
     val sourceDevice: SourceDevice?,
+    val evidence: CalibrationEvidence,
 ) {
     data class Item(val kind: String, val status: String, val file: String, val bytes: ByteArray)
 
@@ -387,6 +351,34 @@ class CalibrationProfile private constructor(
     private fun hashLabel(value: String) = value.take(12)
 
     fun summary(): String = items.joinToString("、") { "${it.kind}:${it.status}" }
+
+    /** 在选择前展示登记缺口。缺项从实际条目计算，不能把条目齐全当作定量资格。 */
+    fun evidenceNote(): String = buildString {
+        val source = evidence.source
+        if (source == null) {
+            append("来源会话未知（旧档，本工具未核对三项分析来源）。")
+        } else {
+            append("标定来源会话 ${source.sessionId}，记录人 ${source.operator}，创建时间 $createdAtUtc。")
+            if (evidence.legacyConditions) append("旧索引未声明缺项和定量资格。")
+        }
+        val missing = evidence.missingKinds
+        val gaps = missing.joinToString("、") { kind ->
+            when (kind) {
+                "camera_intrinsics" -> "相机内参（$kind）"
+                "screen_extrinsics" -> "屏幕外参（$kind）"
+                "screen_mapping" -> "屏幕映射（$kind）"
+                "gray_response" -> "灰阶响应（$kind）"
+                "display_exposure_timing" -> "曝光时序（$kind）"
+                else -> kind
+            }
+        }
+        append("实际缺项为${gaps.ifEmpty { "无" }}。仅诊断，条目齐全也不代表测量准确。")
+        when {
+            source == null -> append("请在电脑核对来源，用原始资料重新生成并复核档案。")
+            missing.isNotEmpty() -> append("请补齐几何资料后在电脑重新生成并复核档案。")
+            else -> append("请在电脑复核原始会话、实测记录和独立几何证据。")
+        }
+    }
 
     /** 档案卡片上的观测条件说明。 */
     fun observationNote(): String {
@@ -454,8 +446,6 @@ class CalibrationProfile private constructor(
                 )
             }
             val createdUtc = obj.requireString("created_utc", "$where: $indexName")
-            val items = obj.requireArray("items", "$where: $indexName")
-            if (items.isEmpty()) throw ContractException("$where: $indexName items 必须是非空数组")
 
             val conditions = obj.requireObject("applicable_conditions", "$where: $indexName")
             val hash = conditions.requireString("device_config_hash", "$where: $indexName applicable_conditions")
@@ -469,15 +459,9 @@ class CalibrationProfile private constructor(
             val notes = (obj["notes"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
                 ?: (conditions["notes"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
-            val parsed = ArrayList<Item>(items.size)
-            val kinds = mutableSetOf<String>()
+            val parsed = ArrayList<Item>()
             val files = mutableSetOf(indexName)
-            items.forEachIndexed { i, entry ->
-                val itemWhere = "$where: $indexName items[$i]"
-                val item = entry as? JsonObject ?: throw ContractException("$itemWhere: 必须是对象")
-                val kind = item.requireString("kind", itemWhere)
-                if (!kinds.add(kind)) throw ContractException("$itemWhere: kind=$kind 重复")
-                val status = item.requireString("status", itemWhere)
+            val evidence = checkCalibrationItems(obj, "$where: $indexName") { item, itemWhere, kind, status ->
                 when (status) {
                     "preliminary" -> Unit
                     "synthetic" -> throw ContractException("$itemWhere: status=synthetic 的条目不能套用到真机")
@@ -497,15 +481,15 @@ class CalibrationProfile private constructor(
                     ?: throw ContractException("$itemWhere: 条目文件 $file 不在包内")
                 // 完整性由既有会话清单负责；标定档不新增条目级或整包摘要（items[] 若带 sha256 仅忽略，不核对、不生成）。
                 val body = ContractMetadata.parseObject(bytes, "$where: $file")
-                ContractMetadata.checkCalibrationItem(obj, item, itemWhere, body, "$where: $file")
                 parsed.add(Item(kind, status, file, bytes))
+                "$where: $file" to body
             }
 
             val extra = entries.keys - files
             if (extra.isNotEmpty()) {
                 throw ContractException("$where: 包内存在未登记条目: ${extra.sorted().take(3)}")
             }
-            return CalibrationProfile(calibrationId, createdUtc, hash, notes, parsed, index, observedCamera, sourceDevice)
+            return CalibrationProfile(calibrationId, createdUtc, hash, notes, parsed, index, observedCamera, sourceDevice, evidence)
         }
     }
 }
