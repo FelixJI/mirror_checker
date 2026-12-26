@@ -373,7 +373,9 @@ def _cmd_solve(args):
         for line in guidance(report):
             print(f"  {line}")
         if report["source"]["frames"]:
-            print(f'  查看原帧请用 python -m mirror_cli workbench --directory "{output}"，选择任务 {ident}。')
+            archive = getattr(__spec__.loader, "archive", None)
+            command = f'python "{archive}"' if archive else "python -m mirror_cli"
+            print(f'  查看原帧请用 {command} workbench --directory "{output}"，选择任务 {ident}。')
     return 0
 
 

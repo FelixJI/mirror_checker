@@ -8,7 +8,6 @@ import json
 import math
 from pathlib import Path
 import sqlite3
-import subprocess
 import tempfile
 import uuid
 import zipfile
@@ -20,10 +19,10 @@ from .canonical import canonical_json_bytes, canonical_sha256, sha256_hex
 from .capture_report import capture_report, guidance
 from .comparison import archived_report, check_report_paths, compare_reports, report_summary
 from .contracts import ContractError
+from .runtime import provenance
 from .session import SessionPackage
 
 LIMIT = 128 * 1024 * 1024
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def pack(files):
@@ -117,9 +116,8 @@ class Jobs:
     def __init__(self, directory):
         self.directory = Path(directory)
         self._last_capture = None
-        self.commit = subprocess.check_output(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
-        self.lock = sha256_hex((ROOT / "python/requirements-lock.txt").read_bytes())
+        self.commit, lock = provenance()
+        self.lock = sha256_hex(lock)
 
     @cached_property
     def db(self) -> Path:
@@ -155,6 +153,10 @@ class Jobs:
             db.execute("UPDATE jobs SET status='queued',error=NULL WHERE inputs=? AND status='failed'", (key,))
             return db.execute("SELECT id FROM jobs WHERE inputs=?", (key,)).fetchone()[0]
 
+    def _matches_runtime(self, inputs):
+        return (isinstance(inputs, dict) and self.commit == inputs.get("code_commit")
+                and self.lock == inputs.get("dependency_lock_sha256"))
+
     def list(self, *, summaries=False):
         column = "report" if summaries else "NULL"
         with closing(sqlite3.connect(self.db)) as db:
@@ -164,6 +166,8 @@ class Jobs:
                 job = dict(schema_version="1.0.0", job_id=i, input=json.loads(k), parameters=json.loads(p),
                            created_utc=t, status=s, support_status="diagnostic", error=e or "")
                 if summaries:
+                    if s in ("queued", "running") and not self._matches_runtime(job["input"]):
+                        job["needs_original_runtime"] = True
                     job["result_kind"], job["source_label"], hint = report_summary(job, report)
                     if hint is not None:
                         job["capture_hint"] = hint
@@ -262,8 +266,7 @@ class Jobs:
                 job = next(j for j in self.list() if j["job_id"] == job_id)
                 inputs = job["input"]
                 data = self.read(job_id, "source", expected_source=inputs["session_sha256"])
-                if (self.commit != inputs["code_commit"]
-                        or self.lock != inputs["dependency_lock_sha256"]
+                if (not self._matches_runtime(inputs)
                         or canonical_sha256(job["parameters"]) != inputs["parameter_hash"]):
                     raise ContractError("原包、代码或参数已改变，请重新提交")
                 report, result = analyze(data, job["parameters"])
@@ -276,4 +279,6 @@ class Jobs:
                     db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?", (str(exc), job_id))
 
     def recover(self):
-        return [j["job_id"] for j in reversed(self.list()) if j["status"] in ("queued", "running")]
+        # 不替另一版本认领中断任务。用原启动包重开时仍能从原件继续。
+        return [j["job_id"] for j in reversed(self.list())
+                if j["status"] in ("queued", "running") and self._matches_runtime(j["input"])]
