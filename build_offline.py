@@ -29,6 +29,8 @@ try:
     provenance()
     from mirror_cli.__main__ import main
 except Exception as exc:
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(f"离线程序启动或版本检查失败（{exc}）。请保留原任务目录，改用完整的离线 .pyz 启动包。") from None
 
 raise SystemExit(main(sys.argv[1:] or ["workbench"]))
