@@ -141,6 +141,33 @@ class OfflineRuntimeTests(unittest.TestCase):
                     self.assertIn("完整的离线", message)
                     self.assertFalse(dest.exists())
 
+    def test_partial_kit_cannot_borrow_packages_from_pythonpath(self):
+        src = self.folder / "借用.zip"
+        self.cli("station", "--case", "plane", "--output", src)
+        directory = self.folder / "借用待办"
+        jobs = Jobs(directory)
+        pending = jobs.submit(src.read_bytes())
+        before = jobs.list()
+        broken = self.folder / "借用.pyz"
+        for package in ("mirror_core", "mirror_cli"):
+            with ZipFile(self.kit) as original, ZipFile(broken, "w") as out:
+                for name in original.namelist():
+                    if name != f"{package}/__init__.py":
+                        out.writestr(name, original.read(name))
+            for external in (self.kit, ROOT / "python"):
+                with self.subTest(package=package, external=external):
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-S", broken, "solve", src, "--output", directory],
+                        cwd=self.folder, env={**os.environ, "PYTHONPATH": str(external)},
+                        capture_output=True, timeout=60, text=True, encoding="utf-8",
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(package, result.stderr)
+                    self.assertIn("完整的离线", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(jobs.recover(), [pending])
+                    self.assertEqual(jobs.list(), before)
+
     def test_partial_or_unknown_kit_cannot_change_a_job(self):
         with ZipFile(self.kit) as original:
             files = {name: original.read(name) for name in original.namelist()}
