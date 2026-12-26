@@ -143,7 +143,7 @@ python -m mirror_cli calibrate path\to\session.zip --measurement measurement.jso
 - `--roi X0,Y0,X1,Y1`：临时覆盖 ROI（优先于 measurement.json 的 `roi_px`）。
 - `--geometry-dir DIR`：读取目录内的 `camera_intrinsics.json` 与 `screen_extrinsics.json`（两份都必须存在）。
 - `--camera-intrinsics FILE` / `--screen-extrinsics FILE`：显式指定单份文件（不能与 `--geometry-dir` 同用）。
-- `--report report.json`：另写 JSON 报告，记录索引、几何条目 fit/holdout 与 K、T_C_D 摘要、逐参数不确定度、源会话路径和 session_id。回溯帧使用原包既有清单。
+- `--report report.json` 成对写出标定档和复核报告。保留索引、几何摘要、原始会话文件名和编号，另记采用的测量、取样来源、程序提交（能确认时）、算法、已有会话清单及分析结果。
 - `--require-geometry`：缺几何条目时退出码 1（ZIP 仍写出）。
 
 预期输出示例（合成范例包，1 级灰，无几何条目）：
@@ -219,6 +219,20 @@ python -m mirror_cli check-calibration cal-tablet01.zip --device-config-hash $co
 旧档没有这些分析依据时会明确说明来源未核对。只有数据包检查需求时，缺少 γ 或几何条目无需重采。
 需要响应曲线时先找回 H05 的多灰阶原包，复核固定亮度、实际曝光和 ISO。确认缺帧或条件不满足后再安排采集。
 
+### 如何确认报告对应这一次取样
+
+```powershell
+python -m mirror_cli calibrate session.zip --measurement measurement.json --output cal.zip --report report.json
+python -m mirror_cli check-calibration cal.zip --report report.json
+python -m mirror_cli check-calibration cal.zip --report report.json --session session.zip --measurement measurement.json
+```
+
+第一步生成一对文件。第二步只对照 ZIP 与报告，不会按报告里的文件名打开任何原件。第三步用你指定的会话和测量记录只读复算。若有原始几何条目，可在第三步加 `--geometry-dir geometry` 或按生成时的种类指定 `--camera-intrinsics`、`--screen-extrinsics`。未提供时沿用档内几何，均未重新求解几何。
+
+- 在 `summary` 查看可用范围、取样区、尺度、灰阶、时序、缺项与下一步。命令行 `--roi` 优先于测量记录，其次才用默认中央区域。复算沿用所记覆盖值和生成时间，无须自己再抄一次。
+- 会话编号相同仍可能包含不同帧。若提示 `source.files`，请按相对路径找回同批原件。若提示 `measurement` 或 `roi`，请先核对量具、输入值和取样方式。保留原程序与全部原件，换版本时先核对提交。仅有旧四字段报告时无法区分同批不同取样，请保留旧件，另用新路径生成一对。
+- 报告和标定档含操作者、测量及设备记录，请按原始资料保管。复算一致不能证明两份材料未被同时修改，也不能确认物理同步和真实精度。
+
 ### 5.1 文件与导入范围
 
 - 先核对 ZIP 清单：条目数 ≤ 32、单文件声明 ≤ 1 MiB、总量 ≤ 4 MiB、根目录安全文件名
@@ -234,7 +248,7 @@ python -m mirror_cli check-calibration cal-tablet01.zip --device-config-hash $co
 `make-sample` 与本工具对合成会话的产物）只用于演练和回归。当前电脑生成器不能给分析条目授予
 `validated`，旧档的状态声明也不能替代独立验证。安卓导入后仅用于诊断与布局检查。
 
-工具在写文件前检查 ZIP 和报告路径，禁止任一输出与原包、测量记录、几何输入或另一输出指向同一文件，包括软链接与硬链接。ZIP 在同目录的临时文件中写入并回读，成功后原子替换目标。
+工具在写文件前检查 ZIP 和报告路径，禁止任一输出与原包、测量记录、几何输入或另一输出指向同一文件，包括软链接与硬链接。单独生成 ZIP 时仍在同目录暂存回读再原子替换。指定 `--report` 时先准备并回读两份文件，再先写报告、后写 ZIP。不会覆盖内容不同的旧文件。跨文件不能保证断电时同时落盘，若只剩一份完整产物，请保留它，用同一程序、原输入文件名、测量和参数在原路径重试，自动生成的时间可从已有记录恢复。若有冲突或残缺，请改用两个新路径。
 
 标定 ZIP 的结构（平铺，索引复用 `schemas/session/calibration-index.schema.json`）：
 

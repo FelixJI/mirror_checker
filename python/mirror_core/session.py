@@ -19,10 +19,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 import zipfile
+import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from .calibration_items import validate_items
 from .canonical import sha256_hex, source_object_hash
@@ -92,6 +94,30 @@ class SessionPackage:
     @property
     def provenance(self) -> str:
         return self.session["provenance"]
+
+    @contextmanager
+    def frame_reader(self) -> Iterator[Callable[[str], bytes]]:
+        """按初验清单核对实际取用的帧，防止同一路径中途换包。"""
+        manifest = {entry["path"]: entry for entry in self.session["files"]}
+        recovery = "请确认原会话未被替换，找回同批原件后重试。"
+        try:
+            archive = zipfile.ZipFile(self.path)
+        except (OSError, zipfile.BadZipFile) as exc:
+            raise ContractError(f"{self.path}: 无法重开会话（{exc}）。{recovery}") from exc
+
+        def read(path: str) -> bytes:
+            try:
+                entry = manifest[path]
+                if archive.getinfo(path).file_size != entry["size_bytes"]:
+                    raise ContractError("取样帧大小与初验清单不一致")
+                data = archive.read(path)
+                _check_manifest_entry(path, entry, data)
+                return data
+            except (OSError, KeyError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error, ContractError) as exc:
+                raise ContractError(f"{path}: 取样失败（{exc}）。{recovery}") from exc
+
+        with archive:
+            yield read
 
     def check_provenance(self) -> None:
         """标定前再次核对已读对象，阻止只改会话来源就生成另一类档案。"""
@@ -296,15 +322,20 @@ def _validate_manifest(session: dict[str, Any], entries: dict[str, bytes]) -> No
 
     for path, entry in manifest.items():
         data = entries[path]
-        if len(data) != entry["size_bytes"]:
-            raise ContractError(
-                f"{path}: 文件大小与清单不一致（清单 {entry['size_bytes']} 字节，实际 {len(data)} 字节）"
-            )
-        actual = sha256_hex(data)
-        if actual != entry["sha256"]:
-            raise ContractError(
-                f"{path}: 文件 SHA-256 与清单不一致（清单 {entry['sha256']}，实际 {actual}）"
-            )
+        _check_manifest_entry(path, entry, data)
+
+
+def _check_manifest_entry(path: str, entry: dict[str, Any], data: bytes) -> None:
+    """初验和再次取用文件时均以同一份会话清单为准。"""
+    if len(data) != entry["size_bytes"]:
+        raise ContractError(
+            f"{path}: 文件大小与清单不一致（清单 {entry['size_bytes']} 字节，实际 {len(data)} 字节）"
+        )
+    actual = sha256_hex(data)
+    if actual != entry["sha256"]:
+        raise ContractError(
+            f"{path}: 文件 SHA-256 与清单不一致（清单 {entry['sha256']}，实际 {actual}）"
+        )
 
 
 def _check_source(session: dict, document: dict, where: str) -> None:

@@ -282,8 +282,9 @@ def fit_gamma(points: list[dict]) -> dict:
     while gamma <= 3.0 + 1e-9:
         xs = [x**gamma for x in xs_level]
         mx, my = fmean(xs), fmean(ys)
-        sxx = sum((x - mx) ** 2 for x in xs)
-        sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+        # 不依赖不同 Python 版本内置 sum 的浮点累加顺序。
+        sxx = math.fsum((x - mx) ** 2 for x in xs)
+        sxy = math.fsum((x - mx) * (y - my) for x, y in zip(xs, ys))
         b = sxy / sxx if sxx else 0.0
         a = my - b * mx
         rms = fmean((y - (a + b * x)) ** 2 for x, y in zip(xs, ys)) ** 0.5
@@ -354,7 +355,7 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
     by_level: dict[int, list[dict]] = {}
     rois: list[dict] = []
     solid_frames = []
-    with zipfile.ZipFile(package.path) as zf:
+    with package.frame_reader() as read_frame:
         for attempt in package.attempts:
             base_dir = attempt["_path"].rsplit("/", 1)[0]
             for frame in attempt["frames"]:
@@ -364,7 +365,7 @@ def analyze_gray_response(package: SessionPackage, roi_spec: dict | None) -> dic
                 solid_frames.append((attempt["_path"], frame))
                 roi = resolve_roi(roi_spec, frame["width_px"], frame["height_px"])
                 rois.append(roi)
-                stats = roi_stats(zf.read(f"{base_dir}/{frame['file']}"), frame["width_px"], roi)
+                stats = roi_stats(read_frame(f"{base_dir}/{frame['file']}"), frame["width_px"], roi)
                 by_level.setdefault(level, []).append(
                     {
                         "attempt": f"{attempt['_patch_id']}/{attempt['attempt_id']}",
@@ -1135,7 +1136,7 @@ def geometry_summary(data: bytes) -> dict:
         summary["screen"] = {
             "T_C_D": doc.get("T_C_D"),
             "rotation_uncertainty_convention": doc.get("rotation_uncertainty_convention"),
-            "translation_norm_m": math.sqrt(sum(float(x) ** 2 for x in translation)) if isinstance(translation, list) and len(translation) == 3 and all(isinstance(x, (int, float)) for x in translation) else None,
+            "translation_norm_m": math.hypot(*translation) if isinstance(translation, list) and len(translation) == 3 and all(isinstance(x, (int, float)) for x in translation) else None,
             "screen_axes": doc.get("screen_axes"),
             "width_m": numeric(doc.get("width_m")),
             "height_m": numeric(doc.get("height_m")),
@@ -1328,7 +1329,7 @@ def _fmt(value: Any, spec: str = ".4g") -> str:
     return "未知" if value is None else format(value, spec)
 
 
-def _item_lines(item: dict, data: bytes) -> list[str]:
+def _item_lines(item: dict, data: bytes, *, replayed: bool) -> list[str]:
     kind = item["kind"]
     doc = json_object(data, item["file"])
     if kind == "gray_response" and "roi" in doc and "distinct_levels" in doc:
@@ -1338,7 +1339,11 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
         ends = f"黑 {black:.1f} / 白 {white:.1f} Y" if black is not None and white is not None else "黑/白端点缺失"
         roi = doc["roi"]
         if g is not None:
-            guidance = "已按档中 γ 和灰阶均值核对系数及同批残差，未搜索最优 γ。请用独立留出帧验证，勿据此判定定量精度。"
+            guidance = (
+                "已用指定会话的灰阶均值重新搜索 γ，复算系数及同批残差。"
+                if replayed else "回读时按档中 γ 和灰阶均值核对系数及同批残差，未搜索最优 γ。"
+            )
+            guidance += "请用独立留出帧验证，勿据此判定定量精度。"
         elif doc["distinct_levels"] < MIN_GAMMA_LEVELS or black is None or white is None:
             guidance = (f"若要拟合 γ，先找回含黑、白且至少 {MIN_GAMMA_LEVELS} 级的记录。"
                         "缺少此类帧时用 H05 标定配方采集，仅检查数据包无需重采。")
@@ -1414,7 +1419,7 @@ def _item_lines(item: dict, data: bytes) -> list[str]:
     return [f"{kind}: 非 PC 分析条目（status={doc.get('status')}），无 PR-06 分析字段"]
 
 
-def summarize(profile: dict) -> list[str]:
+def summarize(profile: dict, *, replayed: bool = False) -> list[str]:
     """生成供 CLI 打印的中文摘要行。"""
     index = profile["index"]
     entries = profile["entries"]
@@ -1432,8 +1437,13 @@ def summarize(profile: dict) -> list[str]:
     if "missing_kinds" not in conditions:
         lines.append("缺项: 索引未声明 missing_kinds（1.0 旧版索引）")
     if origin:
-        lines.append(f"三项分析来自会话 {origin['session_id']}，记录人 {origin['operator']}。只核对档内记录，未重读源帧。")
-        lines.append("已按档内逐帧记录核对灰阶均值与时序。未重做拟合，未验证时钟或屏幕稳定性。")
+        lines.append(f"三项分析来自会话 {origin['session_id']}，记录人 {origin['operator']}。")
+        if replayed:
+            lines.append("本次已重新读取指定的会话帧。复算不能验证物理时钟或屏幕稳定性。")
+        else:
+            lines.append("只核对档内记录，未重读源帧。已按档内逐帧记录核对灰阶均值与时序。未重做拟合，未验证时钟或屏幕稳定性。")
+            if "replay" in conditions:
+                lines.append("要核对成对记录，请用 check-calibration 加 --report 并指定随附的报告。")
     else:
         lines.append("未识别本版三项分析，来源未核对。使用前请找回原会话与测量记录。")
     lines.append("按已登记的五类条目核对，缺项: " + (", ".join(missing) + "（不能用于定量采集）" if missing else "无"))
@@ -1457,7 +1467,7 @@ def summarize(profile: dict) -> list[str]:
             lines.append(f"{item['kind']}: 旧版或外部记录，无 PR-06 分析字段组合可供核对，仅列登记状态。")
             continue
         try:
-            lines.extend(_item_lines(item, entries[item["file"]]))
+            lines.extend(_item_lines(item, entries[item["file"]], replayed=replayed))
         except ContractError:
             raise
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
