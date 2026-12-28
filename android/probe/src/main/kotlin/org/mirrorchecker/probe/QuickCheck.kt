@@ -103,7 +103,7 @@ object QuickCheck {
         if (abs(first.core - second.core) > MIN_CONTRAST || abs(first.ring - second.ring) > MIN_CONTRAST) {
             return QuickResult.Retry("两次拍摄的光照变化过大，请避开强光和阴影，稳定后重试。")
         }
-        val extra = ExtraGrid(w - 2, h - 2)
+        val extra = ExtraGrid(w, h)
         if (!rawPairMatches(dark1, lit1, a, first, extra) || !rawPairMatches(dark2, lit2, b, second, extra)) {
             return QuickResult.Retry("亮图不清楚或有重影，请避开灯光反射，稍微退后，让点阵周围留出空间。")
         }
@@ -231,15 +231,13 @@ object QuickCheck {
     ): Boolean {
         val minDrop = (signal.contrast / 2).toInt().coerceIn(MIN_CONTRAST / 2, MIN_CONTRAST)
         val known = grid.centers + grid.markers
-        val on = windowMeans(lit, 3)
-        val off = windowMeans(dark, 3)
-        return spotsMatch(lit, grid, minDrop, known, on) && spotsMatch(dark, grid, minDrop, emptyList(), off) &&
-            !extra.changing(off, on, grid, known) && !extra.visible(lit, on, grid, known) &&
-            !extra.visible(dark, off, grid, emptyList())
+        return spotsMatch(lit, grid, minDrop, known) && spotsMatch(dark, grid, minDrop, emptyList()) &&
+            !extra.detect(lit.raw8, grid, known, before = dark.raw8) &&
+            !extra.detect(lit.raw8, grid, known) && !extra.detect(dark.raw8, grid, emptyList())
     }
 
     private fun spotsMatch(
-        frame: CapturePixels, grid: Grid, minDrop: Int, expected: List<Point>, smallWindows: ByteArray,
+        frame: CapturePixels, grid: Grid, minDrop: Int, expected: List<Point>,
     ): Boolean {
         // 每个像素都作为窗口起点，取完整区域的均值。亮心比外缘窄时，稀疏取样
         // 会随平移忽略中心或只取到边缘，导致同一套点阵在某些位置消失。
@@ -251,7 +249,7 @@ object QuickCheck {
         val w = frame.width - side + 1
         val h = frame.height - side + 1
         if (w <= 0 || h <= 0) return false
-        val means = if (side == 3) smallWindows else windowMeans(frame, side)
+        val means = windowMeans(frame, side)
         val stepX = intArrayOf(outer, 0, diagonal, -diagonal)
         val stepY = intArrayOf(0, outer, diagonal, diagonal)
         val confirmed = BooleanArray(expected.size)
@@ -370,7 +368,7 @@ object QuickCheck {
     }
 
     // 同一幅画面还可能有点距或朝向不同的反射。这里不用主图点距做模板。
-    // 以 3×3 均值定位弱光点，判断时再补回 1 像素，回到原始画幅的中心坐标。
+    // 这里只能提示重拍，不降低测量点的判读要求。
     private class ExtraGrid(private val width: Int, private val height: Int) {
         private val regions = BrightRegions(width, height, MAX_AREA)
         private val scores = regions.mask
@@ -385,68 +383,79 @@ object QuickCheck {
             return 255
         }
 
-        // 检查单张原图。用较大窗口估计局部背景，用绝对偏差的第 75 百分位数估计纹理起伏。
-        fun visible(frame: CapturePixels, means: ByteArray, grid: Grid, known: List<Point>): Boolean {
-            val side = minOf(31, minOf(width, height) or 1)
-            val stride = frame.width - side + 1
-            val offset = side / 2 - 1
-            val background = windowMeans(frame, side)
-            hist.fill(0)
-            for (y in 0 until height) {
-                val row = (y - offset).coerceIn(0, frame.height - side) * stride
-                for (x in 0 until width) {
+        // 小区块能避开远处的条纹。大光点可能占满小区块，再用较大范围估计背景。
+        // 两个尺度都在原始亮度上找候选，避免微弱小点与旁边的亮纹被窗口平均到一起。
+        // 同样检查正向帧差，找出固定纹理中随屏幕切换的光点。
+        fun detect(frame: ByteArray, grid: Grid, known: List<Point>, before: ByteArray? = null): Boolean {
+            fun check(side: Int): Boolean? {
+                localMask(frame, before, side)
+                return clustered(grid, known)
+            }
+            // 局部阈值在分块处跳变，可能把一条亮纹截成许多小斑点。
+            // 只在小区块检出时，换一个分块复核。任何一次扫描超限都拒读。
+            if (check(112) != false) return true
+            return when (check(32)) {
+                null -> true
+                false -> false
+                true -> check(24) != false
+            }
+        }
+
+        private fun localMask(frame: ByteArray, before: ByteArray?, side: Int) {
+            val nx = maxOf(1, (width + side / 2) / side)
+            val ny = maxOf(1, (height + side / 2) / side)
+            for (ty in 0 until ny) for (tx in 0 until nx) {
+                val x0 = tx * width / nx
+                val x1 = (tx + 1) * width / nx
+                val y0 = ty * height / ny
+                val y1 = (ty + 1) * height / ny
+                hist.fill(0)
+                for (y in y0 until y1) for (x in x0 until x1) {
                     val i = y * width + x
-                    val ref = background[row + (x - offset).coerceIn(0, stride - 1)].toInt() and 255
-                    val diff = (means[i].toInt() and 255) - ref
-                    hist[abs(diff)]++
-                    scores[i] = diff.coerceAtLeast(0).toByte()
+                    val base = if (before == null) 0 else before[i].toInt() and 255
+                    val value = ((frame[i].toInt() and 255) - base).coerceAtLeast(0)
+                    hist[value]++
+                    scores[i] = value.toByte()
+                }
+                val n = (x1 - x0) * (y1 - y0)
+                // 取局部第 70 百分位为背景，按其两侧各 15 个百分点中较小的亮度差估计噪声。
+                // 若一侧跨过明暗纹的分界，不把整条明暗落差当成噪声。
+                val level = quantile(n * 7 / 10)
+                val spread = minOf(quantile(n * 17 / 20) - level, level - quantile(n * 11 / 20))
+                val threshold = level + maxOf(4, 5 * spread)
+                for (y in y0 until y1) for (i in y * width + x0 until y * width + x1) {
+                    if ((scores[i].toInt() and 255) < threshold) scores[i] = 0
                 }
             }
-            val threshold = maxOf(4, 3 * quantile(scores.size * 3 / 4))
-            return clustered(threshold, grid, known)
         }
 
-        // 固定纹理很强时，暗亮差能显出另一套随屏幕变化的点阵。
-        // 低门槛只用于拒绝歧义，不产生读数，不降低主图检测门槛。
-        fun changing(dark: ByteArray, lit: ByteArray, grid: Grid, known: List<Point>): Boolean {
-            hist.fill(0)
-            for (i in scores.indices) {
-                val delta = ((lit[i].toInt() and 255) - (dark[i].toInt() and 255)).coerceAtLeast(0)
-                hist[delta]++
-                scores[i] = delta.toByte()
-            }
-            val noise = quantile(scores.size * 3 / 4) - quantile(scores.size / 4)
-            val threshold = quantile(scores.size / 2) + maxOf(4, 3 * noise)
-            return clustered(threshold, grid, known)
-        }
-
-        private fun clustered(threshold: Int, grid: Grid, known: List<Point>): Boolean {
-            // 坐标是 3×3 窗口的左上角，原图中心向左上各偏移 1 像素。
-            // 先扣掉已知光斑和窗口半对角线，避免较暗的副图与主图粘成一个区域。
+        // null 表示无法完整扫描，不作阴性判断。
+        private fun clustered(grid: Grid, known: List<Point>): Boolean? {
+            // 先扣掉已知光斑及其柔化边缘，避免较暗的副图与主图粘成一个区域。
             val r = grid.radius + 1.5
             for (spot in known) {
-                for (y in maxOf(0, (spot.y - 1 - r).toInt())..minOf(height - 1, (spot.y - 1 + r).toInt())) {
-                    val dy = spot.y - y - 1
-                    for (x in maxOf(0, (spot.x - 1 - r).toInt())..minOf(width - 1, (spot.x - 1 + r).toInt())) {
-                        val dx = spot.x - x - 1
+                for (y in maxOf(0, (spot.y - r).toInt())..minOf(height - 1, (spot.y + r).toInt())) {
+                    val dy = spot.y - y
+                    for (x in maxOf(0, (spot.x - r).toInt())..minOf(width - 1, (spot.x + r).toInt())) {
+                        val dx = spot.x - x
                         if (dx * dx + dy * dy <= r * r) scores[y * width + x] = 0
                     }
                 }
             }
             val centers = ArrayList<Point>()
             for (i in scores.indices) {
-                if ((scores[i].toInt() and 255) < threshold) continue
-                if (!regions.collect(i, threshold, allowLarge = true)) return true
+                if (scores[i].toInt() == 0) continue
+                if (!regions.collect(i, allowLarge = true)) return null
                 val w = regions.right - regions.left + 1
                 val h = regions.bottom - regions.top + 1
                 if (regions.area !in 6..MAX_AREA || maxOf(w, h) > 2 * minOf(w, h) || 2 * regions.area < w * h) {
                     continue
                 }
-                val spot = Point((regions.left + regions.right) / 2.0 + 1, (regions.top + regions.bottom) / 2.0 + 1)
+                val spot = Point((regions.left + regions.right) / 2.0, (regions.top + regions.bottom) / 2.0)
                 if (known.any { (it - spot).length < grid.radius * 1.5 }) continue
                 centers.add(spot)
                 // 不在任意数量的杂乱光点中穷举组合，也不截断候选后继续给出读数。
-                if (centers.size > 96) return true
+                if (centers.size > 96) return null
             }
             centers.sortBy { it.y }
             return repeated(centers)
@@ -615,7 +624,7 @@ object QuickCheck {
             var indistinct = false
             for (start in mask.indices) {
                 if (mask[start].toInt() == 0) continue
-                if (!regions.collect(start, threshold = 1, allowLarge = false)) {
+                if (!regions.collect(start, allowLarge = false)) {
                     return QuickResult.Retry("亮区连成一片，请避开眩光，稍微退后重试。")
                 }
                 val area = regions.area

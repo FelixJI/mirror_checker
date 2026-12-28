@@ -527,6 +527,7 @@ class QuickCheckTest {
         val main = capture(grid(28.0, 26.0), radius = 3.0)
         fun evaluate(
             angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, centered: Boolean = false,
+            background: (Int, Int) -> Int = { _, _ -> 20 },
         ): QuickResult {
             val small = capture(
                 grid(14.0, 16.0, angle).map { if (centered) it else Point(it.x - 139.5, it.y + 0.5) },
@@ -540,7 +541,7 @@ class QuickCheckTest {
                         lit && large.raw8[i] != main.off.raw8[i] -> 180
                         includeSecond && (lit || fixed) && other.raw8[i] != small.off.raw8[i] ->
                             if (lit) level else level - 4
-                        lit -> 20
+                        lit -> background(i % large.width, i / large.width)
                         else -> 24
                     }.toByte()
                 })
@@ -555,6 +556,17 @@ class QuickCheckTest {
         retry(evaluate(37.0, 40, true), "重影")
         retry(evaluate(0.0, 40, true, centered = true), "重影")
         retry(evaluate(90.0, 40, true, fixed = true), "重影")
+        // 条纹穿过副图或只出现在画面上下两端，都不能掩盖较小的第二套点阵。
+        fun checkStripes(level: Int = 55, background: (Int, Int) -> Int) {
+            val one = evaluate(0.0, level, false, background = background) as QuickResult.Reading
+            assertEquals(Direction.WIDER, one.direction)
+            retry(evaluate(0.0, level, true, background = background), "重影")
+        }
+        checkStripes { x, y -> if (x < 164 && y % 8 < 4) 40 else 20 }
+        checkStripes(level = 32) { x, y ->
+            if (x < 164 && (y < 168 || y >= 232) && y % 6 < 3) 40 else 20
+        }
+        checkStripes { _, y -> if ((y < 136 || y >= 264) && y % 8 < 4) 50 else 20 }
     }
 
     @Test
