@@ -565,6 +565,26 @@ class QuickCheckTest {
             assertEquals(Direction.WIDER, one.direction)
             retry(evaluate(0.0, level, true, center = center, scale = scale, background = background), "重影")
         }
+        // 渐变横纹以及稍倾斜的条纹。带噪时同时检查暗部截断和对角斜纹。
+        val random = Random(31)
+        val jitter = IntArray(160 * 400) { random.nextInt(-4, 5) }
+        fun ramp(shift: (Int) -> Int, noisy: Boolean = false) {
+            checkStripes { x, y ->
+                val phase = (y + shift(x)) % 8
+                val level = if (phase in 3..6) 9 + 6 * phase else 20
+                if (x >= 160) 20 else level + if (noisy) jitter[160 * y + x] else 0
+            }
+        }
+        ramp({ 0 })
+        ramp({ it / 8 })
+        ramp({ 0 }, noisy = true)
+        ramp({ it }, noisy = true)
+        // 亮带边缘和圆点等亮，不能只靠提取图中最亮的少数像素。
+        checkStripes { x, y -> if (x < 160 && y % 8 >= 3) 27 + 4 * (y % 8) else 20 }
+        checkStripes { x, _ ->
+            val phase = (x + 5) % 7
+            if (x < 160 && phase in 1..3) 25 + 6 * phase else 20
+        }
         // 每排测量点和验证点均与细线相接，副图在画角仍完整入镜。
         for (right in listOf(false, true)) for (bottom in listOf(false, true)) {
             val center = Point(if (right) 461.5 else 17.5, if (bottom) 371.5 else 27.5)

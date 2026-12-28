@@ -384,6 +384,21 @@ object QuickCheck {
             return 255
         }
 
+        // 条纹和斜坡会拉大亮度分位差。用相邻两行的水平差之差估计噪声，
+        // 横竖纹和线性斜坡会相消。复用直方图，须在亮度分位数取完后再算。
+        private fun noiseLevel(frame: ByteArray, before: ByteArray?, x0: Int, y0: Int, x1: Int, y1: Int): Int {
+            // 估计噪声时保留负的帧差，截为零会把暗部误判为无噪声。
+            fun slope(image: ByteArray, i: Int) = (image[i].toInt() and 255) - (image[i - 1].toInt() and 255)
+            fun residual(image: ByteArray, i: Int) = slope(image, i) - slope(image, i - width)
+            hist.fill(0)
+            for (y in y0 + 1 until y1) for (x in x0 + 1 until x1) {
+                val i = y * width + x
+                val change = residual(frame, i) - if (before == null) 0 else residual(before, i)
+                hist[abs(change).coerceAtMost(255)]++
+            }
+            return quantile((x1 - x0 - 1) * (y1 - y0 - 1) / 2)
+        }
+
         // 大区块能容纳大光点，小区块能避开远处的条纹。
         // 直接检查原始亮度，避免微弱小点与旁边的亮纹被窗口平均到一起。
         // 同样检查正向帧差，找出固定纹理中随屏幕切换的光点。
@@ -460,11 +475,14 @@ object QuickCheck {
                 // 若一侧跨过明暗纹的分界，不把整条明暗落差当成噪声。
                 val level = quantile(n * 7 / 10)
                 val spread = minOf(quantile(n * 17 / 20) - level, level - quantile(n * 11 / 20))
-                val threshold = level + maxOf(4, 5 * spread)
-                // 区块中超过六成像素同亮度时，分位差可能来自条纹和光点自身。
-                // 亮心另用中位数作底，仍须满足八个方向的亮度变化。
+                val bright = quantile(n * 19 / 20)
                 val middle = quantile(n / 2)
-                val floor = middle + if (hist[middle] > n * 3 / 5) 5 else maxOf(5, spread * 6)
+                val flat = hist[middle] > n * 3 / 5
+                val noise = if (spread == 0) 0 else noiseLevel(frame, before, x0, y0, x1, y1)
+                // 明显亮于绝大部分背景的零散光点仍可独立成斑。
+                val threshold = minOf(level + maxOf(4, 5 * spread), bright + maxOf(4, noise))
+                // 与亮纹相连时另找亮心，仍须满足八个方向的亮度变化。
+                val floor = middle + if (flat) 5 else maxOf(5, 6 * minOf(spread, noise))
                 for (y in y0 until y1) for (x in x0 until x1) {
                     val i = y * width + x
                     val value = scores[i].toInt() and 255
