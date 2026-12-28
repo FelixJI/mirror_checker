@@ -132,6 +132,29 @@ object QuickCheck {
         private val mask = BooleanArray(width * height)
         private val queue = IntArray(MAX_AREA)
 
+        // 亮帧中选中的区域，在暗帧是否已经比四周亮？整体增益变化也会让静态点阵通过帧差。
+        private fun presentInDark(dark: ByteArray, area: Int, left: Int, top: Int, right: Int, bottom: Int): Boolean {
+            var total = 0
+            for (i in 0 until area) total += dark[queue[i]].toInt() and 255
+            val inside = total.toDouble() / area
+            // 分别检查四边，明暗条纹或单个边缘不能算作暗帧中的圆点。
+            fun brighterThan(xs: IntRange, ys: IntRange): Boolean {
+                var sum = 0
+                var count = 0
+                for (y in ys) for (x in xs) {
+                    sum += dark[y * width + x].toInt() and 255
+                    count++
+                }
+                return count > 0 && inside > sum.toDouble() / count
+            }
+            val dx = (right - left + 1) / 2
+            val dy = (bottom - top + 1) / 2
+            return brighterThan(left..right, maxOf(0, top - dy) until top) &&
+                brighterThan(left..right, bottom + 1..minOf(height - 1, bottom + dy)) &&
+                brighterThan(maxOf(0, left - dx) until left, top..bottom) &&
+                brighterThan(right + 1..minOf(width - 1, right + dx), top..bottom)
+        }
+
         fun findDots(dark: ByteArray, lit: ByteArray, dots: MutableList<Dot>): QuickResult.Retry? {
             fun delta(i: Int) = (lit[i].toInt() and 255) - (dark[i].toInt() and 255)
 
@@ -163,6 +186,7 @@ object QuickCheck {
 
             var malformed = false
             var unresolved = 0
+            var existing = 0
             for (start in mask.indices) {
                 if (!mask[start]) continue
                 var head = 0
@@ -214,11 +238,13 @@ object QuickCheck {
                 }
                 // 低分辨率下小圆偶尔占满整个像素框，仍须有足够的其余圆点可辨。
                 if (fill > MAX_FILL) unresolved++
+                if (presentInDark(dark, area, minX, minY, maxX, maxY)) existing++
                 dots.add(Dot(center, area))
                 if (dots.size > 12) return QuickResult.Retry("发现多余亮点，请避开重影和其他反光物后重试。")
             }
             return when {
                 unresolved > MAX_UNRESOLVED_DOTS -> QuickResult.Retry("圆点形状难以辨认，请稍微靠近镜面后重试。")
+                dots.size == 12 && existing >= 8 -> QuickResult.Retry("背景中已有相似亮点，请换个位置，避开反光和灯阵。")
                 dots.size == 12 -> null
                 malformed -> QuickResult.Retry("圆点形状不清，请擦净前摄并拿稳手机后重试。")
                 else -> QuickResult.Retry("点阵不完整，请正对镜面，确保全部亮点都在画面内。")

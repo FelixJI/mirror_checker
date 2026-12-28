@@ -91,11 +91,24 @@ internal fun QuickCheckScreen(activity: MainActivity, onTools: () -> Unit) {
         }
     }
 
+    // 从点击开始到完成始终由同一个观察器守住交接窗口，包括 Surface 还未就绪的那一帧。
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE && (page == CheckPage.Countdown || page is CheckPage.Capture)) {
+                page = CheckPage.Retry("应用离开前台，本次快检已中止。请重新开始。")
+            }
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+
     val current = page
     if (current is CheckPage.Capture) {
         FullscreenAcquisition(activity, current.selection, "正在快检，点按屏幕取消。", capture = {
+            check(page === current) { "本次快检已中止。" }
             measureReflection(activity, current.selection)
         }) { result, error ->
+            if (page !== current) return@FullscreenAcquisition
             page = when (result) {
                 is QuickResult.Reading -> CheckPage.Result(result)
                 is QuickResult.Retry -> CheckPage.Retry(result.advice)
@@ -166,24 +179,14 @@ private fun CheckButton(label: String, onClick: () -> Unit) {
 @Composable
 private fun Countdown(activity: MainActivity, advance: (CheckPage) -> Unit) {
     var seconds by remember { mutableIntStateOf(4) }
-    var interrupted by remember { mutableStateOf(false) }
     fun cancel() {
-        interrupted = true
         advance(CheckPage.Retry("倒计时已中止。请回到应用后重新开始。"))
-    }
-    DisposableEffect(activity) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) cancel()
-        }
-        activity.lifecycle.addObserver(observer)
-        onDispose { activity.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(activity) {
         try {
             val selection = withContext(Dispatchers.IO) {
                 CaptureSelection.load(activity).firstOrNull { it.stream.size.area <= 1920L * 1080 }
             }
-            if (interrupted) return@LaunchedEffect
             if (selection == null) {
                 advance(CheckPage.Retry("未找到可用的前置相机。请检查系统相机权限，或换一部支持前摄的手机。"))
                 return@LaunchedEffect
@@ -193,7 +196,7 @@ private fun Countdown(activity: MainActivity, advance: (CheckPage) -> Unit) {
                     advance(CheckPage.Retry("请退出分屏，用全屏打开快检。"))
                     return@LaunchedEffect
                 }
-                if (interrupted || !activity.hasWindowFocus() ||
+                if (!activity.hasWindowFocus() ||
                     !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
                 ) {
                     cancel()
@@ -202,7 +205,7 @@ private fun Countdown(activity: MainActivity, advance: (CheckPage) -> Unit) {
                 delay(1000)
                 seconds--
             }
-            if (!interrupted && activity.hasWindowFocus() && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            if (activity.hasWindowFocus() && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 advance(CheckPage.Capture(selection))
             } else {
                 cancel()
@@ -230,6 +233,10 @@ private suspend fun CaptureDisplay.measureReflection(
             val id = "quick_$index"
             val (_, captured) = expose(id, next) { it.showQuickTarget(display, id, lit = index % 2 == 1) }
             val pixels = captured.data.pixels
+            // 只有 REALTIME 与提交时使用同一时钟。图像与元数据已在 CameraDiagnosticCapture 配对。
+            if (selection.camera.timestampSource == "REALTIME") {
+                check(pixels.timestampNs >= captured.submittedNs) { "曝光时间早于本次请求，请重新快检。" }
+            }
             check(pixels.width == selection.stream.size.widthPx && pixels.height == selection.stream.size.heightPx) {
                 "前摄画幅发生变化，请关闭其他相机应用后重试。"
             }

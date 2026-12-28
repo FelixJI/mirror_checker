@@ -291,7 +291,8 @@ internal fun <T : Any> FullscreenAcquisition(
         fun current(): DisplayProbe.WindowState? {
             val state = DisplayProbe.current(activity) ?: return null
             val insets = ViewCompat.getRootWindowInsets(window.decorView) ?: return null
-            if (!activity.hasWindowFocus() || state.multiWindow || !surface.holder.surface.isValid ||
+            if (!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                !activity.hasWindowFocus() || state.multiWindow || !surface.holder.surface.isValid ||
                 insets.isVisible(WindowInsetsCompat.Type.statusBars()) ||
                 insets.isVisible(WindowInsetsCompat.Type.navigationBars()) ||
                 surface.lastRenderedWidthPx != state.surface.surfaceWidthPx ||

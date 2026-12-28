@@ -131,6 +131,20 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `静态点阵仅随整帧曝光增亮不代表镜中出现了屏幕图案`() {
+        val source = capture()
+        for ((background, dot, gain) in listOf(Triple(18, 80, 2), Triple(16, 19, 13))) {
+            val dark = ByteArray(source.off.raw8.size) {
+                (if (source.on.raw8[it] == source.off.raw8[it]) background else dot).toByte()
+            }
+            val lit = ByteArray(dark.size) { (dark[it] * gain).toByte() }
+            val static = PairFrames(source.off.copy(raw8 = dark), source.on.copy(raw8 = lit))
+            retry(check(static), "背景")
+            retry(check(source, static), "背景")
+        }
+    }
+
+    @Test
     fun `无信号或暗亮帧出现相反的移动亮点`() {
         retry(check(capture(signal = 18)), "信号")
         val a = capture()
