@@ -389,6 +389,7 @@ class QuickCheckTest {
         floor: Int,
         dimming: Int = 0,
         backgroundY: Int = 1,
+        texture: (PairFrames, PairFrames) -> Unit = { _, _ -> },
     ) {
         fun pattern(centers: List<Point>, centerOn: Boolean): ByteArray {
             val result = ByteArray(480 * 400) { 20 }
@@ -416,7 +417,12 @@ class QuickCheckTest {
             }
             return PairFrames(CapturePixels(1, 480, 400, dark), CapturePixels(2, 480, 400, lit))
         }
-        fun read(doubled: Boolean) = check(pair(false, doubled), pair(true, doubled))
+        fun read(doubled: Boolean): QuickResult {
+            val a = pair(false, doubled)
+            val b = pair(true, doubled)
+            texture(a, b)
+            return check(a, b)
+        }
         assertEquals(Direction.WIDER, (read(false) as QuickResult.Reading).direction)
         retry(read(true), "重影")
     }
@@ -449,6 +455,43 @@ class QuickCheckTest {
             grid(18.0, 16.0), Point(40.2, 0.5), listOf(2.0 to 54, 0.5 to 70, 0.2 to 250),
             165..270, 165..235, floor = 48, dimming = 28,
         )
+    }
+
+    @Test
+    fun `整列亮纹不能遮住二次反射的点阵`() {
+        fun verify(period: Int, move: Int, sameDark: Boolean = false) {
+            verifyLayeredGhost(
+                grid(22.0, 20.0), Point(100.25, 0.25), listOf(2.0 to 54, 0.25 to 250),
+                100..280, 150..250, floor = 29, dimming = 9, backgroundY = 0,
+            ) { first, second ->
+                fun stripes(pair: PairFrames, shift: Int) {
+                    val dark = pair.off.raw8
+                    val lit = pair.on.raw8
+                    for (i in dark.indices) {
+                        val x = i % 480
+                        if ((x in 100..180 || x in 300..380) && (x + shift) % period == 0) {
+                            dark[i] = maxOf(dark[i].toInt() and 255, 45).toByte()
+                            lit[i] = maxOf(lit[i].toInt() and 255, 54).toByte()
+                        }
+                    }
+                }
+                stripes(first, 0)
+                stripes(second, move)
+                if (sameDark) {
+                    // 两张暗图中都保留副图。只有亮图相减才能看到移动。
+                    val a = first.off.raw8
+                    val b = second.off.raw8
+                    for (i in a.indices) {
+                        a[i] = maxOf(a[i], b[i])
+                        b[i] = a[i]
+                    }
+                }
+            }
+        }
+        verify(period = 3, move = 0)
+        verify(period = 3, move = 1)
+        verify(period = 5, move = 2)
+        verify(period = 3, move = 0, sameDark = true)
     }
 
     @Test
