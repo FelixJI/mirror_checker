@@ -528,11 +528,9 @@ class QuickCheckTest {
         val dots = grid(26.0, 24.0).map { Point(it.x - 240 + 169, it.y - 200 + 121) }
         val spot = capture(dots, radius = 3.0, width = w, height = h)
         val center = capture(dots, radius = 0.25, width = w, height = h)
-        val random = java.util.Random(59381)
-        val grain = IntArray(w * h) { random.nextInt(25) - 12 }
 
         // 亮屏时只有一块区域增亮，第二次向下移一行。随机颗粒在四帧中固定。
-        fun frame(n: Int): CapturePixels {
+        fun frame(n: Int, grain: IntArray): CapturePixels {
             val second = n > 2
             val light = if (second) spot.marked else spot.on
             val peak = if (second) center.marked else center.on
@@ -548,8 +546,15 @@ class QuickCheckTest {
                 (value + grain[i]).coerceAtMost(255).toByte()
             })
         }
-        val result = QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4))
-        assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.WIDER)
+        fun verify(seed: Long, amplitude: Int) {
+            val random = java.util.Random(seed)
+            val grain = IntArray(w * h) { random.nextInt(2 * amplitude + 1) - amplitude }
+            val result = QuickCheck.analyze(frame(1, grain), frame(2, grain), frame(3, grain), frame(4, grain))
+            assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.WIDER)
+        }
+        verify(59381, 12)
+        // 更强的颗粒偶然在四角与第四排附近出现，但两条轴线自身偏差过大。
+        verify(9, 16)
     }
 
     @Test
@@ -582,7 +587,7 @@ class QuickCheckTest {
         fun evaluate(
             angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, center: Point = separate,
             scale: Int = 1, switchMarkers: Boolean = true, edgeDrop: Int = 0,
-            edgeVariation: Int = 0,
+            edgeVariation: Int = 0, illumination: (Int, Int, Boolean) -> Int = { _, _, _ -> 0 },
             background: (Int, Int) -> Int = { _, _ -> 20 },
         ): QuickResult {
             val points = grid(14.0 * scale, 16.0 * scale, angle).map {
@@ -600,10 +605,11 @@ class QuickCheckTest {
                         lit && primary.raw8[i] != main.off.raw8[i] -> 180
                         includeSecond && (lit || fixed) && other.raw8[i] != secondary.off.raw8[i] -> {
                             val brightness = if (lit) level else level - 4
-                            if (inner.raw8[i] != core.off.raw8[i]) brightness else {
-                                val even = (i % primary.width + i / primary.width) % 2 == 0
-                                brightness - edgeDrop - if (even) edgeVariation else 0
-                            }
+                            val x = i % primary.width
+                            val y = i / primary.width
+                            val inside = inner.raw8[i] != core.off.raw8[i]
+                            val falloff = if (inside) 0 else edgeDrop + if ((x + y) % 2 == 0) edgeVariation else 0
+                            brightness - falloff + illumination(x, y, inside)
                         }
                         lit -> background(i % primary.width, i / primary.width)
                         else -> 24
@@ -658,6 +664,24 @@ class QuickCheckTest {
         retry(evaluate(0.0, 55, true, edgeDrop = 6, edgeVariation = 5, background = ::offset), "重影")
         retry(evaluate(
             17.0, 55, true, switchMarkers = false, edgeDrop = 6, edgeVariation = 7, background = ::offset,
+        ), "重影")
+        // 一部分圆点被照得更亮，或同一圆点内的亮心也跟着底纹起伏。
+        for (boost in listOf(5, 12, 32)) {
+            retry(evaluate(
+                0.0, 55, true, edgeDrop = 6, edgeVariation = 5,
+                illumination = { _, y, inside -> if (inside && y < 200) boost else 0 }, background = ::offset,
+            ), "重影")
+            retry(evaluate(
+                0.0, 55, true, switchMarkers = false, edgeDrop = 6, edgeVariation = 5,
+                illumination = { x, y, inside -> if (inside && (x + y) % 2 == 0) boost else 0 }, background = ::offset,
+            ), "重影")
+        }
+        // 明暗分界穿过圆点，外缘也会局部变亮。没有副图时同一背景仍可测。
+        fun bands(x: Int, y: Int) = if (x < 160) 23 + 4 * (y % 8 + (x + y) % 2) else 20
+        assertEquals(Direction.WIDER, (evaluate(0.0, 55, false, background = ::bands) as QuickResult.Reading).direction)
+        retry(evaluate(
+            0.0, 55, true, center = Point(100.25, 200.25), switchMarkers = false, edgeDrop = 6, edgeVariation = 5,
+            illumination = { x, _, _ -> if (x < 100) 12 else 0 }, background = ::bands,
         ), "重影")
         // 圆心既有靠近角落的，也有落在亮纹上的。只比较画面内的相邻区域。
         retry(evaluate(

@@ -12,8 +12,8 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
     private companion object {
         const val MIN_STEP = 12
         const val MAX_STEP = 28
-        // 除十字之外的六个点，允许每点平均至多 1.5 平方像素的偏差。
-        const val MAX_SQUARED_ERROR = 9
+        // 十字的两个对端和其余六处，平均每处至多偏差 1 平方像素。
+        const val MAX_SQUARED_ERROR = 8
     }
 
     private val candidates = IntArray(maxOf(256, width * height / 32))
@@ -24,7 +24,6 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
     private val lines = IntArray(512)
     private val far = IntArray(lines.size)
     private var count = 0
-    private var target = 0
 
     val full get() = count > candidates.size
 
@@ -37,11 +36,11 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
         count++
     }
 
-    // 填回原图亮度后再去掉主图。过密时拒读，不截断候选。
-    fun matches(frame: ByteArray, clearKnown: () -> Unit): Boolean {
+    // 各处光照可能不同。标记候选并去掉主图后，只核对相对位置。过密时拒读。
+    fun matches(clearKnown: () -> Unit): Boolean {
         if (count < 11) return false
         if (full) return true
-        for (i in 0 until count) scores[candidates[i]] = frame[candidates[i]]
+        for (i in 0 until count) scores[candidates[i]] = 1
         clearKnown()
         // 每格边长等于最大一步。只需检查相邻九格，避免反复扫描整幅图。
         heads.fill(-1)
@@ -54,13 +53,12 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
         }
         for (i in 0 until count) {
             val p = candidates[i]
-            target = scores[p].toInt() and 255
-            if (target != 0 && crosses(p)) return true
+            if (scores[p].toInt() != 0 && crosses(p)) return true
         }
         return false
     }
 
-    // 两条近似正交、各有三个同亮度圆点的线段在 p 相交。
+    // 两条近似正交、各有三个圆点的线段在 p 相交。
     private fun crosses(p: Int): Boolean {
         val x = p % width
         val y = p / width
@@ -73,7 +71,7 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
                 while (j >= 0) {
                     val q = candidates[j]
                     j = next[j]
-                    if (q >= p || abs((scores[q].toInt() and 255) - target) > 4) continue
+                    if (q >= p) continue
                     val ax = x - q % width
                     val ay = y - q / width
                     val a2 = ax * ax + ay * ay
@@ -87,7 +85,7 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
                         if (maxOf(a2, b2) > 2 * minOf(a2, b2) ||
                             4 * abs(ax * bx + ay * by) > maxOf(a2, b2)
                         ) continue
-                        if (fits(q, opposite, lines[k], far[k])) return true
+                        if (fits(p, q, opposite, lines[k], far[k])) return true
                     }
                     if (size == lines.size) return true
                     far[size] = opposite
@@ -105,7 +103,7 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
         for (row in maxOf(0, y - 2)..minOf(height - 1, y + 2)) {
             for (col in maxOf(0, x - 2)..minOf(width - 1, x + 2)) {
                 val i = row * width + col
-                if (abs((scores[i].toInt() and 255) - target) > 4) continue
+                if (scores[i].toInt() == 0) continue
                 val distance = (col - x) * (col - x) + (row - y) * (row - y)
                 if (distance < cost) {
                     if (distance == 0) return i
@@ -119,15 +117,14 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
 
     // 从两条线的端点估计中心和步长，再查四个角与任意一侧的第四排。
     // 已有十字形五个点，其余七个中至少再命中六个。
-    private fun fits(p: Int, q: Int, r: Int, s: Int): Boolean {
+    private fun fits(center: Int, p: Int, q: Int, r: Int, s: Int): Boolean {
         val x = (p % width + q % width + r % width + s % width) / 4.0
         val y = (p / width + q / width + r / width + s / width) / 4.0
         val ax = (q % width - p % width) / 2.0
         val ay = (q / width - p / width) / 2.0
         val bx = (s % width - r % width) / 2.0
         val by = (s / width - r / width) / 2.0
-        // 拟合偏差按像素距离的平方累加。忽略最差的一处，同时要求其余六处
-        // 均方误差受限，避免在颗粒密集处每个格点都勉强擦到一个亮点。
+        // 拟合偏差按像素距离的平方累加。七个外围点只忽略偏差最大的一处。
         fun error(i: Int, j: Int): Int {
             val col = (x + i * ax + j * bx).roundToInt()
             val row = (y + i * ay + j * by).roundToInt()
@@ -138,16 +135,23 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
             return dx * dx + dy * dy
         }
 
-        var corners = 0
+        // 十字两轴的对端也必须落在预测位置附近，防止先用偶合的散点拼出歪斜的十字。
+        fun across(a: Int, b: Int): Int {
+            val dx = a % width + b % width - 2 * (center % width)
+            val dy = a / width + b / width - 2 * (center / width)
+            return dx * dx + dy * dy
+        }
+        var baseCost = across(p, q) + across(r, s)
+        if (baseCost > MAX_SQUARED_ERROR) return false
         var worst = 0
         for (i in -1..1 step 2) for (j in -1..1 step 2) {
             val e = error(i, j)
-            corners += e
+            baseCost += e
             worst = maxOf(worst, e)
-            if (corners - worst > MAX_SQUARED_ERROR) return false
+            if (baseCost - worst > MAX_SQUARED_ERROR) return false
         }
         fun fourth(d: Int, vertical: Boolean): Boolean {
-            var cost = corners
+            var cost = baseCost
             var outlier = worst
             for (k in -1..1) {
                 val e = if (vertical) error(d, k) else error(k, d)

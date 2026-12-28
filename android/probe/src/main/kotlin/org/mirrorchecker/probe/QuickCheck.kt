@@ -440,7 +440,7 @@ object QuickCheck {
             smallGrid.reset()
             if (check(LARGE_TILE) != false) return true
             // clustered 扫完后 scores 已经清空，复用这张掩码索引原图上的小圆点。
-            if (before == null && smallGrid.matches(frame) { clearKnown(grid, known) }) return true
+            if (before == null && smallGrid.matches { clearKnown(grid, known) }) return true
             return when (check(32)) {
                 null -> true
                 false -> false
@@ -454,12 +454,13 @@ object QuickCheck {
                 return ((frame[i].toInt() and 255) - base).coerceAtLeast(0)
             }
 
-            // 亮纹可能比圆点更亮。紧贴圆心的像素若自身亮度相近，且各方向均向外变暗，
-            // 先作为小光斑候选，仍须通过多行多列的间距检查。
-            // 默认要求外圈亮度接近。给定原图中值时允许边缘起伏，随后必须再核对整套点阵。
+            // 普通光斑要求亮心内部、外圈内部各自亮度相近。复核原图小点阵时，
+            // 同一圆点也可能明暗不均，按亮心最暗的像素估计对比，避免单个高光抬高读数。
+            // 取符合条件的各个亮心中对比最强的一个，随后还要核对整套点阵。
             fun roundPeak(i: Int, background: Int = -1): Int {
                 val strict = background < 0
                 val value = signal(i)
+                var best = 0
                 next@ for (profile in profiles) {
                     var low = value
                     var high = value
@@ -467,16 +468,20 @@ object QuickCheck {
                         val v = signal(i + d)
                         low = minOf(low, v)
                         high = maxOf(high, v)
-                        if (high - low > (if (strict) 3 else 4)) continue@next
+                        if (strict && high - low > 3) continue@next
+                        if (!strict && low < background + 8) continue@next
                     }
                     // 正差里的零值可能来自截断，不能作为外圈亮度一致的证据。
                     var total = 0
+                    var brighter = 0
                     var least = 255
                     var most = 0
                     for (d in profile.edge) {
                         val v = signal(i + d)
                         if (!strict) {
-                            if (v > maxOf(high, low + 2) || v < background - 8) continue@next
+                            if (v < background - 8) continue@next
+                            // 明暗分界可能穿过圆点，允许一处外缘比亮心更亮。
+                            if (v > low + 2 && ++brighter > 1) continue@next
                             total += v
                             continue
                         }
@@ -487,16 +492,21 @@ object QuickCheck {
                     }
                     if (strict) return low
                     // 八个外圈像素平均至少低两级，按中心一份、外圈三份加权仍高出背景四级。
-                    val darker = total <= 4 * (high + low - 4)
-                    if (darker && 3 * total + 8 * low >= 32 * (background + 4)) return low
+                    val darker = total <= 8 * (low - 2)
+                    if (darker && 3 * total + 8 * low >= 32 * (background + 4)) {
+                        if (low == value) return low
+                        best = maxOf(best, low)
+                    }
                 }
-                return 0
+                return best
             }
 
             // 与沿八个方向平移三到六像素的 3×3 片区比较，排除延续的亮纹。
             // 阶梯斜纹可能在不同侧延续。若两侧整片都明显不同，即使单个像素
             // 恰好与一侧接近也保留。画面边缘只用看得见的一侧。
-            fun standsOut(i: Int, value: Int): Boolean {
+            fun standsOut(i: Int, middle: Int): Boolean {
+                val value = roundPeak(i, middle)
+                if (value == 0) return false
                 val px = i % width
                 val py = i / width
                 fun visible(x: Int, y: Int) = x in 1 until width - 1 && y in 1 until height - 1
@@ -537,9 +547,16 @@ object QuickCheck {
                         count++
                     }
                 }
-                if (surround > count * (value - 7)) return false
+                if (count == 0 || surround > count * (value - 7)) return false
                 var core = 0
-                for (dy in -1..1) for (dx in -1..1) core += signal(i + dy * width + dx)
+                // 颗粒噪声常把深色像素夹在高光中间。允许一个边角落在暗底纹上。
+                var dim = 0
+                val floor = surround / count - 8
+                for (dy in -1..1) for (dx in -1..1) {
+                    val sample = signal(i + dy * width + dx)
+                    if (sample < floor && ++dim > 1) return false
+                    core += sample
+                }
                 // 颗粒背景中要求整片抬升。若亮心本身明显突出，允许边缘更暗。
                 val margin = if (surround <= count * (value - 13)) 3 else 5
                 return (core - 9 * margin) * count >= 9 * surround
@@ -701,9 +718,7 @@ object QuickCheck {
                     // 原图里较弱的小亮心可能混在底纹中。只采集一次，不沿用截断的正差。
                     if (before == null && side == LARGE_TILE && value >= middle + 8 && !smallGrid.full &&
                         x in 2 until width - 2 && y in 2 until height - 2 &&
-                        value + 4 >= signal(i - 1) && value + 4 >= signal(i + 1) &&
-                        value + 4 >= signal(i - width) && value + 4 >= signal(i + width) &&
-                        roundPeak(i, middle) > 0 && standsOut(i, value)
+                        standsOut(i, middle)
                     ) {
                         smallGrid.add(i)
                     }
