@@ -344,6 +344,37 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `局部背景变亮时两套低对比度重影不能冒充原地切换`() {
+        val base = capture(radius = 5.0)
+        fun shifted(dx: Int) = capture(grid().map { Point(it.x + dx, it.y) }, radius = 5.0)
+        fun pair(pattern: CapturePixels, ghost: CapturePixels, start: Int, light: Int): PairFrames {
+            val dark = ByteArray(base.off.raw8.size) { i ->
+                if (ghost.raw8[i] == base.off.raw8[i]) 20 else light.toByte()
+            }
+            val lit = ByteArray(dark.size) { i ->
+                when {
+                    pattern.raw8[i] != base.off.raw8[i] || ghost.raw8[i] != base.off.raw8[i] -> light.toByte()
+                    i % 480 in start..start + 238 && i / 480 in 101..299 -> 40
+                    else -> 20
+                }
+            }
+            return PairFrames(base.off.copy(raw8 = dark), pattern.copy(raw8 = lit))
+        }
+
+        // 同一批低对比度目标，去掉重影后仍允许读取。
+        val cleanA = pair(base.on, base.off, 80, 70)
+        val cleanB = pair(base.marked, base.off, 162, 70)
+        assertEquals(Direction.WIDER, (check(cleanA, cleanB) as QuickResult.Reading).direction)
+
+        // 最暗一档的帧间增亮达 50，但原图圆点相对局部背景只亮了 30。
+        for (light in listOf(70, 72, 84)) {
+            val first = pair(base.on, shifted(-82).marked, 80, light)
+            val second = pair(base.marked, shifted(82).on, 162, light)
+            retry(check(first, second), "重影")
+        }
+    }
+
+    @Test
     fun `只要验证位置亮暗互换允许测量点亮度达到上限`() {
         val base = capture()
         fun clipped(frame: CapturePixels) = frame.copy(raw8 = ByteArray(frame.raw8.size) {

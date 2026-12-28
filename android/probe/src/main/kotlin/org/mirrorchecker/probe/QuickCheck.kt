@@ -101,8 +101,8 @@ object QuickCheck {
         if (abs(first.core - second.core) > MIN_CONTRAST || abs(first.ring - second.ring) > MIN_CONTRAST) {
             return QuickResult.Retry("两次拍摄的光照变化过大，请避开强光和阴影，稳定后重试。")
         }
-        if (hasExtraSpots(lit1, a) || hasExtraSpots(lit2, b)) {
-            return QuickResult.Retry("发现重影或其他亮点，请更换位置，避开灯光反射并支稳手机。")
+        if (!rawPatternMatches(lit1, a, first) || !rawPatternMatches(lit2, b, second)) {
+            return QuickResult.Retry("亮图不清楚或有重影，请避开灯光反射，稍微退后，让点阵周围留出空间。")
         }
         val horizontal = (a.horizontal + b.horizontal) / 2
         val vertical = (a.vertical + b.vertical) / 2
@@ -221,9 +221,9 @@ object QuickCheck {
         )
     }
 
-    // 帧差可能抹掉一整套重影。用点距确定采样范围，在原始亮图中找遗漏的独立亮斑，
-    // 不假定第二套图案的方向或位移。容许少量杂光，四处以上先移位重拍。
-    private fun hasExtraSpots(frame: CapturePixels, grid: Grid): Boolean {
+    // 帧差可能抹掉一整套重影。原始亮图须能独立确认全部测量点和验证点，
+    // 并用完全相同的局部对比度和形状要求找额外亮斑，不让主点阵享有更低的门槛。
+    private fun rawPatternMatches(frame: CapturePixels, grid: Grid, signal: PatternSignal): Boolean {
         // 重影可能比检测出的圆点更细或更粗。步长和内采样按最小允许半径取，
         // 外采样越过最大允许半径，给离散采样留出余量。
         val pitch = sqrt(grid.horizontal * grid.vertical)
@@ -234,9 +234,10 @@ object QuickCheck {
         val diagonal = (outer / sqrt(2.0)).roundToInt()
         val w = frame.width
         val directions = intArrayOf(outer, outer * w, diagonal * (w + 1), diagonal * (w - 1))
-        val minDrop = MIN_CONTRAST // 额外亮斑也须达到独立光点的最小信号，避开细碎纹理。
-        val seen = (grid.centers + grid.markers).toMutableList()
-        val expected = seen.size
+        val minDrop = (signal.contrast / 2).toInt().coerceIn(MIN_CONTRAST / 2, MIN_CONTRAST)
+        val expected = grid.centers + grid.markers
+        val confirmed = BooleanArray(expected.size)
+        val extra = ArrayList<Point>(4)
         fun value(i: Int) = frame.raw8[i].toInt() and 255
 
         for (y in outer until frame.height - outer step stride) {
@@ -257,12 +258,16 @@ object QuickCheck {
                 }
                 if (blocked > 2) continue
                 val spot = Point(x.toDouble(), y.toDouble())
-                if (seen.any { (it - spot).length <= 1.5 * grid.radius }) continue
-                seen.add(spot)
-                if (seen.size - expected >= 4) return true
+                val match = expected.indexOfFirst { (it - spot).length <= 1.5 * grid.radius }
+                if (match >= 0) {
+                    confirmed[match] = true
+                } else if (extra.none { (it - spot).length <= 1.5 * grid.radius }) {
+                    extra.add(spot)
+                    if (extra.size >= 4) return false
+                }
             }
         }
-        return false
+        return confirmed.all { it }
     }
 
     private fun fit(dots: List<Dot>): Grid? {
