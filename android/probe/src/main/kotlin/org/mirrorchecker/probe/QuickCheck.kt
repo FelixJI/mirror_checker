@@ -226,12 +226,10 @@ object QuickCheck {
     // 帧差可能抹掉一整套重影。原始亮图须能独立确认全部测量点和验证点，
     // 并用完全相同的局部对比度和形状要求找额外亮斑，不让主点阵享有更低的门槛。
     private fun rawPatternMatches(frame: CapturePixels, grid: Grid, signal: PatternSignal): Boolean {
-        // 重影可能比检测出的圆点更细或更粗。步长和内采样按最小允许半径取，
-        // 外采样越过最大允许半径，给离散采样留出余量。
+        // 以最小允许半径的一半为网格步长。小圆落在像素之间时，亮心在某一轴上
+        // 可能只剩两个像素。取相邻网格围成的四角，不要求圆心对准某个像素。
         val pitch = sqrt(grid.horizontal * grid.vertical)
-        val smallest = radiusFraction.start * pitch
-        val stride = maxOf(1, (smallest * 0.5).toInt())
-        val inner = maxOf(1, (smallest * 0.4).toInt())
+        val stride = maxOf(1, (radiusFraction.start * pitch * 0.5).toInt())
         val outer = (radiusFraction.endInclusive * pitch * 1.4).roundToInt()
         val diagonal = (outer / sqrt(2.0)).roundToInt()
         val w = frame.width
@@ -242,34 +240,33 @@ object QuickCheck {
         val expected = grid.centers + grid.markers
         val confirmed = BooleanArray(expected.size)
         fun value(i: Int) = frame.raw8[i].toInt() and 255
-        fun around(x: Int, y: Int) = value(y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1))
 
-        // 只要求亮心完整。外圈越界时采样到画幅边缘，不能漏查整排靠边的重影。
-        for (y in inner until h - inner step stride) {
-            candidate@ for (x in inner until w - inner step stride) {
+        // 对照区域取同尺寸四角的平均，抑制单像素起伏。越界时只采样到画幅边缘。
+        fun background(x: Int, y: Int): Int {
+            val left = x.coerceIn(0, w - 1)
+            val right = (x + stride).coerceIn(0, w - 1)
+            val top = y.coerceIn(0, h - 1) * w
+            val bottom = (y + stride).coerceIn(0, h - 1) * w
+            return (value(top + left) + value(top + right) + value(bottom + left) + value(bottom + right)) / 4
+        }
+
+        for (y in 0 until h - stride step stride) {
+            candidate@ for (x in 0 until w - stride step stride) {
                 val i = y * w + x
-                val level = value(i) - minDrop
-                if (level < 0 || (around(x - outer, y) > level && around(x + outer, y) > level)) continue
-                // 亮心要有面积，四条直径都至少有一端变暗，排除孤立噪点、直线及亮面边界。
-                val horizontal = minOf(value(i - inner), value(i + inner))
-                val vertical = minOf(value(i - inner * w), value(i + inner * w))
-                // 圆心落在两像素之间时，亮的两个角可能相邻。取四角的第二大值，
-                // 只要求至少两个角亮，不限定它们在同一对角线上。
-                val nw = value(i - inner * (w + 1))
-                val ne = value(i - inner * (w - 1))
-                val se = value(i + inner * (w + 1))
-                val sw = value(i + inner * (w - 1))
-                val corners = maxOf(minOf(nw, ne), minOf(sw, se), minOf(maxOf(nw, ne), maxOf(sw, se)))
-                val limit = minOf(level, minOf(horizontal, vertical, corners) - minDrop)
+                val j = i + stride * w
+                val core = minOf(minOf(value(i), value(i + stride)), minOf(value(j), value(j + stride)))
+                val limit = core - minDrop
+                if (limit < 0) continue
+                // 四条直径都至少一端变暗，八个方向中至少六处变暗，排除线段和亮面边缘。
                 var blocked = 0
                 for (d in stepX.indices) {
-                    val left = around(x - stepX[d], y - stepY[d]) > limit
-                    val right = around(x + stepX[d], y + stepY[d]) > limit
+                    val left = background(x - stepX[d], y - stepY[d]) > limit
+                    val right = background(x + stepX[d], y + stepY[d]) > limit
                     if (left && right) continue@candidate
                     if (left || right) blocked++
                 }
                 if (blocked > 2) continue
-                val spot = Point(x.toDouble(), y.toDouble())
+                val spot = Point(x + stride * 0.5, y + stride * 0.5)
                 val match = expected.indexOfFirst { (it - spot).length <= 1.5 * grid.radius }
                 if (match < 0) return false
                 confirmed[match] = true

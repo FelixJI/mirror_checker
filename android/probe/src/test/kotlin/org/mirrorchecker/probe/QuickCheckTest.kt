@@ -349,6 +349,30 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `圆点随网格同比拉伸时额外的亮点可能只剩两行或两列`() {
+        for (turn in listOf(false, true)) {
+            fun shifted(x: Double, y: Double): PairFrames {
+                val dots = grid(16.0, 14.0).map {
+                    if (turn) Point(240 + (it.y - 200) + y, 200 + (it.x - 240) + x)
+                    else Point(it.x + x, it.y + y)
+                }
+                return capture(dots, radius = 1.55) { u, v ->
+                    val across = (if (turn) v else u) * 7 / 8
+                    val down = if (turn) u else v
+                    across * across + down * down <= 1.55 * 1.55
+                }
+            }
+
+            val a = shifted(-0.4, -0.5)
+            val b = shifted(0.4, 0.5)
+            assertEquals(Direction.WIDER, (check(a, b) as QuickResult.Reading).direction)
+            val first = overlay(a.off, a.on, shifted(-99.5, -0.5).marked)
+            val second = overlay(b.off, b.marked, shifted(99.5, 0.5).on)
+            retry(check(first, second), "重影")
+        }
+    }
+
+    @Test
     fun `只有八个像素的主圆点不足以排除采样后只剩四个像素的重影`() {
         val grid = grid(16.0, 14.0).map { Point(it.x + 0.10, it.y + 0.05) }
         retry(check(capture(grid, radius = 1.49)), "靠近")
