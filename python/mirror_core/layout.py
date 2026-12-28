@@ -23,7 +23,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .contracts import SCHEMA_VERSION, PROVENANCES, ContractError, check_enum, check_identifier, check_number
 from .session import validate_layout_document
@@ -583,31 +583,33 @@ def _write_tmp(tmp: Path, data: bytes) -> None:
         os.fsync(fh.fileno())
 
 
-def _write_index(path: Path, data: bytes, damaged: bytes | None) -> None:
+def _wait_for_index(exc: OSError, waits: Iterator[float]) -> bool:
+    """索引读取和替换共用一份等待预算。Windows 的文件读取有时只报告 EACCES。"""
+    code = getattr(exc, "winerror", None)
+    if code not in (5, 32, 33) and not (code is None and os.name == "nt" and exc.errno == errno.EACCES):
+        return False
+    delay = next(waits, None)
+    if delay is None:
+        return False
+    time.sleep(delay)
+    return True
+
+
+def _write_index(path: Path, data: bytes, damaged: bytes | None, waits: Iterator[float]) -> None:
     """在登记锁内原子刷新派生索引。不可覆盖的布局记录不走此路径。"""
     tmp = _tmp_path(path)
     try:
         _write_tmp(tmp, data)
-        # Windows 上，即使只读者也可能短暂阻止替换。只重试替换，不重发记录或重写临时文件。
-        waits = iter((0.02, 0.04, 0.08, 0.16, 0.24))
         while True:
             try:
                 os.replace(tmp, path)
                 return
             except OSError as exc:
-                delay = next(waits, None)
-                if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                if not _wait_for_index(exc, waits):
                     raise
-                time.sleep(delay)
-                # 等待期间可能有人换入了其他文件。保持原有检查，只允许修复刚备份的损坏内容。
-                if _check_registry_files(path.parent, retry=damaged is not None) != damaged:
+                # 等待期间可能有人换入了其他文件。只允许修复刚备份的损坏内容。
+                if _check_registry_files(path.parent, retry=damaged is not None, waits=waits) != damaged:
                     raise ContractError(f"{path}: 原索引在等待中变化，请先核对当前文件与备份")
-    except (OSError, ContractError) as exc:
-        if damaged is not None or isinstance(exc, ContractError):
-            advice = "请保留原件和备份，先复制整个登记目录并核对内容。"
-        else:
-            advice = "请检查占用、权限与剩余空间，排除问题后用同一份登记数据重试。"
-        raise ContractError(f"{path}: 布局记录已保存，索引未更新（{exc}）。{advice}") from exc
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -695,8 +697,7 @@ def _registry_lock(registry_dir: Path):
         while not _lock_call(lock, acquire):
             if time.monotonic() > deadline:
                 raise ContractError(
-                    f"{lock}: 登记表索引锁正被其他进程更新（等待 {LOCK_WAIT_S:g} s 超时）；"
-                    "布局记录本身已安全发布，可重试 register 或用 load_registry(refresh=True) 重建索引"
+                    f"{lock}: 登记表索引锁正被其他进程更新（等待 {LOCK_WAIT_S:g} s 超时）"
                 )
             time.sleep(0.05)
         try:
@@ -757,23 +758,29 @@ def rebuild_index(registry_dir: str | Path) -> dict:
     return index
 
 
-def _check_registry_files(folder: Path, retry: bool) -> bytes | None:
+def _check_registry_files(folder: Path, retry: bool, waits: Iterator[float]) -> bytes | None:
     """仅允许替换登记器产生的索引。记录集合可能因中断而与索引不同。"""
     index, lock = folder / INDEX_NAME, folder / LOCK_NAME
-    if index.is_symlink() or lock.is_symlink() or (lock.exists() and (not lock.is_file() or lock.stat().st_size)):
-        raise ContractError(f"{folder}: index.json 或 index.lock 不是普通登记文件，请保留原件并换目录")
-    if not index.exists():
-        return
+    while True:
+        try:
+            if index.is_symlink() or lock.is_symlink() or (lock.exists() and (not lock.is_file() or lock.stat().st_size)):
+                raise ContractError(f"{folder}: index.json 或 index.lock 不是普通登记文件，请保留原件并换目录")
+            if not index.exists():
+                return None
+            original = index.read_bytes()
+            break
+        except OSError as exc:
+            if not _wait_for_index(exc, waits):
+                raise ContractError(f"{index}: 不能读取原索引（{exc}）") from exc
 
     try:
-        original = index.read_bytes()
         prior = json.loads(original.decode("utf-8"))
     except json.JSONDecodeError as exc:
         # 原登记器允许原样重试来修复坏缓存。仅在已有登记目录、同一记录重试时保留此路径。
         if retry and lock.exists():
             return original
         raise ContractError(f"{index}: 索引损坏，请保留原件并核对登记目录") from exc
-    except (OSError, UnicodeError) as exc:
+    except UnicodeError as exc:
         raise ContractError(f"{index}: 不能读取原索引（{exc}）") from exc
     if (not isinstance(prior, dict) or prior.get("schema_version") != SCHEMA_VERSION
             or prior.keys() - {"layouts", "schema_version", "unreadable"}
@@ -796,7 +803,8 @@ def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool,
     registry_dir = Path(registry_dir)
     registry_dir.mkdir(parents=True, exist_ok=True)
     path = registry_dir / f"{layout['layout_id']}.json"
-    _check_registry_files(registry_dir, retry=path.is_file())
+    waits = iter((0.02, 0.04, 0.08, 0.16, 0.24))
+    _check_registry_files(registry_dir, retry=path.is_file(), waits=waits)
     try:
         created = _publish_no_replace(path, _json_bytes(layout))
     except OSError as exc:
@@ -811,14 +819,27 @@ def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool,
                 f"{path}: 该安装记录已存在且内容不同；登记不覆盖历史，"
                 "条带移动/重贴/重印后请使用新的 installation_id"
             )
-    with _registry_lock(registry_dir):
-        damaged = _check_registry_files(registry_dir, retry=not created)
+    # 只有记录已发布或核对为同一份数据后，才可以向用户确认记录已保存。
+    damaged = None
+    written = False
+    try:
+        with _registry_lock(registry_dir):
+            damaged = _check_registry_files(registry_dir, retry=not created, waits=waits)
+            if damaged is not None:
+                backup = registry_dir / (INDEX_NAME + ".damaged")
+                if not _publish_no_replace(backup, damaged):
+                    raise ContractError(f"{backup} 已存在，请先保留原索引和旧备份，未替换索引")
+            index = rebuild_index(registry_dir)
+            _write_index(registry_dir / INDEX_NAME, _json_bytes(index), damaged, waits)
+            written = True
+    except (OSError, ContractError) as exc:
+        if written:
+            raise ContractError(f"{path}: 布局记录和索引已保存，关闭登记锁时出错（{exc}）") from exc
         if damaged is not None:
-            backup = registry_dir / (INDEX_NAME + ".damaged")
-            if not _publish_no_replace(backup, damaged):
-                raise ContractError(f"{backup} 已存在，请先保留原索引和旧备份，未替换索引")
-        index = rebuild_index(registry_dir)
-        _write_index(registry_dir / INDEX_NAME, _json_bytes(index), damaged)
+            advice = "请保留原件和备份，先复制整个登记目录并核对内容。"
+        else:
+            advice = "请检查占用、权限与剩余空间，核对原件后用同一份登记数据重试。"
+        raise ContractError(f"{path}: 布局记录已保存，索引未更新（{exc}）。{advice}") from exc
     return path, created, index
 
 

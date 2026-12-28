@@ -435,6 +435,69 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(json.loads(index.read_bytes()), result)
             self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
 
+    def test_registry_waits_for_shared_index_read_before_retrying_replace(self) -> None:
+        older = layout_mod.build_layout(self.tpl, self.meas)
+        second = layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-02"))
+        with tempfile.TemporaryDirectory() as tmp:
+            original, _, _ = layout_mod.register_layout(older, tmp)
+            index = Path(tmp) / "index.json"
+            original_bytes = original.read_bytes()
+            busy = PermissionError(errno.EACCES, "sharing violation")
+            busy.winerror = 32
+            real_read = Path.read_bytes
+            real_replace = os.replace
+            events = []
+
+            def deny_once(src, dst):
+                if not events:
+                    events.append("replace denied")
+                    raise busy
+                self.assertEqual(events[-1], "checked")
+                real_replace(src, dst)
+
+            def read(path):
+                if path == index and events:
+                    if events[-1] == "replace denied":
+                        events.append("read denied")
+                        raise busy
+                    events.append("checked")
+                return real_read(path)
+
+            with mock.patch.object(Path, "read_bytes", read), mock.patch.object(layout_mod.os, "replace", deny_once):
+                _, created, result = layout_mod.register_layout(second, tmp)
+            self.assertTrue(created)
+            self.assertIn("read denied", events)
+            self.assertEqual(original.read_bytes(), original_bytes)
+            self.assertEqual(len(result["layouts"]), 2)
+            self.assertEqual(json.loads(index.read_bytes()), result)
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
+    def test_registry_reports_whether_record_was_saved_when_index_check_fails(self) -> None:
+        second = layout_mod.build_layout(self.tpl, _measurement(self.tpl, "inst-02"))
+        for after_save in (False, True):
+            with self.subTest(after_save=after_save), tempfile.TemporaryDirectory() as tmp:
+                layout_mod.register_layout(layout_mod.build_layout(self.tpl, self.meas), tmp)
+                index = Path(tmp) / "index.json"
+                before = index.read_bytes()
+                record = Path(tmp) / f"{second['layout_id']}.json"
+                error = OSError(errno.EIO, "read failed")
+                real_read = Path.read_bytes
+
+                def read(path):
+                    if path == index and record.exists() == after_save:
+                        raise error
+                    return real_read(path)
+
+                with mock.patch.object(Path, "read_bytes", read):
+                    with self.assertRaisesRegex(ContractError, "read failed") as caught:
+                        layout_mod.register_layout(second, tmp)
+                self.assertEqual("布局记录已保存" in str(caught.exception), after_save)
+                self.assertEqual(record.exists(), after_save)
+                self.assertEqual(index.read_bytes(), before)
+                _, created, result = layout_mod.register_layout(second, tmp)
+                self.assertNotEqual(created, after_save)
+                self.assertEqual(len(result["layouts"]), 2)
+
     def test_registry_protects_foreign_index_that_appears_during_retry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             index = Path(tmp) / "index.json"
