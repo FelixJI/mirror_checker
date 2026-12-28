@@ -103,9 +103,7 @@ object QuickCheck {
         if (abs(first.core - second.core) > MIN_CONTRAST || abs(first.ring - second.ring) > MIN_CONTRAST) {
             return QuickResult.Retry("两次拍摄的光照变化过大，请避开强光和阴影，稳定后重试。")
         }
-        if (!rawPairMatches(dark1, lit1, a, first) || !rawPairMatches(dark2, lit2, b, second) ||
-            !reflectionsAgree(dark1, lit1, dark2, lit2, a, b)
-        ) {
+        if (!rawPairMatches(dark1, lit1, a, first) || !rawPairMatches(dark2, lit2, b, second)) {
             return QuickResult.Retry("亮图不清楚或有重影，请避开灯光反射，稍微退后，让点阵周围留出空间。")
         }
         val horizontal = (a.horizontal + b.horizontal) / 2
@@ -233,69 +231,12 @@ object QuickCheck {
             spotsMatch(dark, grid, minDrop, emptyList())
     }
 
-    // 条纹会淹没单帧中的弱反射。用两张黑屏照片估计背景平移，再对齐两组画面。
-    // 这一步只查找额外点阵，不改变测量点或读数。
-    private fun reflectionsAgree(
-        a: CapturePixels, litA: CapturePixels, b: CapturePixels, litB: CapturePixels,
-        grid: Grid, other: Grid,
-    ): Boolean {
-        val w = a.width
-        val h = a.height
-        fun difference(i: Int, j: Int) = abs((a.raw8[i].toInt() and 255) - (b.raw8[j].toInt() and 255))
-
-        // 在允许的手持位移内比较整数偏移。固定序列让每块的样点可复现，
-        // 错开各块的取样相位，避免只采到条纹的同一列。总工作量随像素数线性增加。
-        val radius = (MAX_MOTION * minOf(grid.horizontal, grid.vertical)).toInt()
-        val step = 2 * radius + 1
-        val cols = w / step
-        val rows = h / step
-        if (cols < 2 || rows < 2) return false
-        val random = kotlin.random.Random(0)
-        val samples = IntArray((cols - 1) * (rows - 1)) {
-            val x = radius + it % (cols - 1) * step + random.nextInt(step)
-            val y = radius + it / (cols - 1) * step + random.nextInt(step)
-            y * w + x
-        }
-        fun cost(offset: Int): Int {
-            var total = 0
-            for (i in samples) total += minOf(MIN_CONTRAST, difference(i, i + offset))
-            return total
-        }
-        var best = cost(0)
-        var dx = 0
-        var dy = 0
-        if (best > 0) for (y in -radius..radius) for (x in -radius..radius) {
-            if (x * x + y * y > radius * radius) continue
-            val value = cost(y * w + x)
-            if (value < best || value == best && x * x + y * y < dx * dx + dy * dy) {
-                best = value
-                dx = x
-                dy = y
-            }
-        }
-
-        val change = ByteArray(a.raw8.size)
-        for (y in 0 until h) {
-            val row = (y + dy).coerceIn(0, h - 1) * w
-            for (x in 0 until w) {
-                val i = y * w + x
-                val j = row + (x + dx).coerceIn(0, w - 1)
-                val litDiff = abs((litA.raw8[i].toInt() and 255) - (litB.raw8[j].toInt() and 255))
-                change[i] = maxOf(difference(i, j), litDiff).toByte()
-            }
-        }
-        // 只查已知位置外的成组变化。测量点不必有变化，验证点本来就会切换。
-        val shift = Point(dx.toDouble(), dy.toDouble())
-        val expected = grid.centers + grid.markers + (other.centers + other.markers).map { it - shift }
-        return spotsMatch(a.copy(raw8 = change), grid, minDrop = null, expected = expected)
-    }
-
-    // 原图必须确认每个预期亮斑。比较帧间变化时没有单点门槛，只排查额外点阵。
-    private fun spotsMatch(frame: CapturePixels, grid: Grid, minDrop: Int?, expected: List<Point>): Boolean {
+    private fun spotsMatch(frame: CapturePixels, grid: Grid, minDrop: Int, expected: List<Point>): Boolean {
         // 每个像素都作为窗口起点，取完整区域的均值。亮心比外缘窄时，稀疏取样
         // 会随平移忽略中心或只取到边缘，导致同一套点阵在某些位置消失。
         val pitch = sqrt(grid.horizontal * grid.vertical)
-        val side = maxOf(2, (radiusFraction.start * pitch).roundToInt())
+        // 至少覆盖中心像素及其两侧，避免较窄的亮纹完全占满小窗口。
+        val side = maxOf(3, (radiusFraction.start * pitch).roundToInt())
         val outer = (radiusFraction.endInclusive * pitch * 1.4).roundToInt()
         val diagonal = (outer / sqrt(2.0)).roundToInt()
         val w = frame.width - side + 1
@@ -320,19 +261,35 @@ object QuickCheck {
             return blocked <= 2
         }
 
-        // 如果整圈背景都明显暗于亮心，且圈内的起伏小于最小明暗差，
-        // 即使单个光点不够强，也保留它的位置用于检查整套图案。
-        fun aboveTexture(x: Int, y: Int, core: Int): Boolean {
+        // 条纹可能恰好经过取样位置。沿同一条射线再向外查看两个窗口，
+        // 要求八个方向都能找到更暗的背景，以排除贯穿画面的亮线。
+        val halfStep = (side + 1) / 2
+        val strideX = intArrayOf(side, 0, halfStep, -halfStep)
+        val strideY = intArrayOf(0, side, halfStep, halfStep)
+        fun darkerBeyond(x: Int, y: Int, dx: Int, dy: Int, limit: Int) =
+            value(x + dx, y + dy) <= limit || value(x + 2 * dx, y + 2 * dy) <= limit
+
+        fun peak(x: Int, y: Int, core: Int): Byte {
             var low = 255
             var high = 0
+            var isolated = true
+            val limit = core - MIN_CONTRAST / 8
             for (d in stepX.indices) {
-                val a = value(x - stepX[d], y - stepY[d])
-                val b = value(x + stepX[d], y + stepY[d])
+                val dx = stepX[d]
+                val dy = stepY[d]
+                val a = value(x - dx, y - dy)
+                val b = value(x + dx, y + dy)
                 high = maxOf(high, a, b)
                 low = minOf(low, a, b)
-                if (core - high <= high - low) return false
+                if (isolated) {
+                    isolated = (a <= limit || darkerBeyond(x - dx, y - dy, -strideX[d], -strideY[d], limit)) &&
+                        (b <= limit || darkerBeyond(x + dx, y + dy, strideX[d], strideY[d], limit))
+                }
+                if (core <= high && !isolated) return NONE
             }
-            return true
+            // 亮心仅略高于周围，或依靠更远的背景才能辨认时，
+            // 只把它用作近乎完整的第二套点阵中的弱证据。
+            return if (core - high > high - low) EXTRA else WEAK
         }
 
         val spots = ByteArray(means.size)
@@ -344,8 +301,9 @@ object QuickCheck {
         for (y in 0 until h) {
             for (x in 0 until w) {
                 val core = value(x, y)
-                val strong = minDrop != null && isSpot(x, y, core - minDrop)
-                if (!strong && !aboveTexture(x, y, core)) continue
+                val strong = isSpot(x, y, core - minDrop)
+                val kind = if (strong) EXTRA else peak(x, y, core)
+                if (kind == NONE) continue
                 val tolerance = if (strong) reach else windowReach
                 val match = expected.indexOfFirst {
                     val dx = it.x - (x + half)
@@ -357,17 +315,18 @@ object QuickCheck {
                     confirmed[match] = true
                 }
                 if (match < 0) extra++
-                spots[y * w + x] = if (match < 0) EXTRA else EXPECTED
+                spots[y * w + x] = if (match < 0) kind else EXPECTED
             }
         }
-        return (minDrop == null || confirmed.all { it }) && (extra < 3 || !secondGrid(spots, w, h, grid.centers))
+        return confirmed.all { it } && (extra < 3 || !secondGrid(spots, w, h, grid.centers))
     }
 
+    private const val NONE: Byte = 0
     private const val EXPECTED: Byte = 1
     private const val EXTRA: Byte = 2
+    private const val WEAK: Byte = 3
 
-    // 用实际 12 个测量点的相对位置做模板。至少三分之二的位置对应亮斑，
-    // 多出至少一排的点数且新增多于缺失才视作另一套，允许两套点阵有部分重叠。
+    // 用实际 12 个测量点的相对位置做模板。允许两套点阵有部分重叠。
     private fun secondGrid(spots: ByteArray, w: Int, h: Int, centers: List<Point>): Boolean {
         val left = centers.minOf { it.x }
         val top = centers.minOf { it.y }
@@ -381,14 +340,21 @@ object QuickCheck {
                 val origin = y * w + x
                 var missing = 0
                 var extra = 0
+                var weak = 0
                 for (offset in offsets) {
                     when (spots[origin + offset]) {
+                        WEAK -> weak++
                         EXTRA -> extra++
                         EXPECTED -> Unit
                         else -> if (++missing > 4) continue@candidate
                     }
                 }
-                if (extra >= 3 && extra > missing) return true
+                // 排除弱峰后，至少匹配 8 处，多出至少一排且新增多于缺失。
+                val gaps = missing + weak
+                if (extra >= 3 && gaps <= 4 && extra > gaps) return true
+                // 条纹里的微弱亮点只有在至少 11 处匹配，且其中至少 8 处
+                // 位于已知点阵之外时才足以拒读，减少零散纹理造成的误判。
+                if (missing <= 1 && extra + weak >= 8) return true
             }
         }
         return false

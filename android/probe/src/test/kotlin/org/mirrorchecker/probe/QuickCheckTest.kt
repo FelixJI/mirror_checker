@@ -389,6 +389,7 @@ class QuickCheckTest {
         floor: Int,
         dimming: Int = 0,
         backgroundY: Int = 1,
+        fixedGhost: Boolean = false,
         texture: (PairFrames, PairFrames) -> Unit = { _, _ -> },
     ) {
         fun pattern(centers: List<Point>, centerOn: Boolean): ByteArray {
@@ -401,10 +402,10 @@ class QuickCheckTest {
             return result
         }
         fun pair(second: Boolean, doubled: Boolean): PairFrames {
-            val sign = if (second) 1 else -1
+            val sign = if (second && !fixedGhost) 1 else -1
             val target = pattern(points, second)
             val ghost = if (doubled) pattern(
-                points.map { Point(it.x + sign * shift.x, it.y + sign * shift.y) }, !second,
+                points.map { Point(it.x + sign * shift.x, it.y + sign * shift.y) }, !second && !fixedGhost,
             ) else ByteArray(target.size) { 20 }
             val dark = ByteArray(target.size) {
                 if (ghost[it] == 20.toByte()) 20 else (ghost[it] - dimming).toByte()
@@ -459,19 +460,22 @@ class QuickCheckTest {
 
     @Test
     fun `整列亮纹不能遮住二次反射的点阵`() {
-        fun verify(period: Int, move: Int, sameDark: Boolean = false) {
+        fun verify(
+            period: Int, move: Int, sameDark: Boolean = false, fixed: Boolean = false,
+            width: Int = 1, level: Int = 54, offset: Double = 0.25,
+        ) {
             verifyLayeredGhost(
-                grid(22.0, 20.0), Point(100.25, 0.25), listOf(2.0 to 54, 0.25 to 250),
-                100..280, 150..250, floor = 29, dimming = 9, backgroundY = 0,
+                grid(22.0, 20.0), Point(100 + offset, offset), listOf(2.0 to 54, 0.25 to 250),
+                100..280, 150..250, floor = 29, dimming = 9, backgroundY = 0, fixedGhost = fixed,
             ) { first, second ->
                 fun stripes(pair: PairFrames, shift: Int) {
                     val dark = pair.off.raw8
                     val lit = pair.on.raw8
                     for (i in dark.indices) {
                         val x = i % 480
-                        if ((x in 100..180 || x in 300..380) && (x + shift) % period == 0) {
-                            dark[i] = maxOf(dark[i].toInt() and 255, 45).toByte()
-                            lit[i] = maxOf(lit[i].toInt() and 255, 54).toByte()
+                        if ((x in 100..180 || x in 300..380) && (x + shift) % period < width) {
+                            dark[i] = maxOf(dark[i].toInt() and 255, level - 9).toByte()
+                            lit[i] = maxOf(lit[i].toInt() and 255, level).toByte()
                         }
                     }
                 }
@@ -482,7 +486,7 @@ class QuickCheckTest {
                     val a = first.off.raw8
                     val b = second.off.raw8
                     for (i in a.indices) {
-                        a[i] = maxOf(a[i], b[i])
+                        a[i] = maxOf(a[i].toInt() and 255, b[i].toInt() and 255).toByte()
                         b[i] = a[i]
                     }
                 }
@@ -492,6 +496,29 @@ class QuickCheckTest {
         verify(period = 3, move = 1)
         verify(period = 5, move = 2)
         verify(period = 3, move = 0, sameDark = true)
+        verify(period = 3, move = 1, sameDark = true)
+        // 副图本身不移动，条纹可能比它更亮。
+        verify(period = 3, move = 0, fixed = true)
+        verify(period = 6, move = 0, fixed = true, width = 2, level = 60, offset = 0.5)
+    }
+
+    @Test
+    fun `横向亮带盖住半个小圆时仍能辨认静止的副图`() {
+        verifyLayeredGhost(
+            grid(18.0, 16.0), Point(48.5, 0.5), listOf(2.0 to 54, 0.25 to 250),
+            160..272, 168..232, floor = 29, dimming = 9, backgroundY = 0, fixedGhost = true,
+        ) { a, b ->
+            for (pair in listOf(a, b)) {
+                for (y in 152..248) {
+                    if ((y + 1) % 6 >= 3) continue
+                    for (x in 160..216) {
+                        val i = y * 480 + x
+                        pair.off.raw8[i] = maxOf(pair.off.raw8[i].toInt() and 255, 45).toByte()
+                        pair.on.raw8[i] = maxOf(pair.on.raw8[i].toInt() and 255, 54).toByte()
+                    }
+                }
+            }
+        }
     }
 
     @Test
