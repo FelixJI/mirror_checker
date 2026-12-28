@@ -27,6 +27,8 @@ object QuickCheck {
     private const val MIN_CONTRAST = 32
     private const val MIN_AREA = 8
     private const val MAX_AREA = 4096
+    private const val MAX_EXTRA_SPOTS = 96
+    private const val SOFT_RADIUS = 4
     private const val MAX_COMPACTNESS = 1.12
     private const val MAX_FILL = 0.94
     private const val MAX_UNRESOLVED_DOTS = 4
@@ -373,6 +375,7 @@ object QuickCheck {
         private val regions = BrightRegions(width, height, MAX_AREA)
         private val peaks = BrightRegions(width, height, MAX_AREA)
         private val scores = regions.mask
+        private val softCenters = ArrayList<Point>()
         private val hist = IntArray(256)
 
         private fun quantile(rank: Int): Int {
@@ -404,7 +407,9 @@ object QuickCheck {
         // 同样检查正向帧差，找出固定纹理中随屏幕切换的光点。
         fun detect(frame: ByteArray, grid: Grid, known: List<Point>, before: ByteArray? = null): Boolean {
             fun check(side: Int): Boolean? {
+                softCenters.clear()
                 localMask(frame, before, side)
+                if (softCenters.size > MAX_EXTRA_SPOTS) return null
                 return clustered(grid, known)
             }
             // 局部阈值在分块处跳变，可能把一条亮纹截成许多小斑点。
@@ -423,24 +428,79 @@ object QuickCheck {
                 return ((frame[i].toInt() and 255) - base).coerceAtLeast(0)
             }
 
-            // 交错纹理可能抬高单像素的噪声估计。查找亮度一致的圆心，
-            // 3×3 内至少八个像素须落在相邻的两个亮度级内。
+            // 光斑向外渐暗时，正对圆心的十字或跨圆心的 2×2 应比周围的背景亮。
+            // 这两种取样分别对应圆心落在像素上或像素之间。
+            fun raised(x: Int, y: Int, limit: Int, rim: Int): Boolean {
+                val radius = SOFT_RADIUS
+                if (x < radius || y < radius || x + radius >= width || y + radius >= height) return false
+                val i = y * width + x
+                val left = signal(i - 1)
+                val right = signal(i + 1)
+                val top = signal(i - width)
+                val bottom = signal(i + width)
+                val cross = minOf(minOf(left, right), minOf(top, bottom))
+                val upper = maxOf(minOf(left, top, signal(i - width - 1)), minOf(right, top, signal(i - width + 1)))
+                val lower = maxOf(minOf(left, bottom, signal(i + width - 1)), minOf(right, bottom, signal(i + width + 1)))
+                val peak = minOf(signal(i), maxOf(cross, upper, lower))
+                if (peak < limit) return false
+                // 外围是 9×9 去掉中间 5×5。要求外围平均比亮心暗至少八级。
+                var total = 0
+                var highest = 0
+                for (dy in -radius..radius) for (dx in -radius..radius) {
+                    if (abs(dx) <= 2 && abs(dy) <= 2) continue
+                    val outer = signal(i + dy * width + dx)
+                    total += outer
+                    highest = maxOf(highest, outer)
+                }
+                val side = 2 * radius + 1
+                if (total > (side * side - 25) * (peak - 8)) return false
+                if (highest < signal(i) && highest <= peak + 2) return true
+
+                // 细纹的单个像素可能更亮。这时中心八个像素都要亮于外围每个 2×2 均值。
+                fun darker(j: Int) = signal(j) + signal(j + 1) + signal(j + width) + signal(j + width + 1) < 4 * rim
+                for (d in -radius until radius) {
+                    if (!darker(i + d - radius * width) || !darker(i + d + (radius - 1) * width) ||
+                        !darker(i + d * width - radius) || !darker(i + d * width + radius - 1)
+                    ) return false
+                }
+                return true
+            }
+
+            // 交错纹可能抬高单像素的噪声估计。3×3 至少八个像素成片发亮时，
+            // 分别检查亮度一致的圆心和边缘逐渐变暗的圆心。
             fun keepCore(x: Int, y: Int, limit: Int, threshold: Int, x0: Int, y0: Int, x1: Int, y1: Int) {
                 val value = signal(y * width + x)
-                if (value < limit || value > threshold) return
+                if (value < limit) return
+                // 排除一个离群像素，rim 是剩余八个像素的最低亮度。
+                var least = 255
+                var rim = 255
                 var missing = 0
                 var below = 0
                 var above = 0
                 for (dy in -1..1) for (dx in -1..1) {
                     val sample = signal((y + dy) * width + x + dx)
+                    if (sample < rim) {
+                        rim = maxOf(least, sample)
+                        least = minOf(least, sample)
+                        if (rim < limit - 4) return
+                    }
                     when {
                         sample == value -> continue
                         sample == value + 1 -> above++
                         sample == value - 1 && sample >= limit -> below++
                         else -> missing++
                     }
-                    if (missing + minOf(above, below) > 1) return
                 }
+                if (missing + minOf(above, below) > 1) {
+                    if (x in x0 until x1 && y in y0 until y1 &&
+                        softCenters.size <= MAX_EXTRA_SPOTS && raised(x, y, limit, rim)
+                    ) {
+                        val p = Point(x.toDouble(), y.toDouble())
+                        if (softCenters.none { (it - p).length < 3.0 }) softCenters.add(p)
+                    }
+                    return
+                }
+                if (value > threshold) return
                 val low = if (below > above) value - 1 else value
                 for (ny in maxOf(y0, y - 1)..minOf(y1 - 1, y + 1)) {
                     for (nx in maxOf(x0, x - 1)..minOf(x1 - 1, x + 1)) {
@@ -565,23 +625,35 @@ object QuickCheck {
                     if (parts === peaks && centers.any { (it - spot).length < 3.0 }) continue
                     centers.add(spot)
                     // 避免在任意数量的光点中穷举，不截断候选后继续给读数。
-                    if (centers.size > 96) return null
+                    if (centers.size > MAX_EXTRA_SPOTS) return null
                 }
             }
             centers.sortBy { it.y }
-            return repeated(centers)
+            if (repeated(centers)) return true
+            // 新增的小亮心只参与符合其尺寸的点距检查。周期长纹边缘的噪声可能
+            // 凑出很大的间距，不应与原先的大光点混合判定。
+            val size = centers.size
+            for (p in softCenters) {
+                if (known.none { (it - p).length < grid.radius * 1.5 } && centers.none { (it - p).length < 3.0 }) {
+                    centers.add(p)
+                    if (centers.size > MAX_EXTRA_SPOTS) return null
+                }
+            }
+            if (size == centers.size) return false
+            centers.sortBy { it.y }
+            return repeated(centers, SOFT_RADIUS / radiusFraction.start)
         }
 
         // 两套图可能共用中心或一些光点，不能要求内点全部可见。至少八个剩余光斑中，
         // 若有两种近似正交、长度相近的位移各出现四次，就不选其中一套给读数。
         // 距离和容差是像素域的重拍条件。按 y 排序后只查目标行附近，限制搜索量。
-        private fun repeated(points: List<Point>): Boolean {
+        private fun repeated(points: List<Point>, maxPitch: Double = 180.0): Boolean {
             if (points.size < 8) return false
             val steps = ArrayList<Point>()
             for (i in points.indices) for (j in 0 until i) {
                 val step = points[i] - points[j]
                 val pitch = step.length
-                if (pitch !in 12.0..180.0) continue
+                if (pitch !in 12.0..maxPitch) continue
                 val tolerance = maxOf(1.75, 0.08 * pitch)
                 val d2 = tolerance * tolerance
                 if (steps.any { (it - step).length < tolerance }) continue

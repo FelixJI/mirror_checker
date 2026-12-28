@@ -539,26 +539,32 @@ class QuickCheckTest {
     }
 
     @Test
-    fun `同步切换的另一套点阵不能因点距和方向不同而被忽略`() {
+    fun `另一套点阵不能因点距和方向不同而被忽略`() {
         // 两暗帧亮度 24。第二套在亮帧中升到 55，正好低于单点差分门槛。
         val main = capture(grid(28.0, 26.0), radius = 3.0)
         val separate = Point(100.5, 200.5)
         fun evaluate(
             angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, center: Point = separate,
-            scale: Int = 1, switchMarkers: Boolean = true, background: (Int, Int) -> Int = { _, _ -> 20 },
+            scale: Int = 1, switchMarkers: Boolean = true, edgeDrop: Int = 0,
+            background: (Int, Int) -> Int = { _, _ -> 20 },
         ): QuickResult {
-            val secondary = capture(
-                grid(14.0 * scale, 16.0 * scale, angle).map { Point(it.x - 240 + center.x, it.y - 200 + center.y) },
-                radius = 2.0 * scale,
-            )
+            val points = grid(14.0 * scale, 16.0 * scale, angle).map {
+                Point(it.x - 240 + center.x, it.y - 200 + center.y)
+            }
+            val secondary = capture(points, radius = 2.0 * scale)
+            val core = if (edgeDrop == 0) secondary else capture(points, radius = scale.toDouble())
             fun frame(second: Boolean, lit: Boolean): CapturePixels {
                 val primary = if (second) main.marked else main.on
-                val other = if (second && !fixed && switchMarkers) secondary.marked else secondary.on
+                val marked = second && !fixed && switchMarkers
+                val other = if (marked) secondary.marked else secondary.on
+                val inner = if (marked) core.marked else core.on
                 return primary.copy(raw8 = ByteArray(primary.raw8.size) { i ->
                     when {
                         lit && primary.raw8[i] != main.off.raw8[i] -> 180
-                        includeSecond && (lit || fixed) && other.raw8[i] != secondary.off.raw8[i] ->
-                            if (lit) level else level - 4
+                        includeSecond && (lit || fixed) && other.raw8[i] != secondary.off.raw8[i] -> {
+                            val brightness = if (lit) level else level - 4
+                            if (inner.raw8[i] == core.off.raw8[i]) brightness - edgeDrop else brightness
+                        }
                         lit -> background(i % primary.width, i / primary.width)
                         else -> 24
                     }.toByte()
@@ -589,9 +595,21 @@ class QuickCheckTest {
         checkStripes(scale = 2, center = Point(70.5, 150.5)) { x, y ->
             if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20
         }
+        // 外圈 53，交错纹峰值 52。四个中心像素既可能在差分门槛以下，也可能超过门槛。
+        for (peak in listOf(55, 63)) {
+            retry(evaluate(0.0, peak, true, edgeDrop = peak - 53) { x, y ->
+                if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20
+            }, "重影")
+        }
+        // 圆心落在整像素上，外缘比部分亮纹更暗，且副图在两个亮帧中相同。
+        retry(evaluate(0.0, 55, true, center = Point(100.0, 200.0), switchMarkers = false, edgeDrop = 12) { x, y ->
+            if (x < 160) 20 + 4 * (x % 8 + (x + y) % 2) else 20
+        }, "重影")
         // 亮纹峰值达到或略高于圆点时，仍能看清完整的圆心。
         checkStripes(level = 47) { x, y -> if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20 }
-        checkStripes { x, y -> if (x < 160) 20 + 4 * (y % 8) + 9 * ((x + y) % 2) else 20 }
+        fun weave(x: Int, y: Int) = if (x < 160) 20 + 4 * (y % 8) + 9 * ((x + y) % 2) else 20
+        checkStripes(background = ::weave)
+        retry(evaluate(0.0, 55, true, edgeDrop = 2, background = ::weave), "重影")
         // 弱副图在两个亮帧中相同，不能依赖验证点跟随主图切换。
         retry(evaluate(0.0, 55, true, switchMarkers = false) { x, y ->
             if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20
