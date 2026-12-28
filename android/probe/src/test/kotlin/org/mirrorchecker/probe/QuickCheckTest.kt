@@ -38,6 +38,7 @@ class QuickCheckTest {
         width: Int = 480,
         height: Int = 400,
         markerOffset: Double = 0.0,
+        sideMarkers: Boolean = true,
         inside: (Double, Double) -> Boolean = { x, y -> x * x + y * y <= radius * radius },
     ): PairFrames {
         val random = Random(31)
@@ -63,6 +64,11 @@ class QuickCheckTest {
             val a = points[4]
             val b = points[7]
             draw(marked, Point((a.x + b.x) / 2 + markerOffset, (a.y + b.y) / 2))
+            if (sideMarkers) for (i in listOf(3, 4)) {
+                val p = points[i]
+                val q = points[i + 4]
+                draw(lit, Point((p.x + q.x) / 2, (p.y + q.y) / 2))
+            }
         }
         val on = CapturePixels(2, width, height, lit)
         return PairFrames(CapturePixels(1, width, height, dark), on, on.copy(raw8 = marked))
@@ -140,42 +146,42 @@ class QuickCheckTest {
         retry(QuickCheck.analyze(d, l, d2, l2.copy(timestampNs = 3)), "顺序")
     }
 
+    private fun stationary(
+        source: PairFrames,
+        pattern: CapturePixels,
+        background: Int,
+        dot: Int,
+        gain: Int,
+    ): PairFrames {
+        val dark = ByteArray(source.off.raw8.size) {
+            (if (pattern.raw8[it] == source.off.raw8[it]) background else dot).toByte()
+        }
+        val lit = ByteArray(dark.size) { minOf(255, (dark[it].toInt() and 255) * gain).toByte() }
+        return PairFrames(source.off.copy(raw8 = dark), pattern.copy(raw8 = lit))
+    }
+
     @Test
     fun `静态点阵仅随整帧曝光增亮不代表镜中出现了屏幕图案`() {
         val source = capture()
         for ((background, dot, gain) in listOf(Triple(18, 80, 2), Triple(16, 19, 13))) {
-            val dark = ByteArray(source.off.raw8.size) {
-                (if (source.on.raw8[it] == source.off.raw8[it]) background else dot).toByte()
-            }
-            val lit = ByteArray(dark.size) { (dark[it] * gain).toByte() }
-            val static = PairFrames(source.off.copy(raw8 = dark), source.on.copy(raw8 = lit))
-            retry(check(static), "背景")
-            retry(check(source, static), "背景")
+            retry(check(stationary(source, source.on, background, dot, gain)), "背景")
+            retry(check(source, stationary(source, source.marked, background, dot, gain)), "背景")
         }
     }
 
     @Test
     fun `暗色图案随曝光消失而亮帧没有可见的亮点不能判读`() {
         val source = capture()
-        fun stationary(dot: Int, highlight: Int): PairFrames {
-            val dark = ByteArray(source.off.raw8.size) {
-                (if (source.on.raw8[it] == source.off.raw8[it]) 220 else dot).toByte()
-            }
-            val lit = ByteArray(dark.size) {
-                (if (source.on.raw8[it] == source.off.raw8[it]) 255 else highlight).toByte()
-            }
-            return PairFrames(source.off.copy(raw8 = dark), source.on.copy(raw8 = lit))
-        }
         // 增益翻倍，深色圆点与背景一同饱和，或仍然比背景暗。
-        retry(check(stationary(150, 255)), "亮帧")
-        retry(check(source, stationary(115, 230)), "亮帧")
+        retry(check(stationary(source, source.on, 220, 150, 2)), "亮帧")
+        retry(check(source, stationary(source, source.marked, 220, 115, 2)), "亮帧")
     }
 
     @Test
     fun `中心验证点只能在第二次亮屏出现且必须位于点阵中心`() {
         val base = capture()
-        retry(check(base.copy(marked = base.on)), "验证点")
-        retry(check(base.copy(on = base.marked)), "多余")
+        retry(check(base.copy(marked = base.on)), "多余")
+        retry(check(base.copy(on = base.marked)), "验证点")
         retry(check(capture(markerOffset = 12.0)), "验证点")
     }
 
@@ -189,7 +195,7 @@ class QuickCheckTest {
         center: Int = background,
         stripe: Int = background,
     ): CapturePixels {
-        val pattern = capture(grid().map { Point(it.x + shift, it.y) })
+        val pattern = capture(grid().map { Point(it.x + shift, it.y) }, sideMarkers = false)
         val pixels = ByteArray(pattern.on.raw8.size) {
             val x = it % 480 - shift
             val level = when {
@@ -230,9 +236,50 @@ class QuickCheckTest {
     @Test
     fun `测量点因增益突变而饱和时不借此推断中心点亮起`() {
         fun frame(n: Int, gain: Double) = background(n, (n - 2) * 7, gain, 10, 50, center = 19)
-        retry(QuickCheck.analyze(frame(1, 1.0), frame(2, 2.0), frame(3, 1.0), frame(4, 11.0)), "光照")
+        retry(QuickCheck.analyze(frame(1, 1.0), frame(2, 2.0), frame(3, 1.0), frame(4, 11.0)), "验证点")
         val mild = check(capture(signal = 125), capture(signal = 150))
         assertEquals(Direction.WIDER, (mild as QuickResult.Reading).direction)
+    }
+
+    @Test
+    fun `紧贴条纹的静态点阵增益变化至单张削顶也要拒读`() {
+        fun frame(n: Int, gain: Double) = background(n, 0, gain, 4, 100, center = 26, stripe = 245)
+        retry(QuickCheck.analyze(frame(1, 1.0), frame(2, 2.25), frame(3, 1.0), frame(4, 8.0)), "验证点")
+    }
+
+    @Test
+    fun `两亮帧测量点均饱和时不能把常亮中心当成新增反射`() {
+        fun frame(n: Int, gain: Double) = background(n, 0, gain, 4, 100, center = 22, stripe = 245)
+        retry(QuickCheck.analyze(frame(1, 1.0), frame(2, 2.6), frame(3, 1.0), frame(4, 10.0)), "验证点")
+    }
+
+    @Test
+    fun `仅暗帧变化时即使差分点数和位置符合要求仍拒读`() {
+        val base = capture()
+        // 两张相同亮帧里三处都亮。第一张暗帧预先有中心，第二张暗帧预先有两侧。
+        fun combine(a: CapturePixels, b: CapturePixels) = a.copy(raw8 = ByteArray(a.raw8.size) {
+            maxOf(a.raw8[it].toInt() and 255, b.raw8[it].toInt() and 255).toByte()
+        })
+        val both = combine(base.on, base.marked)
+        fun onlyMarkers(frame: CapturePixels) = base.off.copy(raw8 = ByteArray(frame.raw8.size) {
+            if (base.on.raw8[it] != base.marked.raw8[it]) frame.raw8[it] else base.off.raw8[it]
+        })
+        val a = PairFrames(onlyMarkers(base.marked), both)
+        val b = PairFrames(onlyMarkers(base.on), both)
+        retry(check(a, b), "验证点")
+        retry(check(base, b), "验证点")
+        retry(check(a, base), "验证点")
+    }
+
+    @Test
+    fun `只要验证位置亮暗互换允许测量点亮度达到上限`() {
+        val base = capture()
+        fun clipped(frame: CapturePixels) = frame.copy(raw8 = ByteArray(frame.raw8.size) {
+            if (frame.raw8[it] == base.off.raw8[it]) 0 else 255.toByte()
+        })
+        val active = PairFrames(clipped(base.off), clipped(base.on), clipped(base.marked))
+        assertEquals(Direction.WIDER, (check(active) as QuickResult.Reading).direction)
+        retry(check(capture(signal = 80), capture(signal = 150)), "光照")
     }
 
     @Test
@@ -285,7 +332,7 @@ class QuickCheckTest {
     @Test
     fun `错位剪切透视及过度拉伸拒绝出值`() {
         val dots = grid()
-        retry(check(capture(dots.drop(1) + dots.first().copy(y = 140.0))), "间距")
+        retry(check(capture(listOf(dots.first().copy(y = 140.0)) + dots.drop(1))), "间距")
         retry(check(capture(dots.map { Point(it.x + 0.18 * (it.y - 200), it.y) })), "倾斜")
         retry(check(capture(dots.map { Point(240 + (it.x - 240) * (1 + (it.y - 200) / 600), it.y) })), "间距")
         retry(check(capture(grid(65.0))), "间距")
