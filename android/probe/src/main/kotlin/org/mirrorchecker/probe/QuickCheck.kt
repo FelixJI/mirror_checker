@@ -423,6 +423,33 @@ object QuickCheck {
                 return ((frame[i].toInt() and 255) - base).coerceAtLeast(0)
             }
 
+            // 交错纹理可能抬高单像素的噪声估计。查找亮度一致的圆心，
+            // 3×3 内至少八个像素须落在相邻的两个亮度级内。
+            fun keepCore(x: Int, y: Int, limit: Int, threshold: Int, x0: Int, y0: Int, x1: Int, y1: Int) {
+                val value = signal(y * width + x)
+                if (value < limit || value > threshold) return
+                var missing = 0
+                var below = 0
+                var above = 0
+                for (dy in -1..1) for (dx in -1..1) {
+                    val sample = signal((y + dy) * width + x + dx)
+                    when {
+                        sample == value -> continue
+                        sample == value + 1 -> above++
+                        sample == value - 1 && sample >= limit -> below++
+                        else -> missing++
+                    }
+                    if (missing + minOf(above, below) > 1) return
+                }
+                val low = if (below > above) value - 1 else value
+                for (ny in maxOf(y0, y - 1)..minOf(y1 - 1, y + 1)) {
+                    for (nx in maxOf(x0, x - 1)..minOf(x1 - 1, x + 1)) {
+                        val i = ny * width + nx
+                        if (signal(i) in low..low + 1) scores[i] = 1
+                    }
+                }
+            }
+
             // 细纹能把整排光点连成长条。另找局部亮心，四条直径各至少一侧变暗，
             // 另一侧允许跨过贴着圆点的细纹，但沿着亮线一直不变暗时就排除。
             fun peak(x: Int, y: Int, value: Int): Boolean {
@@ -483,11 +510,25 @@ object QuickCheck {
                 val threshold = minOf(level + maxOf(4, 5 * spread), bright + maxOf(4, noise))
                 // 与亮纹相连时另找亮心，仍须满足八个方向的亮度变化。
                 val floor = middle + if (flat) 5 else maxOf(5, 6 * minOf(spread, noise))
+                // 被普通门槛过滤的亮心须高出背景中值至少八级，同时超过较亮的背景纹理。
+                val coreLimit = maxOf(middle + 8, level + 2)
+                var checkCore = false
                 for (y in y0 until y1) for (x in x0 until x1) {
                     val i = y * width + x
                     val value = scores[i].toInt() and 255
-                    if (value < threshold) scores[i] = 0
+                    if (value < threshold) {
+                        scores[i] = 0
+                        if (value >= coreLimit) checkCore = true
+                    }
                     peaks.mask[i] = if (value >= floor && peak(x, y, value)) 1 else 0
+                }
+                // 分块边缘的圆心可能在邻块，只回填当前块的像素。
+                if (checkCore) {
+                    for (y in maxOf(1, y0 - 1)..minOf(height - 2, y1)) {
+                        for (x in maxOf(1, x0 - 1)..minOf(width - 2, x1)) {
+                            keepCore(x, y, coreLimit, threshold, x0, y0, x1, y1)
+                        }
+                    }
                 }
             }
         }

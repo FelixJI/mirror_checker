@@ -522,13 +522,30 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `全高清画面中的缓慢明暗变化不构成另一套点阵`() {
+        val width = 1920
+        val points = grid(25.92, 24.0, angle = 11.5).map { Point(it.x + 720, it.y + 340) }
+        val pair = capture(points, radius = 3.36, width = width, height = 1080)
+        fun verify(background: (Int, Int) -> Int) {
+            fun shade(frame: CapturePixels) = frame.copy(raw8 = ByteArray(frame.raw8.size) { i ->
+                if (frame.raw8[i] == pair.off.raw8[i]) background(i % width, i / width).toByte() else 215.toByte()
+            })
+            fun frames() = PairFrames(shade(pair.off), shade(pair.on), shade(pair.marked))
+            assertEquals(Direction.WIDER, (check(frames(), frames()) as QuickResult.Reading).direction)
+        }
+        verify { x, y -> (60 + x / 100 + 5 * sin(y / 16.0)).toInt() }
+        val noise = Random(31)
+        verify { x, y -> 32 + x / 28 + y / 33 + noise.nextInt(-2, 3) }
+    }
+
+    @Test
     fun `同步切换的另一套点阵不能因点距和方向不同而被忽略`() {
         // 两暗帧亮度 24。第二套在亮帧中升到 55，正好低于单点差分门槛。
         val main = capture(grid(28.0, 26.0), radius = 3.0)
         val separate = Point(100.5, 200.5)
         fun evaluate(
             angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, center: Point = separate,
-            scale: Int = 1, background: (Int, Int) -> Int = { _, _ -> 20 },
+            scale: Int = 1, switchMarkers: Boolean = true, background: (Int, Int) -> Int = { _, _ -> 20 },
         ): QuickResult {
             val secondary = capture(
                 grid(14.0 * scale, 16.0 * scale, angle).map { Point(it.x - 240 + center.x, it.y - 200 + center.y) },
@@ -536,7 +553,7 @@ class QuickCheckTest {
             )
             fun frame(second: Boolean, lit: Boolean): CapturePixels {
                 val primary = if (second) main.marked else main.on
-                val other = if (second && !fixed) secondary.marked else secondary.on
+                val other = if (second && !fixed && switchMarkers) secondary.marked else secondary.on
                 return primary.copy(raw8 = ByteArray(primary.raw8.size) { i ->
                     when {
                         lit && primary.raw8[i] != main.off.raw8[i] -> 180
@@ -565,6 +582,20 @@ class QuickCheckTest {
             assertEquals(Direction.WIDER, one.direction)
             retry(evaluate(0.0, level, true, center = center, scale = scale, background = background), "重影")
         }
+        // 渐变上叠加细密的交错纹，单像素差很大，但成组的圆点依然可辨。
+        checkStripes { x, y -> if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20 }
+        checkStripes { x, y -> if (x < 160) 20 + 4 * (x % 8) + 6 * ((x + y) % 2) else 20 }
+        checkStripes { x, y -> if (x < 160) 20 + 4 * (y % 8) + 2 * ((x + y) % 3) else 20 }
+        checkStripes(scale = 2, center = Point(70.5, 150.5)) { x, y ->
+            if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20
+        }
+        // 亮纹峰值达到或略高于圆点时，仍能看清完整的圆心。
+        checkStripes(level = 47) { x, y -> if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20 }
+        checkStripes { x, y -> if (x < 160) 20 + 4 * (y % 8) + 9 * ((x + y) % 2) else 20 }
+        // 弱副图在两个亮帧中相同，不能依赖验证点跟随主图切换。
+        retry(evaluate(0.0, 55, true, switchMarkers = false) { x, y ->
+            if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20
+        }, "重影")
         // 渐变横纹以及稍倾斜的条纹。带噪时同时检查暗部截断和对角斜纹。
         val random = Random(31)
         val jitter = IntArray(160 * 400) { random.nextInt(-4, 5) }
