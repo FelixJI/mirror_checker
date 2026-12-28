@@ -305,12 +305,14 @@ class QuickCheckTest {
         assertEquals(Direction.WIDER, (check(noisy) as QuickResult.Reading).direction)
     }
 
-    private fun movingGhosts(x: Int, y: Int, firstRadius: Double, secondRadius: Double, level: Int): QuickResult {
-        val base = capture(radius = 5.0)
-        fun shifted(dx: Int, dy: Int, radius: Double) = capture(grid().map { Point(it.x + dx, it.y + dy) }, radius)
+    private fun movingGhosts(
+        x: Int, y: Int, firstRadius: Double, secondRadius: Double, level: Int, points: List<Point> = grid(),
+    ): QuickResult {
+        val base = capture(points, radius = 5.0)
+        fun shifted(dx: Int, dy: Int, radius: Double) = capture(points.map { Point(it.x + dx, it.y + dy) }, radius)
         fun pair(target: CapturePixels, ghost: CapturePixels, brightness: Int): PairFrames {
             val dark = ByteArray(base.off.raw8.size) { i ->
-                if (ghost.raw8[i] != base.off.raw8[i]) brightness.toByte() else 20
+                if (ghost.raw8[i] != base.off.raw8[i] && target.raw8[i] == base.off.raw8[i]) brightness.toByte() else 20
             }
             val lit = ByteArray(dark.size) { i ->
                 if (target.raw8[i] != base.off.raw8[i]) 180.toByte() else dark[i]
@@ -319,8 +321,8 @@ class QuickCheckTest {
         }
 
         // 两个完整图案同向移动。每次暗帧各掩去一套，差分中的 12 个测量点看似原地不动。
-        val a = pair(capture(radius = firstRadius).on, shifted(-x, -y, secondRadius).marked, level)
-        val b = pair(capture(radius = secondRadius).marked, shifted(x, y, firstRadius).on, level)
+        val a = pair(capture(points, radius = firstRadius).on, shifted(-x, -y, secondRadius).marked, level)
+        val b = pair(capture(points, radius = secondRadius).marked, shifted(x, y, firstRadius).on, level)
         return check(a, b)
     }
 
@@ -330,6 +332,19 @@ class QuickCheckTest {
             for (level in listOf(180, 72, 52)) {
                 retry(movingGhosts(x, y, 5.0, 5.0, level), "重影")
             }
+        }
+    }
+
+    @Test
+    fun `重合三排的两套点阵不能因第五排靠边或出画而被误认`() {
+        // 平移一整行时，三排重叠。只有外侧多出的一排和未点亮的验证图案露出重影。
+        for (sign in listOf(1, -1)) {
+            retry(movingGhosts(0, sign * 76, 7.0, 7.0, 180, grid(82.0, 76.0)), "重影")
+            retry(movingGhosts(sign * 92, 0, 9.0, 9.0, 180, grid(84.0, 92.0, angle = 90.0)), "重影")
+            // 第五排完全出画，图案内还有不属于目标的验证点。
+            retry(movingGhosts(0, sign * 88, 10.0, 10.0, 180, grid(94.0, 88.0)), "重影")
+            val nearCorner = grid(82.0, 76.0).map { Point(it.x + sign * 148, it.y - sign * 76) }
+            assertEquals(Direction.WIDER, (check(capture(nearCorner)) as QuickResult.Reading).direction)
         }
     }
 

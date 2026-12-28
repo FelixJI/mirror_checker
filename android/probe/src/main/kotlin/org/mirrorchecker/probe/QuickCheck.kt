@@ -233,38 +233,41 @@ object QuickCheck {
         val outer = (radiusFraction.endInclusive * pitch * 1.4).roundToInt()
         val diagonal = (outer / sqrt(2.0)).roundToInt()
         val w = frame.width
-        val directions = intArrayOf(outer, outer * w, diagonal * (w + 1), diagonal * (w - 1))
+        val h = frame.height
+        val stepX = intArrayOf(outer, 0, diagonal, -diagonal)
+        val stepY = intArrayOf(0, outer, diagonal, diagonal)
         val minDrop = (signal.contrast / 2).toInt().coerceIn(MIN_CONTRAST / 2, MIN_CONTRAST)
         val expected = grid.centers + grid.markers
         val confirmed = BooleanArray(expected.size)
-        val extra = ArrayList<Point>(4)
         fun value(i: Int) = frame.raw8[i].toInt() and 255
+        fun around(x: Int, y: Int) = value(y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1))
 
-        for (y in outer until frame.height - outer step stride) {
-            candidate@ for (x in outer until w - outer step stride) {
+        // 只要求亮心完整。外圈越界时采样到画幅边缘，不能漏查整排靠边的重影。
+        for (y in inner until h - inner step stride) {
+            candidate@ for (x in inner until w - inner step stride) {
                 val i = y * w + x
                 val level = value(i) - minDrop
-                if (level < 0 || (value(i - outer) > level && value(i + outer) > level)) continue
+                if (level < 0 || (around(x - outer, y) > level && around(x + outer, y) > level)) continue
                 // 亮心要有面积，四条直径都至少有一端变暗，排除孤立噪点、直线及亮面边界。
                 val horizontal = minOf(value(i - inner), value(i + inner))
                 val vertical = minOf(value(i - inner * w), value(i + inner * w))
-                val limit = minOf(level, minOf(horizontal, vertical) - minDrop)
+                // 对角也要至少有一对亮像素，避免把粗糙背景上偶然的十字亮点当成重影。
+                val nw = inner * (w + 1)
+                val ne = inner * (w - 1)
+                val corners = maxOf(minOf(value(i - nw), value(i + nw)), minOf(value(i - ne), value(i + ne)))
+                val limit = minOf(level, minOf(horizontal, vertical, corners) - minDrop)
                 var blocked = 0
-                for (offset in directions) {
-                    val left = value(i - offset) > limit
-                    val right = value(i + offset) > limit
+                for (d in stepX.indices) {
+                    val left = around(x - stepX[d], y - stepY[d]) > limit
+                    val right = around(x + stepX[d], y + stepY[d]) > limit
                     if (left && right) continue@candidate
                     if (left || right) blocked++
                 }
                 if (blocked > 2) continue
                 val spot = Point(x.toDouble(), y.toDouble())
                 val match = expected.indexOfFirst { (it - spot).length <= 1.5 * grid.radius }
-                if (match >= 0) {
-                    confirmed[match] = true
-                } else if (extra.none { (it - spot).length <= 1.5 * grid.radius }) {
-                    extra.add(spot)
-                    if (extra.size >= 4) return false
-                }
+                if (match < 0) return false
+                confirmed[match] = true
             }
         }
         return confirmed.all { it }
