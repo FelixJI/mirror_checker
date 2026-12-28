@@ -179,32 +179,60 @@ class QuickCheckTest {
         retry(check(capture(markerOffset = 12.0)), "验证点")
     }
 
-    private fun background(index: Int, shift: Int, stripes: Boolean): CapturePixels {
-        val base = capture(grid().map { Point(it.x + shift, it.y) })
-        val gain = if (index % 2 == 0) 2 else 1
-        val y = ByteArray(base.on.raw8.size) {
-            val x = it % 480
+    // 同一个被动场景只改变曝光和机位。前两帧与后两帧没有按屏幕要求切换中心点。
+    private fun background(
+        index: Int,
+        shift: Int,
+        gain: Double,
+        background: Int,
+        dot: Int,
+        center: Int = background,
+        stripe: Int = background,
+    ): CapturePixels {
+        val pattern = capture(grid().map { Point(it.x + shift, it.y) })
+        val pixels = ByteArray(pattern.on.raw8.size) {
+            val x = it % 480 - shift
             val level = when {
-                stripes && (x - 186 - 8).mod(54) < 3 && x in 194..304 -> 220
-                base.on.raw8[it] == base.off.raw8[it] -> 18
-                stripes -> 80
-                else -> 55
+                x in 194..304 && (x - 194) % 54 < 3 -> stripe
+                pattern.on.raw8[it] != pattern.off.raw8[it] -> dot
+                pattern.marked.raw8[it] != pattern.off.raw8[it] -> center
+                else -> background
             }
-            minOf(255, gain * level).toByte()
+            minOf(255, (gain * level).toInt()).toByte()
         }
-        return CapturePixels(index.toLong(), 480, 400, y)
+        return CapturePixels(index.toLong(), 480, 400, pixels)
     }
 
     @Test
     fun `背景亮条紧贴静态点阵不能冒充屏幕反射`() {
-        fun frame(n: Int) = background(n, 0, stripes = true)
+        fun frame(n: Int) = background(n, 0, if (n % 2 == 0) 2.0 else 1.0, 18, 80, stripe = 220)
         retry(QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4)), "验证点")
     }
 
     @Test
     fun `背景点阵平移同时整帧曝光改变不能冒充屏幕反射`() {
-        fun frame(n: Int) = background(n, (n - 2) * 7, stripes = false)
+        fun frame(n: Int) = background(n, (n - 2) * 7, if (n % 2 == 0) 2.0 else 1.0, 18, 55)
         retry(QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4)), "验证点")
+    }
+
+    @Test
+    fun `两张亮图相同而暗图增益不同不能算中心验证点亮起`() {
+        fun frame(n: Int, gain: Double) = background(n, 0, gain, 20, 84, center = 76, stripe = 220)
+        retry(QuickCheck.analyze(frame(1, 1.5), frame(2, 2.0), frame(3, 1.0), frame(4, 2.0)), "验证点")
+    }
+
+    @Test
+    fun `两张亮图增益不同并有位移也要核对相对的中心验证点`() {
+        fun frame(n: Int, gain: Double) = background(n, (n - 2) * 7, gain, 18, 55, center = 32)
+        retry(QuickCheck.analyze(frame(1, 1.0), frame(2, 2.0), frame(3, 1.0), frame(4, 4.0)), "验证点")
+    }
+
+    @Test
+    fun `测量点因增益突变而饱和时不借此推断中心点亮起`() {
+        fun frame(n: Int, gain: Double) = background(n, (n - 2) * 7, gain, 10, 50, center = 19)
+        retry(QuickCheck.analyze(frame(1, 1.0), frame(2, 2.0), frame(3, 1.0), frame(4, 11.0)), "光照")
+        val mild = check(capture(signal = 125), capture(signal = 150))
+        assertEquals(Direction.WIDER, (mild as QuickResult.Reading).direction)
     }
 
     @Test

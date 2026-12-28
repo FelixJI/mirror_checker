@@ -92,6 +92,15 @@ object QuickCheck {
             abs(a.horizontal / b.horizontal - 1) > MAX_SCALE_DRIFT ||
             abs(a.vertical / b.vertical - 1) > MAX_SCALE_DRIFT
         ) return QuickResult.Retry("两次拍摄的点阵位置变化过大，请固定手机后重试。")
+        val first = signal(lit1, a)
+        val second = signal(lit2, b)
+        if (!first.matches(marked = false) || !second.matches(marked = true)) {
+            return QuickResult.Retry("中心验证点的明暗变化不清楚，请避开反光并支稳手机后重试。")
+        }
+        // 测量点本身不切换。大幅增益变化或饱和会使常亮的中心点看起来像刚刚点亮。
+        if (abs(first.core - second.core) > MIN_CONTRAST || abs(first.ring - second.ring) > MIN_CONTRAST) {
+            return QuickResult.Retry("两次拍摄的光照变化过大，请避开强光和阴影，稳定后重试。")
+        }
         val horizontal = (a.horizontal + b.horizontal) / 2
         val vertical = (a.vertical + b.vertical) / 2
         return QuickResult.Reading(horizontal, vertical, horizontal / vertical - 1, a.direction)
@@ -120,6 +129,63 @@ object QuickCheck {
         points.sumOf { it.x } / points.size,
         points.sumOf { it.y } / points.size,
     )
+
+    private data class Spot(val core: Double, val ring: Double) {
+        val contrast get() = core - ring
+    }
+
+    private data class PatternSignal(val core: Double, val ring: Double, val contrast: Double, val marker: Double) {
+        fun matches(marked: Boolean): Boolean {
+            if (contrast < MIN_CONTRAST / 2) return false
+            val relative = marker / contrast
+            return if (marked) relative >= 0.65 else relative <= 0.25
+        }
+    }
+
+    // 帧差里多出一个圆点并不能证明它亮起了，曝光变化也会让旧亮点刚好跨过阈值。
+    // 在每张原始亮帧自己的坐标中取样，以测量点的局部对比度为参考，避免把平移当成变化。
+    private fun signal(frame: CapturePixels, grid: Grid): PatternSignal {
+        val pitch = minOf(grid.horizontal, grid.vertical)
+        val reach = (pitch * 0.30).toInt() + 1
+        val core = (pitch * 0.07).let { it * it }
+        val ringStart = (pitch * 0.21).let { it * it }
+        val ringEnd = (pitch * 0.30).let { it * it }
+
+        fun sample(center: Point): Spot {
+            var inner = 0
+            var outer = 0
+            var innerCount = 0
+            var outerCount = 0
+            val cx = center.x.toInt()
+            val cy = center.y.toInt()
+            for (y in maxOf(0, cy - reach)..minOf(frame.height - 1, cy + reach)) {
+                val dy = y - center.y
+                for (x in maxOf(0, cx - reach)..minOf(frame.width - 1, cx + reach)) {
+                    val dx = x - center.x
+                    val r2 = dx * dx + dy * dy
+                    val value = frame.raw8[y * frame.width + x].toInt() and 255
+                    if (r2 <= core) {
+                        inner += value
+                        innerCount++
+                    } else if (r2 >= ringStart && r2 <= ringEnd) {
+                        outer += value
+                        outerCount++
+                    }
+                }
+            }
+            if (innerCount == 0 || outerCount == 0) return Spot(0.0, 0.0)
+            return Spot(inner.toDouble() / innerCount, outer.toDouble() / outerCount)
+        }
+
+        val samples = grid.centers.map(::sample)
+        fun median(value: (Spot) -> Double): Double {
+            val sorted = samples.map(value).sorted()
+            return (sorted[5] + sorted[6]) / 2
+        }
+        return PatternSignal(
+            median { it.core }, median { it.ring }, median { it.contrast }, sample(mean(grid.centers)).contrast,
+        )
+    }
 
     private fun fit(dots: List<Dot>): Grid? {
         val centers = dots.map { it.center }
