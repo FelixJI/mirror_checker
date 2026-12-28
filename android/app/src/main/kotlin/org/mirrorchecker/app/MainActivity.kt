@@ -80,8 +80,26 @@ class MainActivity : ComponentActivity() {
     internal val diagnosticSessions by lazy { DiagnosticSessionStore(File(filesDir, "diagnostic-sessions")) }
     internal val calibrationProfiles by lazy { CalibrationProfileStore(File(filesDir, "calibration-profiles")) }
 
+    // 首次全屏时系统教学窗口可能接管焦点。立即显示系统栏会把它关掉，下次仍会弹出。
+    private var restoreBarsWhenFocused = false
+
+    internal fun restoreCaptureBars() {
+        restoreBarsWhenFocused = !hasWindowFocus()
+        if (!restoreBarsWhenFocused) {
+            WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && restoreBarsWhenFocused) restoreCaptureBars()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 35) {
+            WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = true
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             diagnosticSessions.recoverInterrupted()
             calibrationProfiles.recoverInterrupted()

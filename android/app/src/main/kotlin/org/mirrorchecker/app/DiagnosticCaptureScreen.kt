@@ -260,7 +260,7 @@ internal fun <T : Any> FullscreenAcquisition(
         window.attributes = window.attributes.apply { screenBrightness = DiagnosticCaptureRecipe.BRIGHTNESS }
         insets.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
-            insets.show(WindowInsetsCompat.Type.systemBars())
+            activity.restoreCaptureBars()
             insets.systemBarsBehavior = previousBehavior
             window.attributes = window.attributes.apply { screenBrightness = previousBrightness }
             if (!wasKept) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -324,7 +324,7 @@ internal fun <T : Any> FullscreenAcquisition(
         }
         activity.lifecycle.addObserver(lifecycle)
         val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
-            if (!focused) cancel("采集窗口失去焦点，本次采集已中止。")
+            if (!focused) cancel("本次采集已中止。如有系统全屏提示，请先处理提示，再手动重试。")
         }
         val tree = window.decorView.viewTreeObserver
         tree.addOnWindowFocusChangeListener(focusListener)

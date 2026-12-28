@@ -80,8 +80,8 @@ class PatternView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         post(width, height, pattern.patternId) { it.drawBitmap(bitmap, 0f, 0f, null) }
     }
 
-    /** 快检只显示等距圆点，无会话配方，也不改变诊断或标定的像素定义。 */
-    internal fun showQuickTarget(display: DisplaySnapshot, id: String, lit: Boolean) {
+    /** 第二次亮屏额外显示中心验证点，诊断与标定配方保持独立。 */
+    internal fun showQuickTarget(display: DisplaySnapshot, id: String, index: Int) {
         val width = display.surfaceWidthPx
         val height = display.surfaceHeightPx
         check(holder.surfaceFrame.width() == width && holder.surfaceFrame.height() == height) {
@@ -91,7 +91,7 @@ class PatternView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         val white = Paint().apply { color = Color.WHITE }
         post(width, height, id) { canvas ->
             canvas.drawColor(Color.BLACK)
-            if (lit) grid.forEachDot { x, y ->
+            if (index % 2 == 1) grid.forEachDot(marked = index == 3) { x, y ->
                 canvas.drawCircle(x + 0.5f, y + 0.5f, grid.radiusPx.toFloat(), white)
             }
         }

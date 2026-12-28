@@ -231,7 +231,7 @@ private suspend fun CaptureDisplay.measureReflection(
     CameraDiagnosticCapture.capture(activity, selection.camera.cameraId, selection.stream, request) { next ->
         repeat(4) { index ->
             val id = "quick_$index"
-            val (_, captured) = expose(id, next) { it.showQuickTarget(display, id, lit = index % 2 == 1) }
+            val (_, captured) = expose(id, next) { it.showQuickTarget(display, id, index) }
             val pixels = captured.data.pixels
             // 只有 REALTIME 与提交时使用同一时钟。图像与元数据已在 CameraDiagnosticCapture 配对。
             if (selection.camera.timestampSource == "REALTIME") {

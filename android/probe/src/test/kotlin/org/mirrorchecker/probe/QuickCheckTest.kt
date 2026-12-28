@@ -11,7 +11,7 @@ import kotlin.random.Random
 
 class QuickCheckTest {
     private data class Point(val x: Double, val y: Double)
-    private data class PairFrames(val off: CapturePixels, val on: CapturePixels)
+    private data class PairFrames(val off: CapturePixels, val on: CapturePixels, val marked: CapturePixels = on)
 
     // 先在图案坐标中变形，再投影到相机上。保留亚像素圆心，允许前摄交换或翻转坐标轴。
     private fun grid(
@@ -37,6 +37,7 @@ class QuickCheckTest {
         noise: Int = 0,
         width: Int = 480,
         height: Int = 400,
+        markerOffset: Double = 0.0,
         inside: (Double, Double) -> Boolean = { x, y -> x * x + y * y <= radius * radius },
     ): PairFrames {
         val random = Random(31)
@@ -44,22 +45,31 @@ class QuickCheckTest {
         val lit = if (noise == 0) dark.copyOf() else ByteArray(dark.size) {
             (dark[it] + 6 + random.nextInt(-noise, noise + 1)).toByte()
         }
-        for ((cx, cy) in points) {
+        fun draw(image: ByteArray, point: Point) {
+            val (cx, cy) = point
             val reach = radius.toInt() + 2
             for (y in maxOf(0, cy.toInt() - reach)..minOf(height - 1, cy.toInt() + reach)) {
                 for (x in maxOf(0, cx.toInt() - reach)..minOf(width - 1, cx.toInt() + reach)) {
                     if (inside(x - cx, y - cy)) {
                         val index = y * width + x
-                        lit[index] = (lit[index] + signal).toByte()
+                        image[index] = (image[index] + signal).toByte()
                     }
                 }
             }
         }
-        return PairFrames(CapturePixels(1, width, height, dark), CapturePixels(2, width, height, lit))
+        for (p in points) draw(lit, p)
+        val marked = lit.copyOf()
+        if (points.size == 12) {
+            val a = points[4]
+            val b = points[7]
+            draw(marked, Point((a.x + b.x) / 2 + markerOffset, (a.y + b.y) / 2))
+        }
+        val on = CapturePixels(2, width, height, lit)
+        return PairFrames(CapturePixels(1, width, height, dark), on, on.copy(raw8 = marked))
     }
 
     private fun check(a: PairFrames, b: PairFrames = a) = QuickCheck.analyze(
-        a.off, a.on, b.off.copy(timestampNs = 3), b.on.copy(timestampNs = 4),
+        a.off, a.on, b.off.copy(timestampNs = 3), b.marked.copy(timestampNs = 4),
     )
 
     private fun retry(result: QuickResult, reason: String) {
@@ -162,6 +172,42 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `中心验证点只能在第二次亮屏出现且必须位于点阵中心`() {
+        val base = capture()
+        retry(check(base.copy(marked = base.on)), "验证点")
+        retry(check(base.copy(on = base.marked)), "多余")
+        retry(check(capture(markerOffset = 12.0)), "验证点")
+    }
+
+    private fun background(index: Int, shift: Int, stripes: Boolean): CapturePixels {
+        val base = capture(grid().map { Point(it.x + shift, it.y) })
+        val gain = if (index % 2 == 0) 2 else 1
+        val y = ByteArray(base.on.raw8.size) {
+            val x = it % 480
+            val level = when {
+                stripes && (x - 186 - 8).mod(54) < 3 && x in 194..304 -> 220
+                base.on.raw8[it] == base.off.raw8[it] -> 18
+                stripes -> 80
+                else -> 55
+            }
+            minOf(255, gain * level).toByte()
+        }
+        return CapturePixels(index.toLong(), 480, 400, y)
+    }
+
+    @Test
+    fun `背景亮条紧贴静态点阵不能冒充屏幕反射`() {
+        fun frame(n: Int) = background(n, 0, stripes = true)
+        retry(QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4)), "验证点")
+    }
+
+    @Test
+    fun `背景点阵平移同时整帧曝光改变不能冒充屏幕反射`() {
+        fun frame(n: Int) = background(n, (n - 2) * 7, stripes = false)
+        retry(QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4)), "验证点")
+    }
+
+    @Test
     fun `无信号或暗亮帧出现相反的移动亮点`() {
         retry(check(capture(signal = 18)), "信号")
         val a = capture()
@@ -184,6 +230,28 @@ class QuickCheckTest {
         retry(check(capture(radius = 3.0)), "大小")
         retry(check(capture(grid(10.0, 10.0), radius = 2.0)), "点距")
         retry(check(capture(listOf(Point(120.0, 120.0)), radius = 60.0)), "亮区")
+    }
+
+    @Test
+    fun `平面镜斜拍令照片看似宽窄时应提示摆正`() {
+        // 手机中心在前摄下方 62 mm，点距 22 mm。把屏幕点关于距相机 250 mm 的平面反射后投影。
+        fun tilted(degrees: Double): PairFrames {
+            val angle = degrees * PI / 180
+            val sy = sin(angle)
+            val sz = cos(angle)
+            fun depth(y: Double) = 2 * (250 - sy * y) * sz
+            fun imageY(y: Double) = 910 * (y + 2 * (250 - sy * y) * sy) / depth(y)
+            val points = List(12) { i ->
+                val x = (i % 3 - 1) * 22
+                val y = 62 + (i / 3 - 1.5) * 22
+                Point(240 + 910 * x / depth(y), 200 + imageY(y) - imageY(62.0))
+            }
+            return capture(points, radius = 5.6)
+        }
+        for (sign in listOf(1, -1)) {
+            assertEquals(Direction.SIMILAR, (check(tilted(sign * 2.0)) as QuickResult.Reading).direction)
+            retry(check(tilted(sign * 10.0)), "平行")
+        }
     }
 
     @Test

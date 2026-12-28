@@ -15,8 +15,9 @@ internal class QuickTarget private constructor(
 ) {
     val radiusPx = (0.14 * minOf(dx, dy)).roundToInt()
 
-    fun forEachDot(draw: (Int, Int) -> Unit) {
+    fun forEachDot(marked: Boolean, draw: (Int, Int) -> Unit) {
         for (row in 0..3) for (col in 0..2) draw(x0 + col * dx, y0 + row * dy)
+        if (marked) draw(x0 + dx, y0 + 3 * dy / 2)
     }
 
     companion object {
@@ -28,7 +29,7 @@ internal class QuickTarget private constructor(
             require(step >= 32) { "屏幕区域太小，请全屏打开。" }
             val grid = QuickTarget((w - 1) / 2 - step, (h - 1 - 3 * step) / 2, step, step)
             val r = grid.radiusPx
-            grid.forEachDot { x, y ->
+            grid.forEachDot(marked = true) { x, y ->
                 require(display.occlusionsPx.none {
                     x + r >= it.leftPx && x - r < it.leftPx + it.widthPx &&
                         y + r >= it.topPx && y - r < it.topPx + it.heightPx
@@ -43,15 +44,17 @@ internal class QuickTarget private constructor(
             val h = 256
             val grid = QuickTarget(w / 2 - horizontalStep, 53, horizontalStep, 50)
             val off = ByteArray(w * h) { 22 }
-            val on = off.copyOf()
-            val r = grid.radiusPx
-            grid.forEachDot { cx, cy ->
-                for (y in -r..r) for (x in -r..r) {
-                    if (x * x + y * y <= r * r) on[(cy + y) * w + cx + x] = 210.toByte()
+            fun frame(n: Long): CapturePixels {
+                val pixels = off.copyOf()
+                val r = grid.radiusPx
+                if (n == 2L || n == 4L) grid.forEachDot(marked = n == 4L) { cx, cy ->
+                    for (y in -r..r) for (x in -r..r) {
+                        if (x * x + y * y <= r * r) pixels[(cy + y) * w + cx + x] = 210.toByte()
+                    }
                 }
+                return CapturePixels(n, w, h, pixels)
             }
-            fun frame(n: Long, data: ByteArray) = CapturePixels(n, w, h, data.copyOf())
-            return QuickCheck.analyze(frame(1, off), frame(2, on), frame(3, off), frame(4, on))
+            return QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4))
         }
     }
 }

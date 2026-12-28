@@ -54,10 +54,26 @@ object QuickCheck {
 
         val detector = Detector(w, h)
         val grids = ArrayList<Grid>(2)
-        for ((dark, lit) in listOf(dark1 to lit1, dark2 to lit2)) {
-            val dots = ArrayList<Dot>(12)
-            detector.findDots(dark.raw8, lit.raw8, dots)?.let { return it }
-            val grid = fit(dots) ?: return QuickResult.Retry("点阵倾斜或间距不均，请让手机与镜面平行后重试。")
+        for ((index, pair) in listOf(dark1 to lit1, dark2 to lit2).withIndex()) {
+            val (dark, lit) = pair
+            val marked = index == 1
+            val dots = ArrayList<Dot>(13)
+            detector.findDots(dark.raw8, lit.raw8, marked, dots)?.let { return it }
+
+            // 第二次亮屏才会出现中心验证点。静态背景即使随增益或机位变化，也不能只凭同一组点通过。
+            val marker = if (marked) {
+                val center = mean(dots.map { it.center })
+                dots.minBy { (it.center - center).length }
+            } else null
+            val measuring = if (marker == null) dots else dots - marker
+            // 小圆有时会占满整个像素框。两组都只在测量点上应用相同的分辨率门槛。
+            if (measuring.count { it.unresolved } > MAX_UNRESOLVED_DOTS) {
+                return QuickResult.Retry("圆点形状难以辨认，请稍微靠近镜面后重试。")
+            }
+            val grid = fit(measuring) ?: return QuickResult.Retry("点阵倾斜或间距不均，请让手机与镜面平行后重试。")
+            if (marker != null && (marker.center - mean(grid.centers)).length >
+                maxOf(1.2, MAX_STEP_ERROR * minOf(grid.horizontal, grid.vertical))
+            ) return QuickResult.Retry("中心验证点位置不对，请避开干扰并保持手机平稳。")
             if (grid.horizontal !in pitchPx || grid.vertical !in pitchPx) {
                 return QuickResult.Retry("点距过小或过大，请调整手机与镜面的距离后重试。")
             }
@@ -87,7 +103,7 @@ object QuickCheck {
         val length get() = hypot(x, y)
     }
 
-    private data class Dot(val center: Point, val area: Int)
+    private data class Dot(val center: Point, val area: Int, val unresolved: Boolean)
 
     private data class Grid(val centers: List<Point>, val horizontal: Double, val vertical: Double) {
         val ratio = horizontal / vertical
@@ -114,6 +130,14 @@ object QuickCheck {
         val origin = corners.first()
         val (across, down) = corners.drop(1).map { it - origin }.sortedBy { it.length }
         val rows = centers.sortedBy { it.dot(down) }.chunked(3).map { row -> row.sortedBy { it.dot(across) } }
+
+        // 单段的变化可能很小，但整幅梯形仍会被误读为宽窄差。用两条对边各自的完整跨度复核。
+        fun unequal(a: Double, b: Double) = abs(a - b) > maxOf(1.0, 0.03 * (a + b) / 2)
+        val top = rows.first()
+        val bottom = rows.last()
+        if (unequal((top.last() - top.first()).length, (bottom.last() - bottom.first()).length) ||
+            unequal((bottom.first() - top.first()).length, (bottom.last() - top.last()).length)
+        ) return null
 
         // 逐段校验全部 8 条横向、9 条纵向邻边，防止平均值掩盖透视、弯曲或错配。
         val h = rows.flatMap { row -> row.zipWithNext { left, right -> right - left } }
@@ -157,7 +181,8 @@ object QuickCheck {
             )
         }
 
-        fun findDots(dark: ByteArray, lit: ByteArray, dots: MutableList<Dot>): QuickResult.Retry? {
+        fun findDots(dark: ByteArray, lit: ByteArray, marked: Boolean, dots: MutableList<Dot>): QuickResult.Retry? {
+            val expected = if (marked) 13 else 12
             fun delta(i: Int) = (lit[i].toInt() and 255) - (dark[i].toInt() and 255)
 
             val counts = IntArray(511)
@@ -187,7 +212,6 @@ object QuickCheck {
             for (i in mask.indices) mask[i] = delta(i) >= threshold
 
             var malformed = false
-            var unresolved = 0
             var existing = 0
             var indistinct = false
             for (start in mask.indices) {
@@ -239,18 +263,16 @@ object QuickCheck {
                     malformed = true
                     continue
                 }
-                // 低分辨率下小圆偶尔占满整个像素框，仍须有足够的其余圆点可辨。
-                if (fill > MAX_FILL) unresolved++
                 if (dotContrast(dark, area, minX, minY, maxX, maxY) > 0) existing++
                 if (dotContrast(lit, area, minX, minY, maxX, maxY) < MIN_CONTRAST / 2) indistinct = true
-                dots.add(Dot(center, area))
-                if (dots.size > 12) return QuickResult.Retry("发现多余亮点，请避开重影和其他反光物后重试。")
+                dots.add(Dot(center, area, unresolved = fill > MAX_FILL))
+                if (dots.size > expected) return QuickResult.Retry("发现多余亮点，请避开重影和其他反光物后重试。")
             }
             return when {
-                unresolved > MAX_UNRESOLVED_DOTS -> QuickResult.Retry("圆点形状难以辨认，请稍微靠近镜面后重试。")
-                dots.size == 12 && existing >= 8 -> QuickResult.Retry("背景中已有相似亮点，请换个位置，避开反光和灯阵。")
-                dots.size == 12 && indistinct -> QuickResult.Retry("亮帧中的圆点不清楚，请避开强光，换个位置重试。")
-                dots.size == 12 -> null
+                dots.size >= 12 && existing >= 8 -> QuickResult.Retry("背景中已有相似亮点，请换个位置，避开反光和灯阵。")
+                dots.size >= 12 && indistinct -> QuickResult.Retry("亮帧中的圆点不清楚，请避开强光，换个位置重试。")
+                marked && dots.size == 12 -> QuickResult.Retry("未找到中心验证点，请确认屏幕正对镜子，避开其他光点。")
+                dots.size == expected -> null
                 malformed -> QuickResult.Retry("圆点形状不清，请擦净前摄并拿稳手机后重试。")
                 else -> QuickResult.Retry("点阵不完整，请正对镜面，确保全部亮点都在画面内。")
             }
