@@ -247,26 +247,91 @@ object QuickCheck {
         val confirmed = BooleanArray(expected.size)
         fun value(x: Int, y: Int) = means[y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)].toInt() and 255
 
+        // 四条直径都至少一端变暗，八个方向中至少六处变暗，排除线段和亮面边缘。
+        fun isSpot(x: Int, y: Int, limit: Int): Boolean {
+            if (limit < 0) return false
+            var blocked = 0
+            for (d in stepX.indices) {
+                val left = value(x - stepX[d], y - stepY[d]) > limit
+                val right = value(x + stepX[d], y + stepY[d]) > limit
+                if (left && right) return false
+                if (left || right) blocked++
+            }
+            return blocked <= 2
+        }
+
+        // 如果整圈背景都明显暗于亮心，且圈内的起伏小于最小明暗差，
+        // 即使单个光点不够强，也保留它的位置用于检查整套图案。
+        fun aboveTexture(x: Int, y: Int, core: Int): Boolean {
+            var low = 255
+            var high = 0
+            for (d in stepX.indices) {
+                val a = value(x - stepX[d], y - stepY[d])
+                val b = value(x + stepX[d], y + stepY[d])
+                high = maxOf(high, a, b)
+                low = minOf(low, a, b)
+                if (core - high <= high - low) return false
+            }
+            return true
+        }
+
+        val spots = ByteArray(means.size)
+        var extra = 0
+        val half = (side - 1) * 0.5
+        val reach = 1.5 * grid.radius
+        // 低对比度窗口可能只盖住已知圆点的边缘。窗口仍与该点相交时，不算额外证据。
+        val windowReach = maxOf(reach, grid.radius + side / sqrt(2.0))
         for (y in 0 until h) {
-            candidate@ for (x in 0 until w) {
-                val limit = value(x, y) - minDrop
-                if (limit < 0) continue
-                // 四条直径都至少一端变暗，八个方向中至少六处变暗，排除线段和亮面边缘。
-                var blocked = 0
-                for (d in stepX.indices) {
-                    val left = value(x - stepX[d], y - stepY[d]) > limit
-                    val right = value(x + stepX[d], y + stepY[d]) > limit
-                    if (left && right) continue@candidate
-                    if (left || right) blocked++
+            for (x in 0 until w) {
+                val core = value(x, y)
+                val strong = isSpot(x, y, core - minDrop)
+                if (!strong && !aboveTexture(x, y, core)) continue
+                val tolerance = if (strong) reach else windowReach
+                val match = expected.indexOfFirst {
+                    val dx = it.x - (x + half)
+                    val dy = it.y - (y + half)
+                    dx * dx + dy * dy <= tolerance * tolerance
                 }
-                if (blocked > 2) continue
-                val spot = Point(x + (side - 1) * 0.5, y + (side - 1) * 0.5)
-                val match = expected.indexOfFirst { (it - spot).length <= 1.5 * grid.radius }
-                if (match < 0) return false
-                confirmed[match] = true
+                if (strong) {
+                    if (match < 0) return false
+                    confirmed[match] = true
+                }
+                if (match < 0) extra++
+                spots[y * w + x] = if (match < 0) EXTRA else EXPECTED
             }
         }
-        return confirmed.all { it }
+        return confirmed.all { it } && (extra < 3 || !secondGrid(spots, w, h, grid.centers))
+    }
+
+    private const val EXPECTED: Byte = 1
+    private const val EXTRA: Byte = 2
+
+    // 用实际 12 个测量点的相对位置做模板。至少三分之二的位置对应亮斑，
+    // 多出至少一排的点数且新增多于缺失才视作另一套，允许两套点阵有部分重叠。
+    private fun secondGrid(spots: ByteArray, w: Int, h: Int, centers: List<Point>): Boolean {
+        val left = centers.minOf { it.x }
+        val top = centers.minOf { it.y }
+        val dx = centers.map { (it.x - left).roundToInt() }
+        val dy = centers.map { (it.y - top).roundToInt() }
+        val offsets = IntArray(centers.size) { dy[it] * w + dx[it] }
+        val rows = h - dy.max()
+        val columns = w - dx.max()
+        for (y in 0 until rows) {
+            candidate@ for (x in 0 until columns) {
+                val origin = y * w + x
+                var missing = 0
+                var extra = 0
+                for (offset in offsets) {
+                    when (spots[origin + offset]) {
+                        EXTRA -> extra++
+                        EXPECTED -> Unit
+                        else -> if (++missing > 4) continue@candidate
+                    }
+                }
+                if (extra >= 3 && extra > missing) return true
+            }
+        }
+        return false
     }
 
     // 按行更新每列的和，再水平滑动。每个窗口只需常数次运算，每个均值只占一个字节。

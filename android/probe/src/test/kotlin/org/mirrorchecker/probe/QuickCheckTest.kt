@@ -378,53 +378,77 @@ class QuickCheckTest {
         retry(check(capture(grid, radius = 1.49)), "靠近")
     }
 
+    // 两套图案一起移动。暗图与相邻亮图有共同的那一套，帧差只留下目标。
+    // 每个圆按给定的多层半径与亮度从外到内画出，保留亚像素位置。
+    private fun verifyLayeredGhost(
+        points: List<Point>,
+        shift: Point,
+        layers: List<Pair<Double, Int>>,
+        columns: IntRange,
+        rows: IntRange,
+        floor: Int,
+        dimming: Int = 0,
+        backgroundY: Int = 1,
+    ) {
+        fun pattern(centers: List<Point>, centerOn: Boolean): ByteArray {
+            val result = ByteArray(480 * 400) { 20 }
+            for ((radius, level) in layers) {
+                val frame = capture(centers, radius)
+                val pixels = if (centerOn) frame.marked.raw8 else frame.on.raw8
+                for (i in result.indices) if (pixels[i] != frame.off.raw8[i]) result[i] = level.toByte()
+            }
+            return result
+        }
+        fun pair(second: Boolean, doubled: Boolean): PairFrames {
+            val sign = if (second) 1 else -1
+            val target = pattern(points, second)
+            val ghost = if (doubled) pattern(
+                points.map { Point(it.x + sign * shift.x, it.y + sign * shift.y) }, !second,
+            ) else ByteArray(target.size) { 20 }
+            val dark = ByteArray(target.size) {
+                if (ghost[it] == 20.toByte()) 20 else (ghost[it] - dimming).toByte()
+            }
+            val lit = ByteArray(target.size) { i ->
+                val x = i % 480 - if (second) shift.x.toInt() else 0
+                val y = i / 480 - if (second) backgroundY else 0
+                val background = if (x in columns && y in rows) floor else 20
+                maxOf(target[i].toInt() and 255, ghost[i].toInt() and 255, background).toByte()
+            }
+            return PairFrames(CapturePixels(1, 480, 400, dark), CapturePixels(2, 480, 400, lit))
+        }
+        fun read(doubled: Boolean) = check(pair(false, doubled), pair(true, doubled))
+        assertEquals(Direction.WIDER, (read(false) as QuickResult.Reading).direction)
+        retry(read(true), "重影")
+    }
+
     @Test
     fun `亮心窄于外圈时不能漏掉错开整数或半像素的重影`() {
-        // 第一组整体移动 (129, 1)，第二组再错开半像素。第三组的亮心在另一套中
-        // 落在像素之间，亮图背景升高到 42 后，只有暗图还能看清另一套。
-        fun verify(pitch: Int, coreRadius: Double, offset: Double, floor: Int) {
-            val small = pitch == 24
-            val shift = if (small) 65 else 129
-            val columns = if (small) 128..285 else 20..322
-            val rows = if (small) 148..252 else 98..302
-            val base = grid(pitch + 4.0, pitch.toDouble()).map { Point(it.x + 1, it.y + 1) }
-            fun pattern(x: Double, y: Double, center: Boolean): ByteArray {
-                val points = base.map { Point(it.x + x, it.y + y) }
-                fun mask(radius: Double) = capture(points, radius).run {
-                    val image = if (center) marked else on
-                    BooleanArray(off.raw8.size) { image.raw8[it] != off.raw8[it] }
-                }
-                val core = mask(coreRadius)
-                val halo = mask(if (small) 3.0 else 7.0)
-                return ByteArray(core.size) {
-                    when {
-                        core[it] -> 180.toByte()
-                        halo[it] -> if (small) 54 else 55
-                        else -> 20
-                    }
-                }
-            }
-            fun pair(second: Boolean, doubled: Boolean): PairFrames {
-                val sign = if (second) 1 else -1
-                val target = pattern(0.0, 0.0, second)
-                val dark = if (doubled) {
-                    pattern(sign * (shift + offset), sign * (1 - offset), !second)
-                } else ByteArray(target.size) { 20 }
-                val lit = ByteArray(target.size) { i ->
-                    val x = i % 480 - if (second) shift else 0
-                    val y = i / 480 - if (second) 1 else 0
-                    val background = if (x in columns && y in rows) floor else 20
-                    maxOf(target[i].toInt() and 255, dark[i].toInt() and 255, background).toByte()
-                }
-                return PairFrames(CapturePixels(1, 480, 400, dark), CapturePixels(2, 480, 400, lit))
-            }
-            fun read(doubled: Boolean) = check(pair(false, doubled), pair(true, doubled))
-            assertEquals(Direction.WIDER, (read(false) as QuickResult.Reading).direction)
-            retry(read(true), "重影")
+        fun shifted(pitch: Double) = grid(pitch + 4, pitch).map { Point(it.x + 1, it.y + 1) }
+        for ((radius, offset) in listOf(2.5 to 0.0, 2.0 to 0.5)) {
+            verifyLayeredGhost(
+                shifted(48.0), Point(129 + offset, 1 - offset), listOf(7.0 to 55, radius to 180),
+                20..322, 98..302, floor = 26,
+            )
         }
-        verify(48, 2.5, 0.0, 26)
-        verify(48, 2.0, 0.5, 26)
-        verify(24, 0.35, 0.5, 42)
+        // 亮心落在像素之间，亮图背景升高到 42 后，只有暗图还能看清另一套。
+        verifyLayeredGhost(
+            shifted(24.0), Point(65.5, 0.5), listOf(3.0 to 54, 0.35 to 180),
+            128..285, 148..252, floor = 42,
+        )
+    }
+
+    @Test
+    fun `主图亮心提高对比度门槛时仍可识别较暗的整套重影`() {
+        // 亮心错开四分之一像素后，重影最亮的 2×2 区域只比周围亮 29。
+        verifyLayeredGhost(
+            grid(22.0, 20.0), Point(100.25, 0.25), listOf(3.0 to 54, 0.5 to 70, 0.25 to 250),
+            100..280, 150..250, floor = 29, dimming = 9, backgroundY = 0,
+        )
+        // 亮心落在像素之间后，整套重影只剩比平滑背景亮 6 的外缘。
+        verifyLayeredGhost(
+            grid(18.0, 16.0), Point(40.2, 0.5), listOf(2.0 to 54, 0.5 to 70, 0.2 to 250),
+            165..270, 165..235, floor = 48, dimming = 28,
+        )
     }
 
     @Test
