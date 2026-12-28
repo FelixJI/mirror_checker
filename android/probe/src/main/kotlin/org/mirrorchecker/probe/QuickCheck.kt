@@ -86,6 +86,10 @@ object QuickCheck {
             abs(a.horizontal / b.horizontal - 1) > MAX_SCALE_DRIFT ||
             abs(a.vertical / b.vertical - 1) > MAX_SCALE_DRIFT
         ) return QuickResult.Retry("两次拍摄的点阵位置变化过大，请固定手机后重试。")
+        // 同一屏幕上始终是等大的圆点。除了组内检查，还要排除两次整体粗细不一致。
+        if (maxOf(a.radius, b.radius) > sqrt(2.0) * minOf(a.radius, b.radius)) {
+            return QuickResult.Retry("两次圆点大小相差过大，请避开重影，擦净镜头后重试。")
+        }
         // 两套点阵错开时，差分可能各自只留下其中一套。另一张亮图里点亮的位置，
         // 在本张亮图的同一相机坐标也必须是暗的，不能只有平移后的相对位置符合要求。
         val first = signal(lit1, a, mustBeOff = listOf(b.center))
@@ -217,13 +221,16 @@ object QuickCheck {
         )
     }
 
-    // 帧差可能抹掉一整套重影。用本次圆点的尺度在原始亮图中找遗漏的独立亮斑，
+    // 帧差可能抹掉一整套重影。用点距确定采样范围，在原始亮图中找遗漏的独立亮斑，
     // 不假定第二套图案的方向或位移。容许少量杂光，四处以上先移位重拍。
     private fun hasExtraSpots(frame: CapturePixels, grid: Grid): Boolean {
-        val radius = grid.radius
-        val stride = maxOf(1, (radius * 0.5).toInt())
-        val inner = maxOf(1, (radius * 0.4).toInt())
-        val outer = (radius * 1.65).roundToInt()
+        // 重影可能比检测出的圆点更细或更粗。步长和内采样按最小允许半径取，
+        // 外采样越过最大允许半径，给离散采样留出余量。
+        val pitch = sqrt(grid.horizontal * grid.vertical)
+        val smallest = radiusFraction.start * pitch
+        val stride = maxOf(1, (smallest * 0.5).toInt())
+        val inner = maxOf(1, (smallest * 0.4).toInt())
+        val outer = (radiusFraction.endInclusive * pitch * 1.4).roundToInt()
         val diagonal = (outer / sqrt(2.0)).roundToInt()
         val w = frame.width
         val directions = intArrayOf(outer, outer * w, diagonal * (w + 1), diagonal * (w - 1))
@@ -250,7 +257,7 @@ object QuickCheck {
                 }
                 if (blocked > 2) continue
                 val spot = Point(x.toDouble(), y.toDouble())
-                if (seen.any { (it - spot).length <= 1.5 * radius }) continue
+                if (seen.any { (it - spot).length <= 1.5 * grid.radius }) continue
                 seen.add(spot)
                 if (seen.size - expected >= 4) return true
             }

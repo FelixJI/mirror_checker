@@ -305,10 +305,9 @@ class QuickCheckTest {
         assertEquals(Direction.WIDER, (check(noisy) as QuickResult.Reading).direction)
     }
 
-    @Test
-    fun `两套重影一起移动时不能只根据差分选出一套`() {
+    private fun movingGhosts(x: Int, y: Int, firstRadius: Double, secondRadius: Double, level: Int): QuickResult {
         val base = capture(radius = 5.0)
-        fun shifted(x: Int, y: Int) = capture(grid().map { Point(it.x + x, it.y + y) }, radius = 5.0)
+        fun shifted(dx: Int, dy: Int, radius: Double) = capture(grid().map { Point(it.x + dx, it.y + dy) }, radius)
         fun pair(target: CapturePixels, ghost: CapturePixels, brightness: Int): PairFrames {
             val dark = ByteArray(base.off.raw8.size) { i ->
                 if (ghost.raw8[i] != base.off.raw8[i]) brightness.toByte() else 20
@@ -320,13 +319,28 @@ class QuickCheckTest {
         }
 
         // 两个完整图案同向移动。每次暗帧各掩去一套，差分中的 12 个测量点看似原地不动。
+        val a = pair(capture(radius = firstRadius).on, shifted(-x, -y, secondRadius).marked, level)
+        val b = pair(capture(radius = secondRadius).marked, shifted(x, y, firstRadius).on, level)
+        return check(a, b)
+    }
+
+    @Test
+    fun `两套重影一起移动时不能只根据差分选出一套`() {
         for ((x, y) in listOf(12 to 0, 0 to -12, -10 to 10, 20 to 16, 93 to 82)) {
-            val ghost1 = shifted(-x, -y).marked
-            val ghost2 = shifted(x, y).on
             for (level in listOf(180, 72, 52)) {
-                retry(check(pair(base.on, ghost1, level), pair(base.marked, ghost2, level)), "重影")
+                retry(movingGhosts(x, y, 5.0, 5.0, level), "重影")
             }
         }
+    }
+
+    @Test
+    fun `两组点距相同但重影粗细不同也要拒读`() {
+        retry(movingGhosts(140, 0, 10.0, 5.0, 180), "重影")
+        retry(movingGhosts(140, 0, 5.0, 10.0, 180), "重影")
+        retry(movingGhosts(140, 0, 7.0, 9.0, 180), "重影")
+        val clear = check(capture(radius = 6.0), capture(radius = 7.0))
+        assertEquals(Direction.WIDER, (clear as QuickResult.Reading).direction)
+        retry(check(capture(radius = 5.0), capture(radius = 10.0)), "大小")
     }
 
     @Test
