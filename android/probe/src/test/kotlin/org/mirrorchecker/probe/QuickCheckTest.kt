@@ -379,6 +379,55 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `亮心窄于外圈时不能漏掉错开整数或半像素的重影`() {
+        // 第一组整体移动 (129, 1)，第二组再错开半像素。第三组的亮心在另一套中
+        // 落在像素之间，亮图背景升高到 42 后，只有暗图还能看清另一套。
+        fun verify(pitch: Int, coreRadius: Double, offset: Double, floor: Int) {
+            val small = pitch == 24
+            val shift = if (small) 65 else 129
+            val columns = if (small) 128..285 else 20..322
+            val rows = if (small) 148..252 else 98..302
+            val base = grid(pitch + 4.0, pitch.toDouble()).map { Point(it.x + 1, it.y + 1) }
+            fun pattern(x: Double, y: Double, center: Boolean): ByteArray {
+                val points = base.map { Point(it.x + x, it.y + y) }
+                fun mask(radius: Double) = capture(points, radius).run {
+                    val image = if (center) marked else on
+                    BooleanArray(off.raw8.size) { image.raw8[it] != off.raw8[it] }
+                }
+                val core = mask(coreRadius)
+                val halo = mask(if (small) 3.0 else 7.0)
+                return ByteArray(core.size) {
+                    when {
+                        core[it] -> 180.toByte()
+                        halo[it] -> if (small) 54 else 55
+                        else -> 20
+                    }
+                }
+            }
+            fun pair(second: Boolean, doubled: Boolean): PairFrames {
+                val sign = if (second) 1 else -1
+                val target = pattern(0.0, 0.0, second)
+                val dark = if (doubled) {
+                    pattern(sign * (shift + offset), sign * (1 - offset), !second)
+                } else ByteArray(target.size) { 20 }
+                val lit = ByteArray(target.size) { i ->
+                    val x = i % 480 - if (second) shift else 0
+                    val y = i / 480 - if (second) 1 else 0
+                    val background = if (x in columns && y in rows) floor else 20
+                    maxOf(target[i].toInt() and 255, dark[i].toInt() and 255, background).toByte()
+                }
+                return PairFrames(CapturePixels(1, 480, 400, dark), CapturePixels(2, 480, 400, lit))
+            }
+            fun read(doubled: Boolean) = check(pair(false, doubled), pair(true, doubled))
+            assertEquals(Direction.WIDER, (read(false) as QuickResult.Reading).direction)
+            retry(read(true), "重影")
+        }
+        verify(48, 2.5, 0.0, 26)
+        verify(48, 2.0, 0.5, 26)
+        verify(24, 0.35, 0.5, 42)
+    }
+
+    @Test
     fun `两套重影一起移动时不能只根据差分选出一套`() {
         for ((x, y) in listOf(12 to 0, 0 to -12, -10 to 10, 20 to 16, 93 to 82)) {
             for (level in listOf(180, 72, 52)) {

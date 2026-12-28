@@ -103,7 +103,7 @@ object QuickCheck {
         if (abs(first.core - second.core) > MIN_CONTRAST || abs(first.ring - second.ring) > MIN_CONTRAST) {
             return QuickResult.Retry("两次拍摄的光照变化过大，请避开强光和阴影，稳定后重试。")
         }
-        if (!rawPatternMatches(lit1, a, first) || !rawPatternMatches(lit2, b, second)) {
+        if (!rawPairMatches(dark1, lit1, a, first) || !rawPairMatches(dark2, lit2, b, second)) {
             return QuickResult.Retry("亮图不清楚或有重影，请避开灯光反射，稍微退后，让点阵周围留出空间。")
         }
         val horizontal = (a.horizontal + b.horizontal) / 2
@@ -223,56 +223,72 @@ object QuickCheck {
         )
     }
 
-    // 帧差可能抹掉一整套重影。原始亮图须能独立确认全部测量点和验证点，
-    // 并用完全相同的局部对比度和形状要求找额外亮斑，不让主点阵享有更低的门槛。
-    private fun rawPatternMatches(frame: CapturePixels, grid: Grid, signal: PatternSignal): Boolean {
-        // 以最小允许半径的一半为网格步长。小圆落在像素之间时，亮心在某一轴上
-        // 可能只剩两个像素。取相邻网格围成的四角，不要求圆心对准某个像素。
+    // 帧差可能抹掉一整套重影。亮图须独立确认全部测量点和验证点，暗图应没有亮斑。
+    // 两张原图都检查，避免局部背景在亮图中抬高后遮住暗图中清晰的第二套点阵。
+    private fun rawPairMatches(dark: CapturePixels, lit: CapturePixels, grid: Grid, signal: PatternSignal): Boolean {
+        val minDrop = (signal.contrast / 2).toInt().coerceIn(MIN_CONTRAST / 2, MIN_CONTRAST)
+        return spotsMatch(lit, grid, minDrop, grid.centers + grid.markers) &&
+            spotsMatch(dark, grid, minDrop, emptyList())
+    }
+
+    private fun spotsMatch(frame: CapturePixels, grid: Grid, minDrop: Int, expected: List<Point>): Boolean {
+        // 每个像素都作为窗口起点，取完整区域的均值。亮心比外缘窄时，稀疏取样
+        // 会随平移忽略中心或只取到边缘，导致同一套点阵在某些位置消失。
         val pitch = sqrt(grid.horizontal * grid.vertical)
-        val stride = maxOf(1, (radiusFraction.start * pitch * 0.5).toInt())
+        val side = maxOf(2, (radiusFraction.start * pitch).roundToInt())
         val outer = (radiusFraction.endInclusive * pitch * 1.4).roundToInt()
         val diagonal = (outer / sqrt(2.0)).roundToInt()
-        val w = frame.width
-        val h = frame.height
+        val w = frame.width - side + 1
+        val h = frame.height - side + 1
+        if (w <= 0 || h <= 0) return false
+        val means = windowMeans(frame, side)
         val stepX = intArrayOf(outer, 0, diagonal, -diagonal)
         val stepY = intArrayOf(0, outer, diagonal, diagonal)
-        val minDrop = (signal.contrast / 2).toInt().coerceIn(MIN_CONTRAST / 2, MIN_CONTRAST)
-        val expected = grid.centers + grid.markers
         val confirmed = BooleanArray(expected.size)
-        fun value(i: Int) = frame.raw8[i].toInt() and 255
+        fun value(x: Int, y: Int) = means[y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)].toInt() and 255
 
-        // 对照区域取同尺寸四角的平均，抑制单像素起伏。越界时只采样到画幅边缘。
-        fun background(x: Int, y: Int): Int {
-            val left = x.coerceIn(0, w - 1)
-            val right = (x + stride).coerceIn(0, w - 1)
-            val top = y.coerceIn(0, h - 1) * w
-            val bottom = (y + stride).coerceIn(0, h - 1) * w
-            return (value(top + left) + value(top + right) + value(bottom + left) + value(bottom + right)) / 4
-        }
-
-        for (y in 0 until h - stride step stride) {
-            candidate@ for (x in 0 until w - stride step stride) {
-                val i = y * w + x
-                val j = i + stride * w
-                val core = minOf(minOf(value(i), value(i + stride)), minOf(value(j), value(j + stride)))
-                val limit = core - minDrop
+        for (y in 0 until h) {
+            candidate@ for (x in 0 until w) {
+                val limit = value(x, y) - minDrop
                 if (limit < 0) continue
                 // 四条直径都至少一端变暗，八个方向中至少六处变暗，排除线段和亮面边缘。
                 var blocked = 0
                 for (d in stepX.indices) {
-                    val left = background(x - stepX[d], y - stepY[d]) > limit
-                    val right = background(x + stepX[d], y + stepY[d]) > limit
+                    val left = value(x - stepX[d], y - stepY[d]) > limit
+                    val right = value(x + stepX[d], y + stepY[d]) > limit
                     if (left && right) continue@candidate
                     if (left || right) blocked++
                 }
                 if (blocked > 2) continue
-                val spot = Point(x + stride * 0.5, y + stride * 0.5)
+                val spot = Point(x + (side - 1) * 0.5, y + (side - 1) * 0.5)
                 val match = expected.indexOfFirst { (it - spot).length <= 1.5 * grid.radius }
                 if (match < 0) return false
                 confirmed[match] = true
             }
         }
         return confirmed.all { it }
+    }
+
+    // 按行更新每列的和，再水平滑动。每个窗口只需常数次运算，每个均值只占一个字节。
+    private fun windowMeans(frame: CapturePixels, side: Int): ByteArray {
+        val w = frame.width
+        val columns = IntArray(w)
+        val area = side * side
+        val means = ByteArray((w - side + 1) * (frame.height - side + 1))
+        var out = 0
+        for (y in 0 until frame.height) {
+            val row = y * w
+            val old = (y - side) * w
+            var sum = 0
+            for (x in 0 until w) {
+                columns[x] += frame.raw8[row + x].toInt() and 255
+                if (old >= 0) columns[x] -= frame.raw8[old + x].toInt() and 255
+                sum += columns[x]
+                if (x >= side) sum -= columns[x - side]
+                if (y >= side - 1 && x >= side - 1) means[out++] = ((sum + area / 2) / area).toByte()
+            }
+        }
+        return means
     }
 
     private fun fit(dots: List<Dot>): Grid? {
