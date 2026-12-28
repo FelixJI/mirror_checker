@@ -583,12 +583,31 @@ def _write_tmp(tmp: Path, data: bytes) -> None:
         os.fsync(fh.fileno())
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
-    """先写临时文件再 ``os.replace``：中断只会留下 ``.tmp``，不会损坏既有文件（只用于可覆盖的派生索引）。"""
+def _write_index(path: Path, data: bytes, damaged: bytes | None) -> None:
+    """在登记锁内原子刷新派生索引。不可覆盖的布局记录不走此路径。"""
     tmp = _tmp_path(path)
     try:
         _write_tmp(tmp, data)
-        os.replace(tmp, path)
+        # Windows 上，即使只读者也可能短暂阻止替换。只重试替换，不重发记录或重写临时文件。
+        waits = iter((0.02, 0.04, 0.08, 0.16, 0.24))
+        while True:
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError as exc:
+                delay = next(waits, None)
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
+                # 等待期间可能有人换入了其他文件。保持原有检查，只允许修复刚备份的损坏内容。
+                if _check_registry_files(path.parent, retry=damaged is not None) != damaged:
+                    raise ContractError(f"{path}: 原索引在等待中变化，请先核对当前文件与备份")
+    except (OSError, ContractError) as exc:
+        if damaged is not None or isinstance(exc, ContractError):
+            advice = "请保留原件和备份，先复制整个登记目录并核对内容。"
+        else:
+            advice = "请检查占用、权限与剩余空间，排除问题后用同一份登记数据重试。"
+        raise ContractError(f"{path}: 布局记录已保存，索引未更新（{exc}）。{advice}") from exc
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -799,7 +818,7 @@ def register_layout(layout: dict, registry_dir: str | Path) -> tuple[Path, bool,
             if not _publish_no_replace(backup, damaged):
                 raise ContractError(f"{backup} 已存在，请先保留原索引和旧备份，未替换索引")
         index = rebuild_index(registry_dir)
-        _atomic_write(registry_dir / INDEX_NAME, _json_bytes(index))
+        _write_index(registry_dir / INDEX_NAME, _json_bytes(index), damaged)
     return path, created, index
 
 
