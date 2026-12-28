@@ -145,6 +145,23 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `暗色图案随曝光消失而亮帧没有可见的亮点不能判读`() {
+        val source = capture()
+        fun stationary(dot: Int, highlight: Int): PairFrames {
+            val dark = ByteArray(source.off.raw8.size) {
+                (if (source.on.raw8[it] == source.off.raw8[it]) 220 else dot).toByte()
+            }
+            val lit = ByteArray(dark.size) {
+                (if (source.on.raw8[it] == source.off.raw8[it]) 255 else highlight).toByte()
+            }
+            return PairFrames(source.off.copy(raw8 = dark), source.on.copy(raw8 = lit))
+        }
+        // 增益翻倍，深色圆点与背景一同饱和，或仍然比背景暗。
+        retry(check(stationary(150, 255)), "亮帧")
+        retry(check(source, stationary(115, 230)), "亮帧")
+    }
+
+    @Test
     fun `无信号或暗亮帧出现相反的移动亮点`() {
         retry(check(capture(signal = 18)), "信号")
         val a = capture()

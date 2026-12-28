@@ -132,27 +132,29 @@ object QuickCheck {
         private val mask = BooleanArray(width * height)
         private val queue = IntArray(MAX_AREA)
 
-        // 亮帧中选中的区域，在暗帧是否已经比四周亮？整体增益变化也会让静态点阵通过帧差。
-        private fun presentInDark(dark: ByteArray, area: Int, left: Int, top: Int, right: Int, bottom: Int): Boolean {
+        // 用同一差分候选区域分别检查两帧中的亮点，排除增益变化或背景饱和造成的假信号。
+        private fun dotContrast(frame: ByteArray, area: Int, left: Int, top: Int, right: Int, bottom: Int): Double {
             var total = 0
-            for (i in 0 until area) total += dark[queue[i]].toInt() and 255
+            for (i in 0 until area) total += frame[queue[i]].toInt() and 255
             val inside = total.toDouble() / area
             // 分别检查四边，明暗条纹或单个边缘不能算作暗帧中的圆点。
-            fun brighterThan(xs: IntRange, ys: IntRange): Boolean {
+            fun contrast(xs: IntRange, ys: IntRange): Double {
                 var sum = 0
                 var count = 0
                 for (y in ys) for (x in xs) {
-                    sum += dark[y * width + x].toInt() and 255
+                    sum += frame[y * width + x].toInt() and 255
                     count++
                 }
-                return count > 0 && inside > sum.toDouble() / count
+                return if (count > 0) inside - sum.toDouble() / count else 0.0
             }
             val dx = (right - left + 1) / 2
             val dy = (bottom - top + 1) / 2
-            return brighterThan(left..right, maxOf(0, top - dy) until top) &&
-                brighterThan(left..right, bottom + 1..minOf(height - 1, bottom + dy)) &&
-                brighterThan(maxOf(0, left - dx) until left, top..bottom) &&
-                brighterThan(right + 1..minOf(width - 1, right + dx), top..bottom)
+            return minOf(
+                contrast(left..right, maxOf(0, top - dy) until top),
+                contrast(left..right, bottom + 1..minOf(height - 1, bottom + dy)),
+                contrast(maxOf(0, left - dx) until left, top..bottom),
+                contrast(right + 1..minOf(width - 1, right + dx), top..bottom),
+            )
         }
 
         fun findDots(dark: ByteArray, lit: ByteArray, dots: MutableList<Dot>): QuickResult.Retry? {
@@ -187,6 +189,7 @@ object QuickCheck {
             var malformed = false
             var unresolved = 0
             var existing = 0
+            var indistinct = false
             for (start in mask.indices) {
                 if (!mask[start]) continue
                 var head = 0
@@ -238,13 +241,15 @@ object QuickCheck {
                 }
                 // 低分辨率下小圆偶尔占满整个像素框，仍须有足够的其余圆点可辨。
                 if (fill > MAX_FILL) unresolved++
-                if (presentInDark(dark, area, minX, minY, maxX, maxY)) existing++
+                if (dotContrast(dark, area, minX, minY, maxX, maxY) > 0) existing++
+                if (dotContrast(lit, area, minX, minY, maxX, maxY) < MIN_CONTRAST / 2) indistinct = true
                 dots.add(Dot(center, area))
                 if (dots.size > 12) return QuickResult.Retry("发现多余亮点，请避开重影和其他反光物后重试。")
             }
             return when {
                 unresolved > MAX_UNRESOLVED_DOTS -> QuickResult.Retry("圆点形状难以辨认，请稍微靠近镜面后重试。")
                 dots.size == 12 && existing >= 8 -> QuickResult.Retry("背景中已有相似亮点，请换个位置，避开反光和灯阵。")
+                dots.size == 12 && indistinct -> QuickResult.Retry("亮帧中的圆点不清楚，请避开强光，换个位置重试。")
                 dots.size == 12 -> null
                 malformed -> QuickResult.Retry("圆点形状不清，请擦净前摄并拿稳手机后重试。")
                 else -> QuickResult.Retry("点阵不完整，请正对镜面，确保全部亮点都在画面内。")
