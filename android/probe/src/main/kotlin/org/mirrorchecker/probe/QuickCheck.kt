@@ -378,6 +378,27 @@ object QuickCheck {
         private val softCenters = ArrayList<Point>()
         private val hist = IntArray(256)
 
+        // 小圆可能只有两个像素的半径。按圆心的位置枚举亮心和紧贴它的八个外圈像素。
+        // 亮心占十字、相邻的两三个像素，或像素间的 2×2。偏移量只在每次快检时算一次。
+        private class Profile(val core: IntArray, val edge: IntArray)
+        private val profiles = ArrayList<Profile>().apply {
+            for (dy in -1..1) for (dx in -1..1) {
+                val core = ArrayList<Int>()
+                val edge = arrayListOf(-width - 1, -width + 1, width - 1, width + 1)
+                for (d in intArrayOf(-width, -1, 1, width)) {
+                    if ((dx == 0 && dy == 0) || d == dx || d == dy * width) {
+                        core.add(d)
+                        edge.add(2 * d)
+                    } else edge.add(d)
+                }
+                add(Profile(core.toIntArray(), edge.toIntArray()))
+            }
+            add(Profile(
+                intArrayOf(1, width, width + 1),
+                intArrayOf(-width, -width + 1, -1, width - 1, 2, width + 2, 2 * width, 2 * width + 1),
+            ))
+        }
+
         private fun quantile(rank: Int): Int {
             var count = 0
             for (i in hist.indices) {
@@ -428,6 +449,34 @@ object QuickCheck {
                 return ((frame[i].toInt() and 255) - base).coerceAtLeast(0)
             }
 
+            // 亮纹可能比圆点更亮。紧贴圆心的像素若自身亮度相近，且各方向均向外变暗，
+            // 先作为小光斑候选，仍须通过多行多列的间距检查。
+            fun roundPeak(i: Int): Int {
+                val value = signal(i)
+                next@ for (profile in profiles) {
+                    var low = value
+                    var high = value
+                    for (d in profile.core) {
+                        val v = signal(i + d)
+                        low = minOf(low, v)
+                        high = maxOf(high, v)
+                        if (high - low > 3) continue@next
+                    }
+                    // 正差里的零值可能来自截断，不能作为外圈亮度一致的证据。
+                    var least = 255
+                    var most = 0
+                    for (d in profile.edge) {
+                        val v = signal(i + d)
+                        if (v == 0 || v >= low) continue@next
+                        least = minOf(least, v)
+                        most = maxOf(most, v)
+                        if (most - least > 4) continue@next
+                    }
+                    return low
+                }
+                return 0
+            }
+
             // 光斑向外渐暗时，正对圆心的十字或跨圆心的 2×2 应比周围的背景亮。
             // 这两种取样分别对应圆心落在像素上或像素之间。
             fun raised(x: Int, y: Int, limit: Int, rim: Int): Boolean {
@@ -442,8 +491,10 @@ object QuickCheck {
                 val upper = maxOf(minOf(left, top, signal(i - width - 1)), minOf(right, top, signal(i - width + 1)))
                 val lower = maxOf(minOf(left, bottom, signal(i + width - 1)), minOf(right, bottom, signal(i + width + 1)))
                 val peak = minOf(signal(i), maxOf(cross, upper, lower))
-                if (peak < limit) return false
-                // 外围是 9×9 去掉中间 5×5。要求外围平均比亮心暗至少八级。
+                val round = roundPeak(i)
+                val broad = peak >= limit && rim >= limit - 4
+                if (round == 0 && !broad) return false
+                // 外围是 9×9 去掉中间 5×5。用外围均值排除缓变背景上的噪声。
                 var total = 0
                 var highest = 0
                 for (dy in -radius..radius) for (dx in -radius..radius) {
@@ -453,7 +504,9 @@ object QuickCheck {
                     highest = maxOf(highest, outer)
                 }
                 val side = 2 * radius + 1
-                if (total > (side * side - 25) * (peak - 8)) return false
+                val count = side * side - 25
+                if (round > 0 && total <= count * (round - 7)) return true
+                if (!broad || total > count * (peak - 8)) return false
                 if (highest < signal(i) && highest <= peak + 2) return true
 
                 // 细纹的单个像素可能更亮。这时中心八个像素都要亮于外围每个 2×2 均值。
@@ -472,6 +525,7 @@ object QuickCheck {
                 val value = signal(y * width + x)
                 if (value < limit) return
                 // 排除一个离群像素，rim 是剩余八个像素的最低亮度。
+                // 紧贴小圆心的外圈可暗至局部背景中值，但不能是一片截断到零的帧差。
                 var least = 255
                 var rim = 255
                 var missing = 0
@@ -482,7 +536,7 @@ object QuickCheck {
                     if (sample < rim) {
                         rim = maxOf(least, sample)
                         least = minOf(least, sample)
-                        if (rim < limit - 4) return
+                        if (rim < limit - 8 || rim == 0) return
                     }
                     when {
                         sample == value -> continue
@@ -576,10 +630,9 @@ object QuickCheck {
                 for (y in y0 until y1) for (x in x0 until x1) {
                     val i = y * width + x
                     val value = scores[i].toInt() and 255
-                    if (value < threshold) {
-                        scores[i] = 0
-                        if (value >= coreLimit) checkCore = true
-                    }
+                    if (value < threshold) scores[i] = 0
+                    // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
+                    if (value in coreLimit..threshold) checkCore = true
                     peaks.mask[i] = if (value >= floor && peak(x, y, value)) 1 else 0
                 }
                 // 分块边缘的圆心可能在邻块，只回填当前块的像素。
@@ -630,13 +683,12 @@ object QuickCheck {
             }
             centers.sortBy { it.y }
             if (repeated(centers)) return true
-            // 新增的小亮心只参与符合其尺寸的点距检查。周期长纹边缘的噪声可能
-            // 凑出很大的间距，不应与原先的大光点混合判定。
+            // 小亮心只参与符合其尺寸的短点距检查，避免长纹上的噪点相隔很远仍被配对。
+            // 两类候选各自限量，短点距复核完整检查两者的并集，最多 2 × MAX_EXTRA_SPOTS。
             val size = centers.size
             for (p in softCenters) {
                 if (known.none { (it - p).length < grid.radius * 1.5 } && centers.none { (it - p).length < 3.0 }) {
                     centers.add(p)
-                    if (centers.size > MAX_EXTRA_SPOTS) return null
                 }
             }
             if (size == centers.size) return false
@@ -650,35 +702,47 @@ object QuickCheck {
         private fun repeated(points: List<Point>, maxPitch: Double = 180.0): Boolean {
             if (points.size < 8) return false
             val steps = ArrayList<Point>()
-            for (i in points.indices) for (j in 0 until i) {
-                val step = points[i] - points[j]
-                val pitch = step.length
-                if (pitch !in 12.0..maxPitch) continue
-                val tolerance = maxOf(1.75, 0.08 * pitch)
-                val d2 = tolerance * tolerance
-                if (steps.any { (it - step).length < tolerance }) continue
-                var matches = 0
-                var first = 0
-                for (p in points) {
-                    val tx = p.x + step.x
-                    val ty = p.y + step.y
-                    while (first < points.size && points[first].y < ty - tolerance) first++
-                    for (k in first until points.size) {
-                        val dy = points[k].y - ty
-                        if (dy > tolerance) break
-                        val dx = points[k].x - tx
-                        if (dx * dx + dy * dy <= d2) {
-                            matches++
-                            break
+            var start = 0
+            for (i in points.indices) {
+                while (points[i].y - points[start].y > maxPitch) start++
+                for (j in start until i) {
+                    val step = points[i] - points[j]
+                    val pitch = step.length
+                    if (pitch !in 12.0..maxPitch) continue
+                    val tolerance = maxOf(1.75, 0.08 * pitch)
+                    val d2 = tolerance * tolerance
+                    if (steps.any { (it - step).length < tolerance }) continue
+                    var matches = 0
+                    var first = 0
+                    // 三列四行的最远两点相隔两列、三行。即使横纵距相差约三成，
+                    // 五个点距仍能容纳整组。不能把画面远端的巧合间距拼进来。
+                    val origin = points[j]
+                    val reach = 5.0 * pitch
+                    for (p in points) {
+                        if (p.y > origin.y + reach) break
+                        val offsetX = p.x - origin.x
+                        val offsetY = p.y - origin.y
+                        if (offsetX * offsetX + offsetY * offsetY > reach * reach) continue
+                        val tx = p.x + step.x
+                        val ty = p.y + step.y
+                        while (first < points.size && points[first].y < ty - tolerance) first++
+                        for (k in first until points.size) {
+                            val dy = points[k].y - ty
+                            if (dy > tolerance) break
+                            val dx = points[k].x - tx
+                            if (dx * dx + dy * dy <= d2) {
+                                matches++
+                                break
+                            }
                         }
+                        if (matches >= 4) break
                     }
-                    if (matches >= 4) break
+                    if (matches < 4) continue
+                    if (steps.any { abs(it.length - pitch) < 0.3 * pitch && abs(step.dot(it)) < 0.2 * pitch * pitch }) {
+                        return true
+                    }
+                    steps.add(step)
                 }
-                if (matches < 4) continue
-                if (steps.any { abs(it.length - pitch) < 0.3 * pitch && abs(step.dot(it)) < 0.2 * pitch * pitch }) {
-                    return true
-                }
-                steps.add(step)
             }
             return false
         }

@@ -536,6 +536,11 @@ class QuickCheckTest {
         verify { x, y -> (60 + x / 100 + 5 * sin(y / 16.0)).toInt() }
         val noise = Random(31)
         verify { x, y -> 32 + x / 28 + y / 33 + noise.nextInt(-2, 3) }
+        // 同时有暗纹和帧间噪声。明暗交界上的偶然相邻亮点不能当作第二套圆点。
+        val texture = IntArray(pair.off.raw8.size) { noise.nextInt(-4, 5) }
+        verify { x, y ->
+            (60 + x / 19 + 15 * sin(y / 9.0)).toInt() + texture[y * width + x] + noise.nextInt(-4, 5)
+        }
     }
 
     @Test
@@ -605,6 +610,15 @@ class QuickCheckTest {
         retry(evaluate(0.0, 55, true, center = Point(100.0, 200.0), switchMarkers = false, edgeDrop = 12) { x, y ->
             if (x < 160) 20 + 4 * (x % 8 + (x + y) % 2) else 20
         }, "重影")
+        // 亮纹在圆点外围，不能代表圆点本来的背景。
+        fun offset(x: Int, y: Int) = if (x < 160) 23 + 4 * ((y + 2) % 8 + (x + y) % 2) else 20
+        val single = evaluate(0.0, 55, false, edgeDrop = 6, background = ::offset) as QuickResult.Reading
+        assertEquals(Direction.WIDER, single.direction)
+        retry(evaluate(0.0, 55, true, edgeDrop = 6, background = ::offset), "重影")
+        // 副图不随验证点切换，仍不能在其偏转、圆心偏离整像素时给出主图方向。
+        for (angle in listOf(0.0, 17.0)) {
+            retry(evaluate(angle, 55, true, switchMarkers = false, edgeDrop = 6, background = ::offset), "重影")
+        }
         // 亮纹峰值达到或略高于圆点时，仍能看清完整的圆心。
         checkStripes(level = 47) { x, y -> if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20 }
         fun weave(x: Int, y: Int) = if (x < 160) 20 + 4 * (y % 8) + 9 * ((x + y) % 2) else 20
