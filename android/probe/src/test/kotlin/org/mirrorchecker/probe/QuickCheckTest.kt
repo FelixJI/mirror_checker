@@ -294,6 +294,42 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `粗糙纹理中的微小亮斑不应被当成额外点阵`() {
+        val base = capture()
+        val random = Random(429)
+        val grain = IntArray(base.off.raw8.size) { random.nextInt(-20, 21) }
+        fun textured(frame: CapturePixels) = frame.copy(raw8 = ByteArray(grain.size) { i ->
+            if (frame.raw8[i] == base.off.raw8[i]) (70 + grain[i] + random.nextInt(-4, 5)).toByte() else 200.toByte()
+        })
+        val noisy = PairFrames(textured(base.off), textured(base.on), textured(base.marked))
+        assertEquals(Direction.WIDER, (check(noisy) as QuickResult.Reading).direction)
+    }
+
+    @Test
+    fun `两套重影一起移动时不能只根据差分选出一套`() {
+        val base = capture(radius = 5.0)
+        fun shifted(x: Int, y: Int) = capture(grid().map { Point(it.x + x, it.y + y) }, radius = 5.0)
+        fun pair(target: CapturePixels, ghost: CapturePixels, brightness: Int): PairFrames {
+            val dark = ByteArray(base.off.raw8.size) { i ->
+                if (ghost.raw8[i] != base.off.raw8[i]) brightness.toByte() else 20
+            }
+            val lit = ByteArray(dark.size) { i ->
+                if (target.raw8[i] != base.off.raw8[i]) 180.toByte() else dark[i]
+            }
+            return PairFrames(base.off.copy(raw8 = dark), target.copy(raw8 = lit))
+        }
+
+        // 两个完整图案同向移动。每次暗帧各掩去一套，差分中的 12 个测量点看似原地不动。
+        for ((x, y) in listOf(12 to 0, 0 to -12, -10 to 10, 20 to 16, 93 to 82)) {
+            val ghost1 = shifted(-x, -y).marked
+            val ghost2 = shifted(x, y).on
+            for (level in listOf(180, 72, 52)) {
+                retry(check(pair(base.on, ghost1, level), pair(base.marked, ghost2, level)), "重影")
+            }
+        }
+    }
+
+    @Test
     fun `只要验证位置亮暗互换允许测量点亮度达到上限`() {
         val base = capture()
         fun clipped(frame: CapturePixels) = frame.copy(raw8 = ByteArray(frame.raw8.size) {

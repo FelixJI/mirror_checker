@@ -3,6 +3,7 @@ package org.mirrorchecker.probe
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 sealed interface QuickResult {
@@ -96,6 +97,9 @@ object QuickCheck {
         if (abs(first.core - second.core) > MIN_CONTRAST || abs(first.ring - second.ring) > MIN_CONTRAST) {
             return QuickResult.Retry("两次拍摄的光照变化过大，请避开强光和阴影，稳定后重试。")
         }
+        if (hasExtraSpots(lit1, a) || hasExtraSpots(lit2, b)) {
+            return QuickResult.Retry("发现重影或其他亮点，请更换位置，避开灯光反射并支稳手机。")
+        }
         val horizontal = (a.horizontal + b.horizontal) / 2
         val vertical = (a.vertical + b.vertical) / 2
         return QuickResult.Reading(horizontal, vertical, horizontal / vertical - 1, a.direction)
@@ -114,6 +118,7 @@ object QuickCheck {
         val markers: List<Point>,
         val across: Point,
         val vertical: Double,
+        val radius: Double,
     ) {
         val horizontal = across.length
         val center = mean(centers)
@@ -212,6 +217,47 @@ object QuickCheck {
         )
     }
 
+    // 帧差可能抹掉一整套重影。用本次圆点的尺度在原始亮图中找遗漏的独立亮斑，
+    // 不假定第二套图案的方向或位移。容许少量杂光，四处以上先移位重拍。
+    private fun hasExtraSpots(frame: CapturePixels, grid: Grid): Boolean {
+        val radius = grid.radius
+        val stride = maxOf(1, (radius * 0.5).toInt())
+        val inner = maxOf(1, (radius * 0.4).toInt())
+        val outer = (radius * 1.65).roundToInt()
+        val diagonal = (outer / sqrt(2.0)).roundToInt()
+        val w = frame.width
+        val directions = intArrayOf(outer, outer * w, diagonal * (w + 1), diagonal * (w - 1))
+        val minDrop = MIN_CONTRAST // 额外亮斑也须达到独立光点的最小信号，避开细碎纹理。
+        val seen = (grid.centers + grid.markers).toMutableList()
+        val expected = seen.size
+        fun value(i: Int) = frame.raw8[i].toInt() and 255
+
+        for (y in outer until frame.height - outer step stride) {
+            candidate@ for (x in outer until w - outer step stride) {
+                val i = y * w + x
+                val level = value(i) - minDrop
+                if (level < 0 || (value(i - outer) > level && value(i + outer) > level)) continue
+                // 亮心要有面积，四条直径都至少有一端变暗，排除孤立噪点、直线及亮面边界。
+                val horizontal = minOf(value(i - inner), value(i + inner))
+                val vertical = minOf(value(i - inner * w), value(i + inner * w))
+                val limit = minOf(level, minOf(horizontal, vertical) - minDrop)
+                var blocked = 0
+                for (offset in directions) {
+                    val left = value(i - offset) > limit
+                    val right = value(i + offset) > limit
+                    if (left && right) continue@candidate
+                    if (left || right) blocked++
+                }
+                if (blocked > 2) continue
+                val spot = Point(x.toDouble(), y.toDouble())
+                if (seen.any { (it - spot).length <= 1.5 * radius }) continue
+                seen.add(spot)
+                if (seen.size - expected >= 4) return true
+            }
+        }
+        return false
+    }
+
     private fun fit(dots: List<Dot>): Grid? {
         val points = dots.map { it.center }
         val center = mean(points)
@@ -243,7 +289,8 @@ object QuickCheck {
             h.any { (it - x).length > maxOf(1.2, MAX_STEP_ERROR * x.length) } ||
             v.any { (it - y).length > maxOf(1.2, MAX_STEP_ERROR * y.length) }
         ) return null
-        return Grid(centers, markers, x, y.length).takeIf { abs(it.ratio - 1) <= MAX_STRETCH }
+        val radius = sqrt(dots.map { it.area }.sorted()[dots.size / 2] / PI)
+        return Grid(centers, markers, x, y.length, radius).takeIf { abs(it.ratio - 1) <= MAX_STRETCH }
     }
 
     /** 两组共用一张差分掩膜和定长连通域队列，不为每个像素分配对象。 */
