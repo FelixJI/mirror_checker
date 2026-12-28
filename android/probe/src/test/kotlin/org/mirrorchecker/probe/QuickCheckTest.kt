@@ -522,6 +522,42 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `同步切换的另一套小点阵不能因点距和方向不同而被忽略`() {
+        // 两暗帧亮度 24。第二套在亮帧中升到 55，正好低于单点差分门槛。
+        val main = capture(grid(28.0, 26.0), radius = 3.0)
+        fun evaluate(
+            angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, centered: Boolean = false,
+        ): QuickResult {
+            val small = capture(
+                grid(14.0, 16.0, angle).map { if (centered) it else Point(it.x - 139.5, it.y + 0.5) },
+                radius = 2.0,
+            )
+            fun frame(second: Boolean, lit: Boolean): CapturePixels {
+                val large = if (second) main.marked else main.on
+                val other = if (second && !fixed) small.marked else small.on
+                return large.copy(raw8 = ByteArray(large.raw8.size) { i ->
+                    when {
+                        lit && large.raw8[i] != main.off.raw8[i] -> 180
+                        includeSecond && (lit || fixed) && other.raw8[i] != small.off.raw8[i] ->
+                            if (lit) level else level - 4
+                        lit -> 20
+                        else -> 24
+                    }.toByte()
+                })
+            }
+            return QuickCheck.analyze(
+                frame(false, false).copy(timestampNs = 1), frame(false, true).copy(timestampNs = 2),
+                frame(true, false).copy(timestampNs = 3), frame(true, true).copy(timestampNs = 4),
+            )
+        }
+        assertEquals(Direction.WIDER, (evaluate(0.0, 55, false) as QuickResult.Reading).direction)
+        retry(evaluate(0.0, 55, true), "重影")
+        retry(evaluate(37.0, 40, true), "重影")
+        retry(evaluate(0.0, 40, true, centered = true), "重影")
+        retry(evaluate(90.0, 40, true, fixed = true), "重影")
+    }
+
+    @Test
     fun `两套重影一起移动时不能只根据差分选出一套`() {
         for ((x, y) in listOf(12 to 0, 0 to -12, -10 to 10, 20 to 16, 93 to 82)) {
             for (level in listOf(180, 72, 52)) {
