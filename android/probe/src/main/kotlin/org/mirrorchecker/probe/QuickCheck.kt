@@ -28,6 +28,7 @@ object QuickCheck {
     private const val MIN_AREA = 8
     private const val MAX_AREA = 4096
     private const val MAX_EXTRA_SPOTS = 96
+    private const val LARGE_TILE = 112
     private const val SOFT_RADIUS = 4
     private const val MAX_COMPACTNESS = 1.12
     private const val MAX_FILL = 0.94
@@ -375,6 +376,7 @@ object QuickCheck {
         private val regions = BrightRegions(width, height, MAX_AREA)
         private val peaks = BrightRegions(width, height, MAX_AREA)
         private val scores = regions.mask
+        private val smallGrid = SmallGrid(width, height, scores)
         private val softCenters = ArrayList<Point>()
         private val hist = IntArray(256)
 
@@ -435,7 +437,10 @@ object QuickCheck {
             }
             // 局部阈值在分块处跳变，可能把一条亮纹截成许多小斑点。
             // 只在小区块检出时，换一个分块复核。任何一次扫描超限都拒读。
-            if (check(112) != false) return true
+            smallGrid.reset()
+            if (check(LARGE_TILE) != false) return true
+            // clustered 扫完后 scores 已经清空，复用这张掩码索引原图上的小圆点。
+            if (before == null && smallGrid.matches(frame) { clearKnown(grid, known) }) return true
             return when (check(32)) {
                 null -> true
                 false -> false
@@ -451,7 +456,9 @@ object QuickCheck {
 
             // 亮纹可能比圆点更亮。紧贴圆心的像素若自身亮度相近，且各方向均向外变暗，
             // 先作为小光斑候选，仍须通过多行多列的间距检查。
-            fun roundPeak(i: Int): Int {
+            // 默认要求外圈亮度接近。给定原图中值时允许边缘起伏，随后必须再核对整套点阵。
+            fun roundPeak(i: Int, background: Int = -1): Int {
+                val strict = background < 0
                 val value = signal(i)
                 next@ for (profile in profiles) {
                     var low = value
@@ -460,21 +467,82 @@ object QuickCheck {
                         val v = signal(i + d)
                         low = minOf(low, v)
                         high = maxOf(high, v)
-                        if (high - low > 3) continue@next
+                        if (high - low > (if (strict) 3 else 4)) continue@next
                     }
                     // 正差里的零值可能来自截断，不能作为外圈亮度一致的证据。
+                    var total = 0
                     var least = 255
                     var most = 0
                     for (d in profile.edge) {
                         val v = signal(i + d)
+                        if (!strict) {
+                            if (v > maxOf(high, low + 2) || v < background - 8) continue@next
+                            total += v
+                            continue
+                        }
                         if (v == 0 || v >= low) continue@next
                         least = minOf(least, v)
                         most = maxOf(most, v)
                         if (most - least > 4) continue@next
                     }
-                    return low
+                    if (strict) return low
+                    // 八个外圈像素平均至少低两级，按中心一份、外圈三份加权仍高出背景四级。
+                    val darker = total <= 4 * (high + low - 4)
+                    if (darker && 3 * total + 8 * low >= 32 * (background + 4)) return low
                 }
                 return 0
+            }
+
+            // 与沿八个方向平移三到六像素的 3×3 片区比较，排除延续的亮纹。
+            // 阶梯斜纹可能在不同侧延续。若两侧整片都明显不同，即使单个像素
+            // 恰好与一侧接近也保留。画面边缘只用看得见的一侧。
+            fun standsOut(i: Int, value: Int): Boolean {
+                val px = i % width
+                val py = i / width
+                fun visible(x: Int, y: Int) = x in 1 until width - 1 && y in 1 until height - 1
+                fun different(dx: Int, dy: Int): Boolean {
+                    val left = visible(px - dx, py - dy)
+                    val right = visible(px + dx, py + dy)
+                    val d = dx + dy * width
+                    var minus = 0
+                    var plus = 0
+                    var nearest = 0
+                    for (v in -1..1) for (u in -1..1) {
+                        val j = i + v * width + u
+                        val a = signal(j)
+                        val b = if (left) abs(a - signal(j - d)) else 255
+                        val c = if (right) abs(a - signal(j + d)) else 255
+                        minus += b
+                        plus += c
+                        nearest += minOf(b, c)
+                        if (nearest > 18 || minOf(minus, plus) > 45) return true
+                    }
+                    return false
+                }
+                for (d in 3..6) {
+                    if (!different(d, 0) || !different(0, d) || !different(d, d) || !different(d, -d)) return false
+                }
+                // 也排除沿斜向每两格偏移一格的条纹。
+                for (d in 2..3) {
+                    if (!different(2 * d, d) || !different(2 * d, -d) ||
+                        !different(d, 2 * d) || !different(d, -2 * d)
+                    ) return false
+                }
+                var surround = 0
+                var count = 0
+                for (v in maxOf(-py, -7)..minOf(height - 1 - py, 7)) {
+                    for (u in maxOf(-px, -7)..minOf(width - 1 - px, 7)) {
+                        if (abs(u) <= 3 && abs(v) <= 3) continue
+                        surround += signal(i + v * width + u)
+                        count++
+                    }
+                }
+                if (surround > count * (value - 7)) return false
+                var core = 0
+                for (dy in -1..1) for (dx in -1..1) core += signal(i + dy * width + dx)
+                // 颗粒背景中要求整片抬升。若亮心本身明显突出，允许边缘更暗。
+                val margin = if (surround <= count * (value - 13)) 3 else 5
+                return (core - 9 * margin) * count >= 9 * surround
             }
 
             // 光斑向外渐暗时，正对圆心的十字或跨圆心的 2×2 应比周围的背景亮。
@@ -630,6 +698,15 @@ object QuickCheck {
                 for (y in y0 until y1) for (x in x0 until x1) {
                     val i = y * width + x
                     val value = scores[i].toInt() and 255
+                    // 原图里较弱的小亮心可能混在底纹中。只采集一次，不沿用截断的正差。
+                    if (before == null && side == LARGE_TILE && value >= middle + 8 && !smallGrid.full &&
+                        x in 2 until width - 2 && y in 2 until height - 2 &&
+                        value + 4 >= signal(i - 1) && value + 4 >= signal(i + 1) &&
+                        value + 4 >= signal(i - width) && value + 4 >= signal(i + width) &&
+                        roundPeak(i, middle) > 0 && standsOut(i, value)
+                    ) {
+                        smallGrid.add(i)
+                    }
                     if (value < threshold) scores[i] = 0
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
                     if (value in coreLimit..threshold) checkCore = true
@@ -646,8 +723,7 @@ object QuickCheck {
             }
         }
 
-        // null 表示无法完整扫描，调用方应拒读。
-        private fun clustered(grid: Grid, known: List<Point>): Boolean? {
+        private fun clearKnown(grid: Grid, known: List<Point>) {
             // 先扣掉已知光斑及其柔化边缘，避免较暗的副图与主图粘成一个区域。
             val r = grid.radius + 1.5
             for (spot in known) {
@@ -662,6 +738,11 @@ object QuickCheck {
                     }
                 }
             }
+        }
+
+        // null 表示无法完整扫描，调用方应拒读。
+        private fun clustered(grid: Grid, known: List<Point>): Boolean? {
+            clearKnown(grid, known)
             val centers = ArrayList<Point>()
             for (parts in listOf(regions, peaks)) {
                 for (i in parts.mask.indices) {

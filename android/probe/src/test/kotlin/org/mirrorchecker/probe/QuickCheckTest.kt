@@ -522,6 +522,37 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `有固定颗粒和局部增亮的单图仍能判读`() {
+        val w = 336
+        val h = 240
+        val dots = grid(26.0, 24.0).map { Point(it.x - 240 + 169, it.y - 200 + 121) }
+        val spot = capture(dots, radius = 3.0, width = w, height = h)
+        val center = capture(dots, radius = 0.25, width = w, height = h)
+        val random = java.util.Random(59381)
+        val grain = IntArray(w * h) { random.nextInt(25) - 12 }
+
+        // 亮屏时只有一块区域增亮，第二次向下移一行。随机颗粒在四帧中固定。
+        fun frame(n: Int): CapturePixels {
+            val second = n > 2
+            val light = if (second) spot.marked else spot.on
+            val peak = if (second) center.marked else center.on
+            val top = if (second) 69 else 68
+            return CapturePixels(n.toLong(), w, h, ByteArray(w * h) { i ->
+                val value = when {
+                    n % 2 == 1 -> 20
+                    peak.raw8[i] != center.off.raw8[i] -> 250
+                    light.raw8[i] != spot.off.raw8[i] -> 54
+                    i % w in 56..213 && i / w in top..(top + 104) -> 35
+                    else -> 20
+                }
+                (value + grain[i]).coerceAtMost(255).toByte()
+            })
+        }
+        val result = QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4))
+        assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.WIDER)
+    }
+
+    @Test
     fun `全高清画面中的缓慢明暗变化不构成另一套点阵`() {
         val width = 1920
         val points = grid(25.92, 24.0, angle = 11.5).map { Point(it.x + 720, it.y + 340) }
@@ -551,6 +582,7 @@ class QuickCheckTest {
         fun evaluate(
             angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, center: Point = separate,
             scale: Int = 1, switchMarkers: Boolean = true, edgeDrop: Int = 0,
+            edgeVariation: Int = 0,
             background: (Int, Int) -> Int = { _, _ -> 20 },
         ): QuickResult {
             val points = grid(14.0 * scale, 16.0 * scale, angle).map {
@@ -568,7 +600,10 @@ class QuickCheckTest {
                         lit && primary.raw8[i] != main.off.raw8[i] -> 180
                         includeSecond && (lit || fixed) && other.raw8[i] != secondary.off.raw8[i] -> {
                             val brightness = if (lit) level else level - 4
-                            if (inner.raw8[i] == core.off.raw8[i]) brightness - edgeDrop else brightness
+                            if (inner.raw8[i] != core.off.raw8[i]) brightness else {
+                                val even = (i % primary.width + i / primary.width) % 2 == 0
+                                brightness - edgeDrop - if (even) edgeVariation else 0
+                            }
                         }
                         lit -> background(i % primary.width, i / primary.width)
                         else -> 24
@@ -619,6 +654,18 @@ class QuickCheckTest {
         for (angle in listOf(0.0, 17.0)) {
             retry(evaluate(angle, 55, true, switchMarkers = false, edgeDrop = 6, background = ::offset), "重影")
         }
+        // 外圈随交错纹在 44 和 49 之间起伏，仍然有整套点阵。
+        retry(evaluate(0.0, 55, true, edgeDrop = 6, edgeVariation = 5, background = ::offset), "重影")
+        retry(evaluate(
+            17.0, 55, true, switchMarkers = false, edgeDrop = 6, edgeVariation = 7, background = ::offset,
+        ), "重影")
+        // 圆心既有靠近角落的，也有落在亮纹上的。只比较画面内的相邻区域。
+        retry(evaluate(
+            0.0, 55, true, center = Point(16.5, 26.5), edgeDrop = 6, edgeVariation = 9, background = ::offset,
+        ), "重影")
+        retry(evaluate(34.0, 55, true, switchMarkers = false, edgeDrop = 4, edgeVariation = 7) { x, y ->
+            if (x < 160) 23 + 4 * ((x + 6) % 8 + (x + y) % 2) else 20
+        }, "重影")
         // 亮纹峰值达到或略高于圆点时，仍能看清完整的圆心。
         checkStripes(level = 47) { x, y -> if (x < 160) 20 + 4 * (y % 8 + (x + y) % 2) else 20 }
         fun weave(x: Int, y: Int) = if (x < 160) 20 + 4 * (y % 8) + 9 * ((x + y) % 2) else 20
