@@ -85,8 +85,10 @@ object QuickCheck {
             abs(a.horizontal / b.horizontal - 1) > MAX_SCALE_DRIFT ||
             abs(a.vertical / b.vertical - 1) > MAX_SCALE_DRIFT
         ) return QuickResult.Retry("两次拍摄的点阵位置变化过大，请固定手机后重试。")
-        val first = signal(lit1, a)
-        val second = signal(lit2, b)
+        // 两套点阵错开时，差分可能各自只留下其中一套。另一张亮图里点亮的位置，
+        // 在本张亮图的同一相机坐标也必须是暗的，不能只有平移后的相对位置符合要求。
+        val first = signal(lit1, a, mustBeOff = listOf(b.center))
+        val second = signal(lit2, b, mustBeOff = a.sides)
         if (!first.matches(centerOn = false) || !second.matches(centerOn = true)) {
             return QuickResult.Retry("验证点的明暗切换不清楚，请避开反光并支稳手机后重试。")
         }
@@ -148,22 +150,25 @@ object QuickCheck {
         val ring: Double,
         val contrast: Double,
         val center: Spot,
+        val crossSamples: List<Spot>,
         val sides: List<Spot>,
     ) {
         fun matches(centerOn: Boolean): Boolean {
             if (contrast < MIN_CONTRAST / 2) return false
+            val darkLimit = 0.25 * contrast
+            if (crossSamples.any { it.contrast > darkLimit }) return false
             return sides.all { side ->
                 val on = if (centerOn) center else side
                 val off = if (centerOn) side else center
                 on.core - off.core >= MIN_CONTRAST / 2 &&
-                    on.contrast >= 0.65 * contrast && off.contrast <= 0.25 * contrast
+                    on.contrast >= 0.65 * contrast && off.contrast <= darkLimit
             }
         }
     }
 
     // 单看多出一个亮点会把曝光削顶误当成点亮。在每张原始亮帧自己的坐标中，
     // 要求中间与两侧的亮度次序反转，并分别按同帧测量点的局部对比度核实亮、暗。
-    private fun signal(frame: CapturePixels, grid: Grid): PatternSignal {
+    private fun signal(frame: CapturePixels, grid: Grid, mustBeOff: List<Point>): PatternSignal {
         val pitch = minOf(grid.horizontal, grid.vertical)
         val reach = (pitch * 0.30).toInt() + 1
         val core = (pitch * 0.07).let { it * it }
@@ -203,7 +208,7 @@ object QuickCheck {
         }
         return PatternSignal(
             median { it.core }, median { it.ring }, median { it.contrast },
-            sample(grid.center), grid.sides.map(::sample),
+            sample(grid.center), mustBeOff.map(::sample), grid.sides.map(::sample),
         )
     }
 

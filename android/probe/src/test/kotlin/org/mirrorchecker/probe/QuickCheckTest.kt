@@ -272,6 +272,28 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `错开两组点阵也要拒绝两张相同亮帧和单侧残留`() {
+        val a = capture(radius = 5.0)
+        val b = capture(grid().map { Point(it.x, it.y + 12) }, radius = 5.0)
+        fun image(vararg layers: CapturePixels) = a.off.copy(raw8 = ByteArray(a.off.raw8.size) { i ->
+            if (layers.any { it.raw8[i] != a.off.raw8[i] }) 180.toByte() else 20
+        })
+
+        val clean = image()
+        val first = image(a.on)
+        val second = image(b.marked)
+        val both = image(a.on, b.marked)
+        fun read(dark1: CapturePixels, lit1: CapturePixels, dark2: CapturePixels, lit2: CapturePixels) =
+            QuickCheck.analyze(dark1, lit1.copy(timestampNs = 2), dark2.copy(timestampNs = 3), lit2.copy(timestampNs = 4))
+
+        // 位移本身在允许范围内。两张亮图相同而暗图各自减去一套图案，也会产生相同的差分。
+        assertEquals(Direction.WIDER, (read(clean, first, clean, second) as QuickResult.Reading).direction)
+        retry(read(second, both, first, both), "验证点")
+        retry(read(second, both, clean, second), "验证点")
+        retry(read(clean, first, first, both), "验证点")
+    }
+
+    @Test
     fun `只要验证位置亮暗互换允许测量点亮度达到上限`() {
         val base = capture()
         fun clipped(frame: CapturePixels) = frame.copy(raw8 = ByteArray(frame.raw8.size) {
