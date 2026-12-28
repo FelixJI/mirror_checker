@@ -4,10 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import org.mirrorchecker.probe.DiagnosticPattern
+import org.mirrorchecker.probe.DisplaySnapshot
 import org.mirrorchecker.probe.PatternRenderer
 
 /**
@@ -75,16 +77,38 @@ class PatternView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         val bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888).apply {
             density = Bitmap.DENSITY_NONE
         }
-        val canvas: Canvas = holder.lockCanvas() ?: return
+        post(width, height, pattern.patternId) { it.drawBitmap(bitmap, 0f, 0f, null) }
+    }
+
+    /** 快检只显示等距圆点，无会话配方，也不改变诊断或标定的像素定义。 */
+    internal fun showQuickTarget(display: DisplaySnapshot, id: String, lit: Boolean) {
+        val width = display.surfaceWidthPx
+        val height = display.surfaceHeightPx
+        check(holder.surfaceFrame.width() == width && holder.surfaceFrame.height() == height) {
+            "屏幕尺寸变化，请重新开始。"
+        }
+        val grid = QuickTarget.forDisplay(display)
+        val white = Paint().apply { color = Color.WHITE }
+        post(width, height, id) { canvas ->
+            canvas.drawColor(Color.BLACK)
+            if (lit) grid.forEachDot { x, y ->
+                canvas.drawCircle(x + 0.5f, y + 0.5f, grid.radiusPx.toFloat(), white)
+            }
+        }
+    }
+
+    private inline fun post(width: Int, height: Int, id: String, draw: (Canvas) -> Unit) {
+        lastPostedElapsedRealtimeNs = 0
+        val canvas = holder.lockCanvas() ?: return
         try {
-            // 1:1 绘制：位图尺寸即 Surface 尺寸，无缩放、无滤波
-            canvas.drawBitmap(bitmap, 0f, 0f, null)
+            if (canvas.width != width || canvas.height != height) return
+            draw(canvas)
         } finally {
             holder.unlockCanvasAndPost(canvas)
         }
         lastRenderedWidthPx = width
         lastRenderedHeightPx = height
-        lastRenderedPatternId = pattern.patternId
+        lastRenderedPatternId = id
         lastPostedElapsedRealtimeNs = SystemClock.elapsedRealtimeNanos()
     }
 }

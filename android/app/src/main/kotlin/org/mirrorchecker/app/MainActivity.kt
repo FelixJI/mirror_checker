@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
@@ -28,6 +30,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,7 +72,7 @@ import java.io.File
 import java.time.Instant
 
 /**
- * 诊断入口：能力探测（含试开相机流与报告分享）＋ 全屏诊断图案；PR-06 增加标定档案与绑定采集入口。
+ * 首页为本地镜面快检。诊断工具保留相机试开、图案、会话、标定与电脑报告。
  *
  * 诊断模式不等待几何标定即可采样；绑定 preliminary 档案的采集仍为 diagnostic，不输出定量镜面结论（§5.1）。
  */
@@ -93,19 +96,21 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun AppRoot(activity: MainActivity) {
-    var screen by rememberSaveable { mutableStateOf("probe") }
+    var screen by rememberSaveable { mutableStateOf("home") }
     when (screen) {
         "report" -> ReportScreen(onExit = { screen = "probe" })
         "pattern" -> PatternScreen(activity, onExit = { screen = "probe" })
         "capture" -> DiagnosticCaptureScreen(activity, onExit = { screen = "probe" })
         "calibration" -> CalibrationScreen(activity, onExit = { screen = "probe" })
-        else -> ProbeScreen(
+        "probe" -> ProbeScreen(
             activity,
+            onExit = { screen = "home" },
             onOpenPatterns = { screen = "pattern" },
             onOpenCapture = { screen = "capture" },
             onOpenReport = { screen = "report" },
             onOpenCalibration = { screen = "calibration" },
         )
+        else -> QuickCheckScreen(activity, onTools = { screen = "probe" })
     }
 }
 
@@ -116,6 +121,7 @@ fun AppRoot(activity: MainActivity) {
 @Composable
 fun ProbeScreen(
     activity: MainActivity,
+    onExit: () -> Unit,
     onOpenPatterns: () -> Unit,
     onOpenCapture: () -> Unit,
     onOpenCalibration: () -> Unit,
@@ -182,11 +188,13 @@ fun ProbeScreen(
             PackageManager.PERMISSION_GRANTED
     }
 
+    BackHandler { if (busy == null) onExit() }
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(16.dp),
+        modifier = Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
+            TextButton(onClick = onExit, enabled = busy == null) { Text("返回镜面快检") }
             Text("镜面检测 · 能力探测", style = MaterialTheme.typography.titleLarge)
             Text(
                 "诊断模式：不依赖几何标定。试开只有采集流，无镜像预览；" +

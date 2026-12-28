@@ -1,0 +1,176 @@
+package org.mirrorchecker.probe
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.mirrorchecker.probe.QuickResult.Direction
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.random.Random
+
+class QuickCheckTest {
+    private data class Point(val x: Double, val y: Double)
+    private data class PairFrames(val off: CapturePixels, val on: CapturePixels)
+
+    // 先在图案坐标中变形，再投影到相机上。保留亚像素圆心，允许前摄交换或翻转坐标轴。
+    private fun grid(
+        dx: Double = 54.0,
+        dy: Double = 50.0,
+        angle: Double = 0.0,
+        flip: Boolean = false,
+    ): List<Point> {
+        val radians = angle * PI / 180
+        return List(12) { i ->
+            val u = (i % 3 - 1) * dx
+            val v = (i / 3 - 1.5) * dy
+            val x = u * cos(radians) - v * sin(radians)
+            val y = u * sin(radians) + v * cos(radians)
+            Point(240 + if (flip) -x else x, 200 + y)
+        }
+    }
+
+    private fun capture(
+        points: List<Point> = grid(),
+        radius: Double = 7.0,
+        signal: Int = 150,
+        noise: Int = 0,
+        width: Int = 480,
+        height: Int = 400,
+        inside: (Double, Double) -> Boolean = { x, y -> x * x + y * y <= radius * radius },
+    ): PairFrames {
+        val random = Random(31)
+        val dark = ByteArray(width * height) { (24 + it % 60).toByte() }
+        val lit = if (noise == 0) dark.copyOf() else ByteArray(dark.size) {
+            (dark[it] + 6 + random.nextInt(-noise, noise + 1)).toByte()
+        }
+        for ((cx, cy) in points) {
+            val reach = radius.toInt() + 2
+            for (y in maxOf(0, cy.toInt() - reach)..minOf(height - 1, cy.toInt() + reach)) {
+                for (x in maxOf(0, cx.toInt() - reach)..minOf(width - 1, cx.toInt() + reach)) {
+                    if (inside(x - cx, y - cy)) {
+                        val index = y * width + x
+                        lit[index] = (lit[index] + signal).toByte()
+                    }
+                }
+            }
+        }
+        return PairFrames(CapturePixels(1, width, height, dark), CapturePixels(2, width, height, lit))
+    }
+
+    private fun check(a: PairFrames, b: PairFrames = a) = QuickCheck.analyze(
+        a.off, a.on, b.off.copy(timestampNs = 3), b.on.copy(timestampNs = 4),
+    )
+
+    private fun retry(result: QuickResult, reason: String) {
+        assertTrue("预期提示“$reason”，实际为 $result", result is QuickResult.Retry && reason in result.advice)
+    }
+
+    @Test
+    fun `等距和正负百分之三的边界都保留为相近`() {
+        for (dx in listOf(97.0, 100.0, 103.0)) {
+            val value = check(capture(grid(dx, 100.0), radius = 14.0)) as QuickResult.Reading
+            assertEquals(Direction.SIMILAR, value.direction)
+            assertEquals(dx / 100.0 - 1, value.relativeChange, 1e-9)
+        }
+    }
+
+    @Test
+    fun `旋转和翻转后仍按三列四行判断正负百分之八`() {
+        for (angle in listOf(0.0, 94.0, 180.0, 265.0)) for (flip in listOf(true, false)) {
+            for (dx in listOf(46.0, 54.0)) {
+                val value = check(capture(grid(dx, angle = angle, flip = flip))) as QuickResult.Reading
+                assertEquals(if (dx > 50) Direction.WIDER else Direction.NARROWER, value.direction)
+                assertEquals(dx, value.horizontalPx, 0.25)
+                assertEquals(50.0, value.verticalPx, 0.25)
+                assertEquals(dx / 50 - 1, value.relativeChange, 0.005)
+            }
+        }
+    }
+
+    @Test
+    fun `允许背景纹理与噪声和少量位移并合并两次点距`() {
+        val a = capture(noise = 12)
+        val b = capture(grid(55.0, 51.0).map { Point(it.x - 4, it.y + 2) }, noise = 9)
+        a.on.raw8[99] = 220.toByte()
+        val value = check(a, b) as QuickResult.Reading
+        assertEquals(54.5, value.horizontalPx, 1e-6)
+        assertEquals(50.5, value.verticalPx, 1e-6)
+        assertEquals(54.5 / 50.5 - 1, value.relativeChange, 1e-6)
+    }
+
+    @Test
+    fun `小点距与全高清帧中的大点距`() {
+        val small = capture(grid(15.0, 15.0), radius = 2.1)
+        val large = capture(grid(150.0, 150.0).map { Point(it.x + 650, it.y + 320) }, 21.0, width = 1920, height = 1080)
+        for (pair in listOf(small, large)) assertEquals(Direction.SIMILAR, (check(pair) as QuickResult.Reading).direction)
+    }
+
+    @Test
+    fun `低分辨率允许少数圆点占满像素框并保守处理边界`() {
+        val rotated = capture(grid(17.0, 17.0, angle = 4.0), radius = 0.14 * 17)
+        val narrow = capture(grid(13.8, 15.0), radius = 0.14 * 13.8)
+        val boundary = capture(grid(18.54, 18.0), radius = 0.14 * 18)
+        assertEquals(Direction.SIMILAR, (check(rotated) as QuickResult.Reading).direction)
+        assertEquals(Direction.NARROWER, (check(narrow) as QuickResult.Reading).direction)
+        assertEquals(Direction.SIMILAR, (check(boundary) as QuickResult.Reading).direction)
+        retry(check(capture(grid(18.0, 18.0)) { x, y -> x in -2.0..2.0 && y in -2.0..2.0 }), "形状")
+    }
+
+    @Test
+    fun `异常画幅缺字节与无效时间戳拒绝读取`() {
+        val (d, l) = capture()
+        val d2 = d.copy(timestampNs = 3)
+        val l2 = l.copy(timestampNs = 4)
+        retry(QuickCheck.analyze(d, l, d2.copy(width = d.height, height = d.width), l2), "画幅")
+        retry(QuickCheck.analyze(d, l, d2, l2.copy(raw8 = ByteArray(1))), "画幅")
+        retry(QuickCheck.analyze(d.copy(width = Int.MAX_VALUE), l, d2, l2), "画幅")
+        retry(QuickCheck.analyze(d.copy(timestampNs = 0), l, d2, l2), "顺序")
+        retry(QuickCheck.analyze(d, l, d, l), "顺序")
+        retry(QuickCheck.analyze(d, l, d2, l2.copy(timestampNs = 3)), "顺序")
+    }
+
+    @Test
+    fun `无信号或暗亮帧出现相反的移动亮点`() {
+        retry(check(capture(signal = 18)), "信号")
+        val a = capture()
+        retry(check(a, PairFrames(a.off, a.off.copy(timestampNs = 2))), "信号")
+        val moved = capture(grid().map { Point(it.x + 22, it.y) })
+        retry(check(PairFrames(a.on.copy(timestampNs = 1), moved.on)), "移动")
+    }
+
+    @Test
+    fun `缺点截断或双重反射均不给出方向`() {
+        retry(check(capture(grid().drop(1))), "不完整")
+        retry(check(capture(grid().map { Point(it.x - 184, it.y) })), "边缘")
+        retry(check(capture(grid() + grid().map { Point(it.x + 130, it.y) })), "多余")
+    }
+
+    @Test
+    fun `同样数量的空心圈方块以及与点距不符的圆点无法充当目标`() {
+        retry(check(capture { x, y -> x * x + y * y in 25.0..49.0 }), "形状")
+        retry(check(capture { x, y -> x in -6.0..6.0 && y in -6.0..6.0 }), "形状")
+        retry(check(capture(radius = 3.0)), "大小")
+        retry(check(capture(grid(10.0, 10.0), radius = 2.0)), "点距")
+        retry(check(capture(listOf(Point(120.0, 120.0)), radius = 60.0)), "亮区")
+    }
+
+    @Test
+    fun `错位剪切透视及过度拉伸拒绝出值`() {
+        val dots = grid()
+        retry(check(capture(dots.drop(1) + dots.first().copy(y = 140.0))), "间距")
+        retry(check(capture(dots.map { Point(it.x + 0.18 * (it.y - 200), it.y) })), "倾斜")
+        retry(check(capture(dots.map { Point(240 + (it.x - 240) * (1 + (it.y - 200) / 600), it.y) })), "间距")
+        retry(check(capture(grid(65.0))), "间距")
+    }
+
+    @Test
+    fun `两次都能识别但位置或比例变化过大不平均`() {
+        val a = capture()
+        retry(check(a, capture(grid().map { Point(it.x + 20, it.y) })), "位置")
+        retry(check(a, capture(grid(58.0, 54.0))), "位置")
+        retry(check(a, capture(grid(46.0))), "比例")
+        retry(check(a, capture(grid(56.0))), "比例")
+        retry(check(capture(grid(51.0)), capture(grid(52.0))), "比例")
+    }
+}

@@ -1,8 +1,14 @@
 # mirror_checker
 
-家用穿衣镜镜面成像质量检测：安卓负责可靠采集，电脑（Python/SOFAST 参考
-实现）负责完整求解。目标是在指定观察位置输出镜面相对理想平面镜的横向、
-纵向成像比例变化（`Mx`、`My`、`Mx/My-1`）。
+用一部安卓手机，检查镜中反射图案有没有横向偏宽或偏窄。竖握手机，让屏幕正对镜子，
+点「开始快检」。手机会显示等距点阵并用前摄拍摄，离线比较局部横纵点距。小镜子选能照全
+点阵的位置，大镜子可以分处检查。没有相机也能先试模拟示例。安装方法见[诊断 APK 指南](docs/human/h03-diagnostic-apk.md)，
+摆放、读数和重试见[手机快检指南](docs/human/phone-quick-check.md)。
+
+**结果范围**　快检未标定，只描述本次照片中局部图案的比例。不能换算成人体宽高变化，
+也不能据此认定镜面平整。更完整的实验流程从首页「诊断工具」进入，安卓负责采集，
+电脑用于离线复核、模拟与 SOFAST 参考计算。目标是指定观察位置相对理想平面镜的
+横向、纵向成像比例变化（`Mx`、`My`、`Mx/My-1`）。
 
 实施计划见 [docs/plans/SOFAST_安卓镜面检测实施方案_v2.md](docs/plans/SOFAST_安卓镜面检测实施方案_v2.md)。
 已支持安卓诊断采集、标定档回传和[离线模拟工作台](docs/workbench.md)。
@@ -15,7 +21,7 @@
 | 路径 | 内容 |
 | --- | --- |
 | `android/contracts`、`android/probe` | 纯 Kotlin 契约与探测模块（JDK 即可测试） |
-| `android/app` | 诊断 APK（PR-03）：Camera2 能力探测、试开相机流、像素确定的全屏图案、报告导出 |
+| `android/app` | 手机快检、诊断 APK：Camera2 能力探测、试开相机流、像素确定的全屏图案、报告导出 |
 | `python/mirror_core/` | 契约、坐标变换、会话校验与合成数据生成；PR-05：标记族、可打印条带模板、实测布局登记、路径可见性检查 |
 | `python/mirror_core/optics/` | 光学核心（PR-02）：表面族、条纹编解码、正向光线模型、回放求解与合成案例 |
 | `python/mirror_cli/` | `validate` / `make-sample` / `simulate` 命令；PR-05：`template` / `register` / `check` / `visibility`；模拟回放 `station` / `solve` / `workbench` / `fusion` / `regression` |

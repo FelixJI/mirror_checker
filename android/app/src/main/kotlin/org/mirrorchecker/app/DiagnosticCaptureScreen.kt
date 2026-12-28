@@ -52,6 +52,7 @@ import org.mirrorchecker.probe.CaptureNotes
 import org.mirrorchecker.probe.ControlClassifier
 import org.mirrorchecker.probe.DiagnosticCaptureRecipe
 import org.mirrorchecker.probe.DiagnosticSessionStore
+import org.mirrorchecker.probe.DisplaySnapshot
 import org.mirrorchecker.probe.ProbeReport
 import org.mirrorchecker.probe.SessionRecipe
 import org.mirrorchecker.probe.StreamCandidate
@@ -158,6 +159,93 @@ internal fun FullscreenCapture(
     sameDeviceConfirmed: Boolean = false,
     onFinish: (DiagnosticSessionStore.Completed?, String) -> Unit,
 ) {
+    FullscreenAcquisition(activity, selection, "诊断采集中。点按取消。", capture = {
+        var attempt: DiagnosticSessionStore.Attempt? = null
+        try {
+            val (deviceId, model) = deviceIdentity()
+            withContext(Dispatchers.IO) {
+                attempt = store.begin(
+                    deviceId,
+                    model,
+                    selection.camera,
+                    selection.stream,
+                    request,
+                    display,
+                    platformJson(),
+                    calibration,
+                    notes,
+                    recipe,
+                    sameDeviceConfirmed,
+                    Build.FINGERPRINT,
+                )
+            }
+            val pending = checkNotNull(attempt)
+            CameraDiagnosticCapture.capture(activity, selection.camera.cameraId, selection.stream, request) { nextFrame ->
+                for (pattern in recipe.patterns) {
+                    val (postedNs, captured) = expose(pattern.patternId, nextFrame) { it.pattern = pattern }
+                    withContext(Dispatchers.IO) { pending.append(pattern, postedNs, captured.submittedNs, captured.data) }
+                }
+                withContext(Dispatchers.IO) { pending.prepare() }
+            }
+            verifySurface()
+            pending.publish()
+        } catch (error: Throwable) {
+            // 包括 IO 切回主线程时收到的取消，必须先清理此次尝试，不能丢失原有组。
+            finishAbortedCapture(attempt) {}
+            throw error
+        }
+    }) { result, failure ->
+        val label = if (recipe === DiagnosticCaptureRecipe) "诊断数据" else "标定数据"
+        val status = failure ?: ("采集完成，已保存 ${recipe.patterns.size} 帧$label。" +
+            (result?.bindingNote?.let { " $it" } ?: ""))
+        onFinish(result, status)
+    }
+}
+
+/** 每次只接受实际提交到同一 Surface 的图案；保留传感器原始方向和原始提交时间。 */
+internal class CaptureDisplay(
+    private val surface: PatternView,
+    val display: DisplaySnapshot,
+    val request: TrialRequest,
+    val verifySurface: () -> Unit,
+) {
+    suspend fun expose(
+        id: String,
+        nextFrame: suspend () -> CameraDiagnosticCapture.Frame,
+        draw: (PatternView) -> Unit,
+    ): Pair<Long, CameraDiagnosticCapture.Frame> {
+        verifySurface()
+        draw(surface)
+        val postedNs = surface.lastPostedElapsedRealtimeNs
+        check(postedNs > 0 && surface.lastRenderedPatternId == id) { "无法提交图案 $id" }
+        val deadlineNs = postedNs + DiagnosticCaptureRecipe.SETTLE_MS * 1_000_000
+        while (true) {
+            val remainingNs = deadlineNs - SystemClock.elapsedRealtimeNanos()
+            if (remainingNs <= 0) break
+            delay((remainingNs + 999_999) / 1_000_000)
+        }
+        fun verifyPattern() {
+            verifySurface()
+            check(postedNs == surface.lastPostedElapsedRealtimeNs && surface.lastRenderedPatternId == id) {
+                "图案已变化，请重新采集。"
+            }
+        }
+        verifyPattern()
+        val captured = nextFrame()
+        verifyPattern()
+        return postedNs to captured
+    }
+}
+
+/** 诊断、标定、手机快检共用前台与窗口保护。具体流程自行决定是否保存，不共享帧。 */
+@Composable
+internal fun <T : Any> FullscreenAcquisition(
+    activity: MainActivity,
+    selection: CaptureSelection,
+    description: String,
+    capture: suspend CaptureDisplay.() -> T,
+    onFinish: (T?, String?) -> Unit,
+) {
     var view by remember { mutableStateOf<PatternView?>(null) }
     var cancel by remember { mutableStateOf<(String) -> Unit>({ onFinish(null, it) }) }
     val window = activity.window
@@ -184,7 +272,7 @@ internal fun FullscreenCapture(
         modifier = Modifier.fillMaxSize(),
         factory = { context ->
             PatternView(context).apply {
-                contentDescription = "诊断采集中。点按取消。"
+                contentDescription = description
                 setOnClickListener { cancel("已取消，本次采集未提交。") }
                 view = this
             }
@@ -197,9 +285,8 @@ internal fun FullscreenCapture(
         cancel = { job.cancel(CancellationException(it)) }
         var expected: DisplayProbe.WindowState? = null
         var surfaceGeneration = 0
-        var attempt: DiagnosticSessionStore.Attempt? = null
-        var result: DiagnosticSessionStore.Completed? = null
-        var status: String
+        var result: T? = null
+        var status: String? = null
 
         fun current(): DisplayProbe.WindowState? {
             val state = DisplayProbe.current(activity) ?: return null
@@ -272,48 +359,11 @@ internal fun FullscreenCapture(
             val configured = ControlClassifier.trialRequest(camera)
             // 本地诊断只发单帧请求，不能将未观察收敛的自动曝光标记为已锁定。
             val request = if (configured.mode == "manual") configured else TrialRequest("auto", null, null)
-            val (deviceId, model) = deviceIdentity()
-            withContext(Dispatchers.IO) {
-                attempt = store.begin(
-                    deviceId,
-                    model,
-                    camera,
-                    selection.stream,
-                    request,
-                    ready.surface.copy(brightnessMode = "window_override", brightnessValue = DiagnosticCaptureRecipe.BRIGHTNESS.toDouble()),
-                    platformJson(),
-                    calibration,
-                    notes,
-                    recipe,
-                    sameDeviceConfirmed,
-                    Build.FINGERPRINT,
-                )
-            }
-            val pending = checkNotNull(attempt)
-            CameraDiagnosticCapture.capture(activity, camera.cameraId, selection.stream, request) { nextFrame ->
-                for (pattern in recipe.patterns) {
-                    verifySurface()
-                    surface.pattern = pattern
-                    val postedNs = surface.lastPostedElapsedRealtimeNs
-                    check(postedNs > 0 && surface.lastRenderedPatternId == pattern.patternId) { "无法提交图案 ${pattern.patternId}" }
-                    val deadlineNs = postedNs + DiagnosticCaptureRecipe.SETTLE_MS * 1_000_000
-                    while (true) {
-                        val remainingNs = deadlineNs - SystemClock.elapsedRealtimeNanos()
-                        if (remainingNs <= 0) break
-                        delay((remainingNs + 999_999) / 1_000_000)
-                    }
-                    verifySurface()
-                    val captured = nextFrame()
-                    verifySurface()
-                    withContext(Dispatchers.IO) { pending.append(pattern, postedNs, captured.submittedNs, captured.data) }
-                }
-                withContext(Dispatchers.IO) { pending.prepare() }
-            }
-            verifySurface()
-            val published = pending.publish()
-            result = published
-            val label = if (recipe === DiagnosticCaptureRecipe) "诊断数据" else "标定数据"
-            status = "采集完成，已保存 ${recipe.patterns.size} 帧$label。" + (published.bindingNote?.let { " $it" } ?: "")
+            val display = ready.surface.copy(
+                brightnessMode = "window_override",
+                brightnessValue = DiagnosticCaptureRecipe.BRIGHTNESS.toDouble(),
+            )
+            result = CaptureDisplay(surface, display, request, ::verifySurface).capture()
         } catch (cancelled: CancellationException) {
             status = cancelled.message ?: "已取消，本次采集未提交。"
         } catch (error: Exception) {
@@ -325,10 +375,6 @@ internal fun FullscreenCapture(
             currentTree.removeOnWindowFocusChangeListener(focusListener)
             surface.onSurfaceChanged = {}
         }
-        if (result == null) {
-            finishAbortedCapture(attempt) { onFinish(null, status) }
-        } else {
-            onFinish(result, status)
-        }
+        onFinish(result, status)
     }
 }

@@ -1,0 +1,245 @@
+package org.mirrorchecker.app
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.mirrorchecker.probe.CapturePixels
+import org.mirrorchecker.probe.QuickCheck
+import org.mirrorchecker.probe.QuickResult
+
+private sealed interface CheckPage {
+    data object Home : CheckPage
+    data object Countdown : CheckPage
+    data class Capture(val selection: CaptureSelection) : CheckPage
+    data class Result(val reading: QuickResult.Reading) : CheckPage
+    data class Retry(val advice: String) : CheckPage
+    data object Demo : CheckPage
+}
+
+private val CheckColors = lightColorScheme(
+    primary = Color(0xFF006B5D),
+    secondaryContainer = Color(0xFFC1F1DF),
+    onSecondaryContainer = Color(0xFF004F42),
+    background = Color(0xFFF5F8F5),
+    onBackground = Color(0xFF112D2B),
+    onSurfaceVariant = Color(0xFF465E5A),
+    outline = Color(0xFF91ABA5),
+)
+
+@Composable
+internal fun QuickCheckScreen(activity: MainActivity, onTools: () -> Unit) {
+    // 重建后不自动打开相机，不把帧、上次读数或示例恢复成新测量。
+    var page by remember { mutableStateOf<CheckPage>(CheckPage.Home) }
+    var prompt by remember { mutableStateOf<String?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        prompt = if (granted) "已授权。准备好后再点开始，倒计时结束才会拍摄。"
+        else "未获相机权限。可先试模拟示例，或在系统设置中允许使用相机。"
+    }
+    fun home() {
+        prompt = null
+        page = CheckPage.Home
+    }
+    fun start() {
+        home()
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            page = CheckPage.Countdown
+        } else {
+            permission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    val current = page
+    if (current is CheckPage.Capture) {
+        FullscreenAcquisition(activity, current.selection, "正在快检，点按屏幕取消。", capture = {
+            measureReflection(activity, current.selection)
+        }) { result, error ->
+            page = when (result) {
+                is QuickResult.Reading -> CheckPage.Result(result)
+                is QuickResult.Retry -> CheckPage.Retry(result.advice)
+                null -> CheckPage.Retry(error ?: "本次没有完成，请重新摆好手机。")
+            }
+        }
+        return
+    }
+
+    BackHandler(enabled = current != CheckPage.Home) { home() }
+    MaterialTheme(colorScheme = CheckColors) {
+        Box(
+            Modifier.fillMaxSize().background(CheckColors.background).safeDrawingPadding(),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            key(current) {
+                Column(
+                    Modifier.widthIn(max = 540.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                        .padding(horizontal = 22.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    when (current) {
+                        CheckPage.Home -> {
+                            QuickGuide(onTools)
+                            prompt?.let { Text(it, color = CheckColors.primary, fontWeight = FontWeight.Bold) }
+                            CheckButton("开始快检  ·  4 秒倒计时", ::start)
+                            OutlinedButton(
+                                onClick = { page = CheckPage.Demo },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("试试模拟示例") }
+                            CheckNote("全程离线，快检照片只在内存中处理。无需拍人，模拟示例也无需相机。")
+                        }
+                        CheckPage.Countdown -> {
+                            Countdown(activity) { if (page == CheckPage.Countdown) page = it }
+                            OutlinedButton(onClick = ::home, modifier = Modifier.fillMaxWidth()) { Text("取消") }
+                        }
+                        is CheckPage.Result -> {
+                            CheckHeading("本次快检 · 局部反射")
+                            ReadingPanel(current.reading)
+                            CheckNote("在同一位置重新摆放再测一次。若方向不一致，先检查角度和手持晃动。")
+                            CheckButton("再测一次", ::start)
+                        }
+                        is CheckPage.Retry -> {
+                            CheckHeading("这次没有读数")
+                            Text(current.advice, style = MaterialTheme.typography.titleMedium)
+                            CheckNote("竖握手机，让屏幕与镜面平行。完整照到点阵后，保持不动直到屏幕恢复。")
+                            CheckButton("重新快检", ::start)
+                        }
+                        CheckPage.Demo -> QuickDemo()
+                        is CheckPage.Capture -> Unit
+                    }
+                    if (current is CheckPage.Result || current is CheckPage.Retry || current == CheckPage.Demo) {
+                        TextButton(onClick = ::home, modifier = Modifier.fillMaxWidth()) { Text("返回首页") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckButton(label: String, onClick: () -> Unit) {
+    Button(onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
+        Text(label, style = MaterialTheme.typography.titleMedium)
+    }
+}
+
+@Composable
+private fun Countdown(activity: MainActivity, advance: (CheckPage) -> Unit) {
+    var seconds by remember { mutableIntStateOf(4) }
+    var interrupted by remember { mutableStateOf(false) }
+    fun cancel() {
+        interrupted = true
+        advance(CheckPage.Retry("倒计时已中止。请回到应用后重新开始。"))
+    }
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) cancel()
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(activity) {
+        try {
+            val selection = withContext(Dispatchers.IO) {
+                CaptureSelection.load(activity).firstOrNull { it.stream.size.area <= 1920L * 1080 }
+            }
+            if (interrupted) return@LaunchedEffect
+            if (selection == null) {
+                advance(CheckPage.Retry("未找到可用的前置相机。请检查系统相机权限，或换一部支持前摄的手机。"))
+                return@LaunchedEffect
+            }
+            repeat(4) {
+                if (activity.isInMultiWindowMode) {
+                    advance(CheckPage.Retry("请退出分屏，用全屏打开快检。"))
+                    return@LaunchedEffect
+                }
+                if (interrupted || !activity.hasWindowFocus() ||
+                    !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                ) {
+                    cancel()
+                    return@LaunchedEffect
+                }
+                delay(1000)
+                seconds--
+            }
+            if (!interrupted && activity.hasWindowFocus() && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                advance(CheckPage.Capture(selection))
+            } else {
+                cancel()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            advance(CheckPage.Retry("无法读取前摄。请关闭其他相机应用，检查权限后重试。"))
+        }
+    }
+    CheckHeading("把屏幕转向镜子")
+    Text(seconds.toString(), style = MaterialTheme.typography.displayLarge, color = CheckColors.primary)
+    Text("让手机与镜面平行，握稳。点阵会亮起两次，等画面恢复再移动。")
+    CheckNote("拍摄时点按屏幕或按返回键可取消。")
+}
+
+private suspend fun CaptureDisplay.measureReflection(
+    activity: MainActivity,
+    selection: CaptureSelection,
+): QuickResult {
+    QuickTarget.forDisplay(display) // 先检查竖屏和遮挡，失败时不打开相机。
+    val frames = ArrayList<CapturePixels>(4)
+    CameraDiagnosticCapture.capture(activity, selection.camera.cameraId, selection.stream, request) { next ->
+        repeat(4) { index ->
+            val id = "quick_$index"
+            val (_, captured) = expose(id, next) { it.showQuickTarget(display, id, lit = index % 2 == 1) }
+            val pixels = captured.data.pixels
+            check(pixels.width == selection.stream.size.widthPx && pixels.height == selection.stream.size.heightPx) {
+                "前摄画幅发生变化，请关闭其他相机应用后重试。"
+            }
+            frames.add(pixels)
+        }
+    }
+    verifySurface()
+    val result = withContext(Dispatchers.Default) {
+        QuickCheck.analyze(frames[0], frames[1], frames[2], frames[3])
+    }
+    verifySurface()
+    return result
+}
