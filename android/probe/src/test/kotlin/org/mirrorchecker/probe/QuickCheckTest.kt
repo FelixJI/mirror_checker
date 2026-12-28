@@ -305,25 +305,53 @@ class QuickCheckTest {
         assertEquals(Direction.WIDER, (check(noisy) as QuickResult.Reading).direction)
     }
 
+    private fun overlay(
+        background: CapturePixels, target: CapturePixels, ghost: CapturePixels, brightness: Int = 180,
+    ): PairFrames {
+        val dark = ByteArray(background.raw8.size) { i ->
+            if (ghost.raw8[i] != background.raw8[i] && target.raw8[i] == background.raw8[i]) brightness.toByte() else 20
+        }
+        val lit = ByteArray(dark.size) { i ->
+            if (target.raw8[i] != background.raw8[i]) 180.toByte() else dark[i]
+        }
+        return PairFrames(background.copy(raw8 = dark), target.copy(raw8 = lit))
+    }
+
     private fun movingGhosts(
         x: Int, y: Int, firstRadius: Double, secondRadius: Double, level: Int, points: List<Point> = grid(),
     ): QuickResult {
-        val base = capture(points, radius = 5.0)
+        val first = capture(points, radius = firstRadius)
+        val second = capture(points, radius = secondRadius)
         fun shifted(dx: Int, dy: Int, radius: Double) = capture(points.map { Point(it.x + dx, it.y + dy) }, radius)
-        fun pair(target: CapturePixels, ghost: CapturePixels, brightness: Int): PairFrames {
-            val dark = ByteArray(base.off.raw8.size) { i ->
-                if (ghost.raw8[i] != base.off.raw8[i] && target.raw8[i] == base.off.raw8[i]) brightness.toByte() else 20
-            }
-            val lit = ByteArray(dark.size) { i ->
-                if (target.raw8[i] != base.off.raw8[i]) 180.toByte() else dark[i]
-            }
-            return PairFrames(base.off.copy(raw8 = dark), target.copy(raw8 = lit))
-        }
-
         // 两个完整图案同向移动。每次暗帧各掩去一套，差分中的 12 个测量点看似原地不动。
-        val a = pair(capture(points, radius = firstRadius).on, shifted(-x, -y, secondRadius).marked, level)
-        val b = pair(capture(points, radius = secondRadius).marked, shifted(x, y, firstRadius).on, level)
+        val a = overlay(first.off, first.on, shifted(-x, -y, secondRadius).marked, level)
+        val b = overlay(second.off, second.marked, shifted(x, y, firstRadius).on, level)
         return check(a, b)
+    }
+
+    @Test
+    fun `小圆点落在像素之间时不能漏掉只有八个像素的重影`() {
+        for (angle in listOf(0.0, 90.0)) {
+            fun shifted(offset: Double) = capture(
+                grid(16.0, 14.0, angle).map {
+                    if (angle == 0.0) Point(it.x + offset, it.y) else Point(it.x, it.y + offset)
+                },
+                radius = 1.78,
+            )
+            val a = shifted(-0.25)
+            val b = shifted(0.25)
+            assertEquals(Direction.WIDER, (check(a, b) as QuickResult.Reading).direction)
+            // 同一套图案整体移动 99.75 像素。两处重影的圆心各落在半像素处。
+            val left = overlay(a.off, a.on, shifted(-99.5).marked)
+            val right = overlay(b.off, b.marked, shifted(99.5).on)
+            retry(check(left, right), "重影")
+        }
+    }
+
+    @Test
+    fun `只有八个像素的主圆点不足以排除采样后只剩四个像素的重影`() {
+        val grid = grid(16.0, 14.0).map { Point(it.x + 0.10, it.y + 0.05) }
+        retry(check(capture(grid, radius = 1.49)), "靠近")
     }
 
     @Test

@@ -64,8 +64,10 @@ object QuickCheck {
             if (!grid.checkPositions(centerOn)) {
                 return QuickResult.Retry("验证点位置不对，请避开干扰并保持手机平稳。")
             }
-            // 小圆有时会占满整个像素框。两组都只在测量点上应用相同的分辨率门槛。
-            if (dots.count { it.unresolved && it.center in grid.centers } > MAX_UNRESOLVED_DOTS) {
+            // 8、9 像素的小圆随亚像素位置改变，另一套重影可能只剩 2×2 像素。
+            // 少数点可以落在这样的边界上，不能用大批难以分辨的测量点给出方向。
+            val unresolved = dots.count { (it.area < 10 || it.unresolved) && it.center in grid.centers }
+            if (unresolved > MAX_UNRESOLVED_DOTS) {
                 return QuickResult.Retry("圆点形状难以辨认，请稍微靠近镜面后重试。")
             }
             if (grid.horizontal !in pitchPx || grid.vertical !in pitchPx) {
@@ -251,10 +253,13 @@ object QuickCheck {
                 // 亮心要有面积，四条直径都至少有一端变暗，排除孤立噪点、直线及亮面边界。
                 val horizontal = minOf(value(i - inner), value(i + inner))
                 val vertical = minOf(value(i - inner * w), value(i + inner * w))
-                // 对角也要至少有一对亮像素，避免把粗糙背景上偶然的十字亮点当成重影。
-                val nw = inner * (w + 1)
-                val ne = inner * (w - 1)
-                val corners = maxOf(minOf(value(i - nw), value(i + nw)), minOf(value(i - ne), value(i + ne)))
+                // 圆心落在两像素之间时，亮的两个角可能相邻。取四角的第二大值，
+                // 只要求至少两个角亮，不限定它们在同一对角线上。
+                val nw = value(i - inner * (w + 1))
+                val ne = value(i - inner * (w - 1))
+                val se = value(i + inner * (w + 1))
+                val sw = value(i + inner * (w - 1))
+                val corners = maxOf(minOf(nw, ne), minOf(sw, se), minOf(maxOf(nw, ne), maxOf(sw, se)))
                 val limit = minOf(level, minOf(horizontal, vertical, corners) - minDrop)
                 var blocked = 0
                 for (d in stepX.indices) {
