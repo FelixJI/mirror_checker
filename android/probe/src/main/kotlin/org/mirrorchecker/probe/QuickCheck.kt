@@ -413,21 +413,29 @@ object QuickCheck {
             fun peak(x: Int, y: Int, value: Int): Boolean {
                 val i = y * width + x
                 val limit = value - 5
-                fun drop(d: Int): Boolean {
-                    val a = signal(i - d) <= limit
-                    val b = signal(i + d) <= limit
-                    return (a || b) && (a || signal(i - d * 2) <= limit || signal(i - d * 3) <= limit) &&
-                        (b || signal(i + d * 2) <= limit || signal(i + d * 3) <= limit)
+                val right = width - 1 - x
+                val down = height - 1 - y
+
+                // 沿原方向看到最后一个有效像素。近处已有足够背景时，
+                // 不要求远处的备用样点也在画面内，画外也不算暗色。
+                fun falls(stride: Int, distance: Int, available: Int) =
+                    signal(i + stride * minOf(distance, available)) <= limit
+
+                fun drop(d: Int, step: Int, back: Int, ahead: Int): Boolean {
+                    val a = falls(-d, step, back)
+                    val b = falls(d, step, ahead)
+                    return (a || b) &&
+                        (a || falls(-d, 2 * step, back) || falls(-d, 3 * step, back)) &&
+                        (b || falls(d, 2 * step, ahead) || falls(d, 3 * step, ahead))
                 }
-                // 副图大小未知。按 4、8、16、32 像素检查，所有取样都须在画幅内。
+                // 副图大小未知，按 4、8、16、32 像素检查。
                 var step = 4
                 while (step <= 32) {
-                    val r = 3 * step
-                    if (x < r || x + r >= width || y < r || y + r >= height) return false
                     val diag = step * 3 / 4
-                    if (drop(step) && drop(width * step) && drop((width + 1) * diag) && drop((width - 1) * diag)) {
-                        return true
-                    }
+                    if (drop(1, step, x, right) && drop(width, step, y, down) &&
+                        drop(width + 1, diag, minOf(x, y), minOf(right, down)) &&
+                        drop(width - 1, diag, minOf(right, y), minOf(x, down))
+                    ) return true
                     step *= 2
                 }
                 return false

@@ -525,12 +525,13 @@ class QuickCheckTest {
     fun `同步切换的另一套点阵不能因点距和方向不同而被忽略`() {
         // 两暗帧亮度 24。第二套在亮帧中升到 55，正好低于单点差分门槛。
         val main = capture(grid(28.0, 26.0), radius = 3.0)
+        val separate = Point(100.5, 200.5)
         fun evaluate(
-            angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, centered: Boolean = false,
+            angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, center: Point = separate,
             scale: Int = 1, background: (Int, Int) -> Int = { _, _ -> 20 },
         ): QuickResult {
             val secondary = capture(
-                grid(14.0 * scale, 16.0 * scale, angle).map { if (centered) it else Point(it.x - 139.5, it.y + 0.5) },
+                grid(14.0 * scale, 16.0 * scale, angle).map { Point(it.x - 240 + center.x, it.y - 200 + center.y) },
                 radius = 2.0 * scale,
             )
             fun frame(second: Boolean, lit: Boolean): CapturePixels {
@@ -554,13 +555,24 @@ class QuickCheckTest {
         assertEquals(Direction.WIDER, (evaluate(0.0, 55, false) as QuickResult.Reading).direction)
         retry(evaluate(0.0, 55, true), "重影")
         retry(evaluate(37.0, 40, true), "重影")
-        retry(evaluate(0.0, 40, true, centered = true), "重影")
+        retry(evaluate(0.0, 40, true, center = Point(240.0, 200.0)), "重影")
         retry(evaluate(90.0, 40, true, fixed = true), "重影")
         // 条纹穿过副图或只出现在画面上下两端，都不能掩盖另一套点阵。
-        fun checkStripes(level: Int = 55, scale: Int = 1, background: (Int, Int) -> Int) {
-            val one = evaluate(0.0, level, false, scale = scale, background = background) as QuickResult.Reading
+        fun checkStripes(
+            level: Int = 55, scale: Int = 1, center: Point = separate, background: (Int, Int) -> Int,
+        ) {
+            val one = evaluate(0.0, level, false, center = center, scale = scale, background = background) as QuickResult.Reading
             assertEquals(Direction.WIDER, one.direction)
-            retry(evaluate(0.0, level, true, scale = scale, background = background), "重影")
+            retry(evaluate(0.0, level, true, center = center, scale = scale, background = background), "重影")
+        }
+        // 每排测量点和验证点均与细线相接，副图在画角仍完整入镜。
+        for (right in listOf(false, true)) for (bottom in listOf(false, true)) {
+            val center = Point(if (right) 461.5 else 17.5, if (bottom) 371.5 else 27.5)
+            checkStripes(center = center) { x, y ->
+                val u = if (right) 479 - x else x
+                val v = if (bottom) 399 - y else y
+                if (u < 164 && v % 8 == 6) 28 else 20
+            }
         }
         // 细线与每一排弱光点相接，但仍能分辨线上更亮的各个圆点。
         checkStripes { x, y -> if (x < 164 && y % 16 == 3) 28 else 20 }
