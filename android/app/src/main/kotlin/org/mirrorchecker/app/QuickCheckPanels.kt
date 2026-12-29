@@ -70,7 +70,7 @@ internal val QuickMode.aim: String
     get() = when (this) {
         QuickMode.STANDARD -> "用前摄与屏幕中心连线的中点对准。大镜子可分上、中、下几处测。"
         QuickMode.SMALL_MIRROR -> "点阵中心在屏幕上方约四分之一处。用它与前摄连线的中点对准小镜中央。"
-        QuickMode.FAR -> "把手机拿远，用前摄与屏幕中心连线的中点对准大镜上同一处。"
+        QuickMode.FAR -> "用前摄与屏幕中心连线的中点，对准大镜上要复测的位置。"
     }
 
 @Composable

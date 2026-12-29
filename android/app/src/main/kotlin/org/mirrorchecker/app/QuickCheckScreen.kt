@@ -294,7 +294,7 @@ internal fun QuickCheckScreen(
                                 when (mode) {
                                     QuickMode.STANDARD -> "保持手机与镜面平行。照不全时，返回首页换小镜点阵。"
                                     QuickMode.SMALL_MIRROR -> "先摆正，再平移对准。若已照全但点太小，在能对焦的范围内稍微靠近。"
-                                    QuickMode.FAR -> "请摆正手机。点太小时稍微靠近。照不全或仍看不清时，回首页换标准点阵，从近处再试。"
+                                    QuickMode.FAR -> "保持手机与镜面平行。照不全或仍看不清时，回首页换标准点阵，距镜 25–40 厘米再试。"
                                 },
                             )
                             CheckButton("重新快检", ::start)
