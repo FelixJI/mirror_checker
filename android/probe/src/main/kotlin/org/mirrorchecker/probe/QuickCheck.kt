@@ -30,6 +30,9 @@ object QuickCheck {
     private const val MAX_EXTRA_SPOTS = 96
     private const val LARGE_TILE = 112
     private const val SOFT_RADIUS = 4
+    private const val BLOCK_CONTRAST = 7
+    private const val PEAK_MASK = 1
+    private const val BLOCK_MASK = 2
     private const val MAX_COMPACTNESS = 1.12
     private const val MAX_FILL = 0.94
     private const val MAX_UNRESOLVED_DOTS = 4
@@ -389,6 +392,21 @@ object QuickCheck {
             return 255
         }
 
+        // 暗底与亮纹之间若有一段亮度只占区块像素的不到 2%，单独复核亮块。
+        // 取亮度跨度的约四分之一、至少三级，避免把渐变纹中的量化间隔误当作分界。
+        // 只从暗底附近找，排除普通颗粒背景与主图强光点之间的间隔。
+        private fun hasContrastGap(dark: Int, bright: Int, count: Int): Boolean {
+            val span = bright - dark
+            if (span < BLOCK_CONTRAST) return false
+            val gap = maxOf(3, span / 4)
+            for (start in dark + 1..minOf(dark + BLOCK_CONTRAST, bright - gap)) {
+                var samples = 0
+                for (i in start until start + gap) samples += hist[i]
+                if (samples * 50 < count) return true
+            }
+            return false
+        }
+
         // 条纹和斜坡会拉大亮度分位差。用相隔 stride 行的两段水平差之差估计噪声，
         // 横竖纹和线性斜坡会相消。复用直方图，须在亮度分位数取完后再算。
         private fun noiseLevel(
@@ -414,9 +432,9 @@ object QuickCheck {
         fun detect(frame: ByteArray, grid: Grid, known: List<Point>, before: ByteArray? = null): Boolean {
             fun check(side: Int): Boolean? {
                 softCenters.clear()
-                localMask(frame, before, side, grid, known)
+                val hasBlocks = localMask(frame, before, side, grid, known)
                 if (softCenters.size > MAX_EXTRA_SPOTS) return null
-                return clustered(grid, known)
+                return clustered(grid, known, hasBlocks)
             }
             // 局部阈值在分块处跳变，可能把一条亮纹截成许多小斑点。
             // 只在小区块检出时，换一个分块复核。任何一次扫描超限都拒读。
@@ -429,10 +447,12 @@ object QuickCheck {
             }
         }
 
+        // 返回亮心掩膜中是否还存有一份独立的亮块标记。
         private fun localMask(
             frame: ByteArray, before: ByteArray?, side: Int,
             grid: Grid, known: List<Point>,
-        ) {
+        ): Boolean {
+            var hasBlocks = false
             fun change(i: Int): Int {
                 val base = if (before == null) 0 else before[i].toInt() and 255
                 return (frame[i].toInt() and 255) - base
@@ -447,6 +467,19 @@ object QuickCheck {
                 var total = 0
                 for (dy in -1..1) for (dx in -1..1) total += change((y + dy) * width + x + dx)
                 return total >= 9 * limit
+            }
+
+            // 交错底纹会抬高交叉差，八像素小圆的 3×3 均值又会被背景拉低。
+            // 只保留属于完整 2×2 亮块的像素，去掉粘连的细线。仍须连成至少六个像素的光斑。
+            fun inBrightBlock(x: Int, y: Int, limit: Int): Boolean {
+                val i = y * width + x
+                fun bright(j: Int) = signal(j) >= limit
+                fun filled(dx: Int): Boolean {
+                    if (!bright(i + dx)) return false
+                    return (y > 0 && bright(i - width) && bright(i - width + dx)) ||
+                        (y < height - 1 && bright(i + width) && bright(i + width + dx))
+                }
+                return (x > 0 && filled(-1)) || (x < width - 1 && filled(1))
             }
 
             // 光斑向外渐暗时，正对圆心的十字或跨圆心的 2×2 应比周围的背景亮。
@@ -594,6 +627,10 @@ object QuickCheck {
                 val bright = quantile(n * 19 / 20)
                 val middle = quantile(n / 2)
                 val flat = hist[middle] > n * 3 / 5
+                // 明暗各半时中值可能落在亮纹上，用下四分位估计暗底。
+                val dark = if (before != null) quantile(n / 4) else 0
+                val blockLimit = dark + BLOCK_CONTRAST
+                val separated = before != null && hasContrastGap(dark, bright, n)
                 // 负帧差截为零、分位数取到同一级时，spread 可能为零。
                 // 非平坦背景和亮端达到成斑门槛的帧差仍需从原像素估计噪声。
                 val checkNoise = spread != 0 || !flat || (before != null && bright >= 4)
@@ -622,7 +659,12 @@ object QuickCheck {
                     }
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
                     if (value in coreLimit..threshold) checkCore = true
-                    peaks.mask[i] = if (value >= floor && peak(x, y, value)) 1 else 0
+                    var flags = if (value >= floor && peak(x, y, value)) PEAK_MASK else 0
+                    if (separated && value >= blockLimit && inBrightBlock(x, y, blockLimit)) {
+                        flags = flags or BLOCK_MASK
+                        hasBlocks = true
+                    }
+                    peaks.mask[i] = flags.toByte()
                 }
                 // 分块边缘的圆心可能在邻块，只回填当前块的像素。
                 if (checkCore) {
@@ -633,6 +675,7 @@ object QuickCheck {
                     }
                 }
             }
+            return hasBlocks
         }
 
         private fun clearKnown(grid: Grid, known: List<Point>, scale: Int = 1) {
@@ -657,13 +700,13 @@ object QuickCheck {
         }
 
         // null 表示无法完整扫描，调用方应拒读。
-        private fun clustered(grid: Grid, known: List<Point>): Boolean? {
+        private fun clustered(grid: Grid, known: List<Point>, hasBlocks: Boolean): Boolean? {
             clearKnown(grid, known)
             val centers = ArrayList<Point>()
-            for (parts in listOf(regions, peaks)) {
+            fun collect(parts: BrightRegions, secondary: Boolean): Boolean {
                 for (i in parts.mask.indices) {
                     if (parts.mask[i].toInt() == 0) continue
-                    if (!parts.collect(i, allowLarge = true)) return null
+                    if (!parts.collect(i, allowLarge = true)) return false
                     val w = parts.right - parts.left + 1
                     val h = parts.bottom - parts.top + 1
                     if (parts.area !in 6..MAX_AREA || maxOf(w, h) > 2 * minOf(w, h) || 2 * parts.area < w * h) {
@@ -671,13 +714,26 @@ object QuickCheck {
                     }
                     val spot = Point((parts.left + parts.right) / 2.0, (parts.top + parts.bottom) / 2.0)
                     if (known.any { (it - spot).length < grid.radius * 1.5 }) continue
-                    // 同一光斑的整体与亮心可能略有偏移，只保留一次。
-                    if (parts === peaks && centers.any { (it - spot).length < 3.0 }) continue
+                    // 同一光斑的轮廓、亮心与亮块可能略有偏移，只保留一次。
+                    if (secondary && centers.any { (it - spot).length < 3.0 }) continue
                     centers.add(spot)
                     // 避免在任意数量的光点中穷举，不截断候选后继续给读数。
-                    if (centers.size > MAX_EXTRA_SPOTS) return null
+                    if (centers.size > MAX_EXTRA_SPOTS) return false
+                }
+                return true
+            }
+            if (!collect(regions, secondary = false)) return null
+            // 亮心和去掉细线的亮块先共用一个字节，扣除主图时同时清空。
+            // 普通光斑扫描完毕，复用其已清空的掩膜，分别查连通区域，合并计数。
+            if (hasBlocks) {
+                for (i in scores.indices) {
+                    val flags = peaks.mask[i].toInt()
+                    scores[i] = (flags and BLOCK_MASK).toByte()
+                    peaks.mask[i] = (flags and PEAK_MASK).toByte()
                 }
             }
+            if (!collect(peaks, secondary = true)) return null
+            if (hasBlocks && !collect(regions, secondary = true)) return null
             centers.sortBy { it.y }
             if (repeated(centers)) return true
             // 小亮心只参与符合其尺寸的短点距检查，避免长纹上的噪点相隔很远仍被配对。

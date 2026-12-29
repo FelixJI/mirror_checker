@@ -21,6 +21,32 @@ class QuickNoiseTest {
         }
     }
 
+    private fun CapturePixels.disc(x0: Double, y0: Double, radius: Double, paint: (Byte) -> Byte) {
+        val reach = radius.toInt() + 1
+        for (y in y0.toInt() - reach..y0.toInt() + reach) {
+            for (x in x0.toInt() - reach..x0.toInt() + reach) {
+                val u = x - x0
+                val v = y - y0
+                if (u * u + v * v <= radius * radius) {
+                    val i = y * width + x
+                    raw8[i] = paint(raw8[i])
+                }
+            }
+        }
+    }
+
+    private fun CapturePixels.grid(cx: Int, dx: Double, dy: Double, radius: Double, signal: Int, centerOn: Boolean) {
+        val cy = height / 2.0
+        fun dot(x: Double, y: Double) = disc(x, y, radius) { (it + signal).toByte() }
+        for (row in 0..3) for (col in -1..1) dot(cx + col * dx, cy + (row - 1.5) * dy)
+        if (centerOn) {
+            dot(cx.toDouble(), cy)
+        } else {
+            dot(cx - dx / 2, cy)
+            dot(cx + dx / 2, cy)
+        }
+    }
+
     private fun analyze(
         width: Int, height: Int, ratio: Double, ghostFrame: Int? = null, ghostSignal: Int = 20,
         scaledNoise: Boolean = false,
@@ -35,33 +61,11 @@ class QuickNoiseTest {
             } else {
                 ByteArray(width * height) { (background + random.nextInt(-5, 6)).toByte() }
             }
-            fun grid(cx: Int, dx: Double, dy: Double, radius: Double, signal: Int) {
-                val cy = height / 2.0
-                fun dot(x0: Double, y0: Double) {
-                    val reach = radius.toInt() + 1
-                    for (y in y0.toInt() - reach..y0.toInt() + reach) {
-                        for (x in x0.toInt() - reach..x0.toInt() + reach) {
-                            val u = x - x0
-                            val v = y - y0
-                            if (u * u + v * v <= radius * radius) {
-                                val i = y * width + x
-                                pixels[i] = (pixels[i] + signal).toByte()
-                            }
-                        }
-                    }
-                }
-                for (row in 0..3) for (col in -1..1) dot(cx + col * dx, cy + (row - 1.5) * dy)
-                if (n <= 2) {
-                    dot(cx - dx / 2, cy)
-                    dot(cx + dx / 2, cy)
-                } else {
-                    dot(cx.toDouble(), cy)
-                }
-            }
-            if (lit) grid(width / 2, 32.0 * ratio, 32.0, 4.5, 152)
+            val image = CapturePixels(n.toLong(), width, height, pixels)
+            if (lit) image.grid(width / 2, 32.0 * ratio, 32.0, 4.5, 152, centerOn = n == 4)
             // 副图最多增亮 20，即便两帧噪声相差 10，也不足以成为额外的差分测量点。
-            if (n == ghostFrame) grid(width / 4, 18.0, 20.0, 2.8, ghostSignal)
-            return CapturePixels(n.toLong(), width, height, pixels)
+            if (n == ghostFrame) image.grid(width / 4, 18.0, 20.0, 2.8, ghostSignal, centerOn = n >= 3)
+            return image
         }
         return QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4))
     }
@@ -108,5 +112,40 @@ class QuickNoiseTest {
         expectReading(640, 480, 1.08, Direction.WIDER, scaledNoise = true)
         val result = analyze(640, 480, 1.08, ghostFrame = 2, ghostSignal = 10, scaledNoise = true)
         assertTrue("首张亮帧有重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
+    }
+
+    private fun verifyDarkGrid(texture: (Int, Int) -> Byte, drawDot: CapturePixels.(Int, Int) -> Unit) {
+        val size = 448
+        fun frame(n: Int): CapturePixels {
+            val lit = n % 2 == 0
+            val pixels = ByteArray(size * size) { if (lit) 37 else 34 }
+            val image = CapturePixels(n.toLong(), size, size, pixels)
+            if (lit) image.grid(320, 32.0 * 1.08, 32.0, 4.5, 152, centerOn = n == 4)
+            return image
+        }
+        val dark = frame(1)
+        for (y in 0 until size) for (x in 0 until size / 2) dark.raw8[y * size + x] = texture(x, y)
+        fun read() = QuickCheck.analyze(dark, frame(2), frame(3), frame(4))
+        val single = read()
+        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
+
+        // 暗斑覆盖底纹，圆心落在相邻两行之间。只有正帧差中多出一套亮点。
+        for (row in 0..3) for (col in 0..2) dark.drawDot(col, row)
+        val result = read()
+        assertTrue("底纹中有重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
+    }
+
+    @Test
+    fun `首张暗帧的规则底纹可读但其中另有一套小暗斑时要拒读`() {
+        verifyDarkGrid(texture = { x, y -> if (x % 2 == 0 && y % 2 == 0) 22 else 34 }) { col, row ->
+            disc(64.0 + col * 16, 200.5 + row * 16, 1.5) { 23 }
+        }
+    }
+
+    @Test
+    fun `首张暗帧的细纹可读但小暗斑与细纹相连时仍要拒读`() {
+        verifyDarkGrid(texture = { x, y -> if (x % 3 == 0 && y % 5 < 2) 18 else 34 }) { col, row ->
+            disc(63.0 + col * 18, 190.5 + row * 18, 1.5) { 22 }
+        }
     }
 }
