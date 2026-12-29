@@ -46,6 +46,26 @@ class QuickAimTest {
     }
 
     @Test
+    fun `宽高相同但倒置或自然横屏时不沿用顶部前摄示意`() {
+        val upright = display()
+        val otherDirections = listOf(
+            upright.copy(rotationDeg = 180),
+            upright.copy(naturalOrientation = "landscape", rotationDeg = 90),
+            upright.copy(naturalOrientation = "landscape", rotationDeg = 270),
+        )
+        for (mode in QuickMode.entries) {
+            val expected = QuickTarget.forDisplay(upright, mode)
+            for (other in otherDirections) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    QuickAim.forDisplay(other, mode, 0.25f)
+                }
+                val actual = QuickTarget.forDisplay(other, mode)
+                for (centerOn in listOf(false, true)) assertEquals(expected.dots(centerOn), actual.dots(centerOn))
+            }
+        }
+    }
+
+    @Test
     fun `拒绝越界和非有限的前摄位置`() {
         for (x in listOf(-0.01f, 1.01f, Float.NaN, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY)) {
             assertThrows(IllegalArgumentException::class.java) {

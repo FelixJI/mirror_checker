@@ -108,7 +108,15 @@ internal fun QuickAimGuide(
                     width.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (aim == null) CheckNote("无法显示对准标记。请竖握手机，退出分屏，避开屏幕遮挡。")
+                    if (aim == null) {
+                        CheckNote(
+                            if (display?.naturalOrientation == "landscape") {
+                                "无法显示对准标记。请按实际前摄与点阵中心的中点手动对准。"
+                            } else {
+                                "无法显示对准标记。请转回正向竖屏，前摄在上，退出分屏并避开遮挡。"
+                            },
+                        )
+                    }
                     content(aim != null)
                 }
             }

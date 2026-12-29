@@ -55,8 +55,9 @@ import org.mirrorchecker.probe.QuickTarget
 private sealed interface CheckPage {
     class Home : CheckPage
     class Prepare(val note: String) : CheckPage
-    class Countdown : CheckPage
-    class Capture(val selection: CaptureSelection) : CheckPage
+    sealed interface Measuring : CheckPage { val rotation: Int }
+    class Countdown(override val rotation: Int) : Measuring
+    class Capture(val selection: CaptureSelection, override val rotation: Int) : Measuring
     class Result(val reading: QuickResult.Reading) : CheckPage
     class ChoosePlace(val result: Result) : CheckPage
     class Comparison(val pending: Result? = null) : CheckPage
@@ -111,7 +112,8 @@ internal fun QuickCheckScreen(
         ) return
         prompt = null
         if (authorized()) {
-            page = CheckPage.Countdown()
+            val rotation = activity.window.decorView.display?.rotation ?: return
+            page = CheckPage.Countdown(rotation)
         } else {
             if (current !is CheckPage.Home) home()
             permission.launch(Manifest.permission.CAMERA)
@@ -123,7 +125,7 @@ internal fun QuickCheckScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
                 when (page) {
-                    is CheckPage.Countdown, is CheckPage.Capture ->
+                    is CheckPage.Measuring ->
                         page = CheckPage.Retry("应用离开前台，本次快检已中止。请重新开始。")
                     is CheckPage.Result, is CheckPage.ChoosePlace, is CheckPage.Comparison -> home()
                     else -> Unit
@@ -153,6 +155,19 @@ internal fun QuickCheckScreen(
         }
     }
 
+    // 180° 转屏可能既不改变宽高也不失焦。倒计时和拍摄共用观察器，转回原方向也不续拍。
+    if (current is CheckPage.Measuring) {
+        DisposableEffect(activity) {
+            val decor = activity.window.decorView
+            val stop = DisplayProbe.observe(activity) {
+                val active = page
+                if (active is CheckPage.Measuring && decor.display?.rotation != active.rotation) {
+                    page = CheckPage.Retry("屏幕方向发生变化，快检已中止。请把前摄转回上方后重新对准。")
+                }
+            }
+            onDispose { stop() }
+        }
+    }
     if (current is CheckPage.Capture) {
         FullscreenAcquisition(activity, current.selection, "正在快检，点按屏幕取消。", capture = {
             check(page === current) { "本次快检已中止。" }
@@ -196,8 +211,8 @@ internal fun QuickCheckScreen(
                     CheckNote(current.note)
                     if (hasAim) LensAdjustment(mode)
                     CheckButton(if (authorized()) "开始快检" else "申请相机权限", ::start)
-                } else {
-                    Countdown(activity, mode, onCancel = ::home) { if (page === current) page = it }
+                } else if (current is CheckPage.Countdown) {
+                    Countdown(activity, mode, current.rotation, onCancel = ::home) { if (page === current) page = it }
                 }
             }
             return@MaterialTheme
@@ -279,7 +294,7 @@ internal fun QuickCheckScreen(
                             CheckButton("重新快检", ::start)
                         }
                         CheckPage.Demo -> QuickDemo()
-                        is CheckPage.Prepare, is CheckPage.Countdown, is CheckPage.Capture -> Unit
+                        is CheckPage.Prepare, is CheckPage.Measuring -> Unit
                     }
                     if (current is CheckPage.Result || current is CheckPage.Retry || current == CheckPage.Demo) {
                         TextButton(onClick = ::home, modifier = Modifier.fillMaxWidth()) { Text("返回首页") }
@@ -301,6 +316,7 @@ internal fun CheckButton(label: String, onClick: () -> Unit) {
 private fun Countdown(
     activity: MainActivity,
     mode: QuickMode,
+    rotation: Int,
     onCancel: () -> Unit,
     advance: (CheckPage) -> Unit,
 ) {
@@ -332,7 +348,7 @@ private fun Countdown(
                 seconds--
             }
             if (activity.hasWindowFocus() && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                advance(CheckPage.Capture(selection))
+                advance(CheckPage.Capture(selection, rotation))
             } else {
                 cancel()
             }

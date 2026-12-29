@@ -100,6 +100,10 @@ class QuickAim private constructor(
     companion object {
         fun forDisplay(display: DisplaySnapshot, mode: QuickMode, lensXFraction: Float): QuickAim {
             require(lensXFraction in 0f..1f) { "前摄横向位置须在屏宽的 0% 到 100% 之间。" }
+            // 宽高相同的倒置竖屏会把前摄翻到底部。自然横屏设备也无法据此确定顶部前摄。
+            require(display.naturalOrientation == "portrait" && display.rotationDeg == 0) {
+                "仅在手机正向竖屏时显示顶部前摄标记。"
+            }
             val grid = QuickTarget.forDisplay(display, mode)
             return QuickAim(
                 display.surfaceWidthPx * lensXFraction,
