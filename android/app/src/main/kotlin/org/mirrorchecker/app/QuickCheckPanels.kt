@@ -7,10 +7,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -20,12 +24,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.dp
+import org.mirrorchecker.probe.QuickMode
 import org.mirrorchecker.probe.QuickResult
+import org.mirrorchecker.probe.QuickTarget
 import java.util.Locale
 import kotlin.math.abs
 
@@ -39,8 +49,23 @@ internal fun CheckNote(text: String) {
     Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
 }
 
+internal val QuickMode.label: String
+    get() = when (this) {
+        QuickMode.STANDARD -> "标准点阵"
+        QuickMode.SMALL_MIRROR -> "小镜点阵"
+    }
+
+internal val QuickMode.distance: String
+    get() = if (this == QuickMode.SMALL_MIRROR) "距镜约 20 厘米" else "距镜 25–40 厘米"
+
+internal val QuickMode.aim: String
+    get() = when (this) {
+        QuickMode.STANDARD -> "用前摄与屏幕中心连线的中点对准。大镜子可分上、中、下几处测。"
+        QuickMode.SMALL_MIRROR -> "点阵中心在屏幕上方约四分之一处。用它与前摄连线的中点对准小镜中央。"
+    }
+
 @Composable
-internal fun QuickGuide(onTools: () -> Unit) {
+internal fun QuickGuide(mode: QuickMode, onModeChange: (QuickMode) -> Unit, onTools: () -> Unit) {
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -49,11 +74,95 @@ internal fun QuickGuide(onTools: () -> Unit) {
         CheckHeading("镜面快检")
         TextButton(onClick = onTools) { Text("诊断工具") }
     }
-    DotPanel("检查局部变形", "用前摄比较镜中点阵的横向和纵向间距。", 1f)
-    GuideStep("1", "竖握手机，屏幕正对镜子", "距镜约 25–40 厘米，手机与镜面平行。")
-    GuideStep("2", "对准想检查的位置", "用前摄与屏幕中心连线的中点对准。小镜要照全点阵，大镜可分上中下测。")
-    GuideStep("3", "握稳，等点阵亮起两次", "屏幕恢复后再移动，点按屏幕可取消。")
-    CheckNote("只看这一小块的图案变化。角度和镜头都会影响结果，不能据此断定镜子显胖或显瘦。")
+    ModePicker(mode, onModeChange)
+    AimingPanel(mode)
+    GuideStep("1", "竖握手机，屏幕朝向镜子", "前摄在上，机身与镜面平行。前摄偏左或偏右时，对准点往同侧偏一半。")
+    GuideStep("2", "对准想检查的位置", mode.aim)
+    GuideStep("3", "倒计时 4 秒后，点阵亮起两次", "握稳，等屏幕恢复再移动。拍摄时点按屏幕可取消。")
+    CheckNote("只比较局部图案的横纵点距。角度和镜头都会影响结果，不能据此断定镜子显胖或显瘦。")
+}
+
+@Composable
+private fun ModePicker(mode: QuickMode, onModeChange: (QuickMode) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().selectableGroup()
+            .background(Color(0xFFE1EDE8), RoundedCornerShape(18.dp)).padding(4.dp),
+    ) {
+        for (choice in QuickMode.entries) {
+            val active = choice == mode
+            Row(
+                Modifier.weight(1f).heightIn(min = 48.dp)
+                    .background(if (active) Color.White else Color.Transparent, RoundedCornerShape(14.dp))
+                    .selectable(active, role = Role.RadioButton, onClick = { onModeChange(choice) })
+                    .padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = active, onClick = null)
+                Text(
+                    choice.label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                )
+            }
+        }
+    }
+}
+
+// 顶部居中前摄的摆位示意。实际曝光只使用经 Surface 和遮挡校验的 QuickTarget。
+@Composable
+private fun AimingPanel(mode: QuickMode) {
+    val compact = mode == QuickMode.SMALL_MIRROR
+    val gold = Color(0xFFFFD58C)
+    Row(
+        Modifier.fillMaxWidth().background(Color(0xFF103D3A), RoundedCornerShape(22.dp))
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(2f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                mode.distance,
+                color = Color.White,
+                style = MaterialTheme.typography.titleLarge.copy(lineBreak = LineBreak.Heading),
+            )
+            Text(
+                if (compact) "点阵缩小上移" else "照不全？试试小镜点阵",
+                color = Color(0xFFC9EBE4),
+                style = MaterialTheme.typography.bodyMedium.copy(lineBreak = LineBreak.Heading),
+            )
+            Text(
+                "短线示意对准高度",
+                color = gold,
+                style = MaterialTheme.typography.labelLarge.copy(lineBreak = LineBreak.Heading),
+            )
+        }
+        Canvas(Modifier.weight(1f).height(112.dp)) {
+            val h = minOf(size.height * 0.96f, size.width * 1.48f)
+            val w = h * 0.48f
+            val top = center.y - h / 2
+            val left = center.x - w / 2
+            val lens = top + h * 0.04f
+            val middle = top + h * (if (compact) 0.25f else 0.5f)
+            val aim = (lens + middle) / 2
+            val mint = Color(0xFF8FF2CB)
+            drawRoundRect(
+                Color(0xFF74AFA5), Offset(left, top), Size(w, h), CornerRadius(w * 0.14f),
+                style = Stroke(width = 1.5.dp.toPx()),
+            )
+            drawCircle(Color.White, w * 0.042f, Offset(center.x, lens))
+            val step = w * (if (compact) 0.2f else 1f / 3f)
+            for (row in 0..3) for (col in -1..1) {
+                drawCircle(mint, step * 0.15f, Offset(center.x + col * step, middle + (row - 1.5f) * step))
+            }
+            for (side in -1..1 step 2) {
+                val start = Offset(center.x + side * w * 0.42f, aim)
+                val end = Offset(center.x + side * w * 0.68f, aim)
+                drawLine(gold, start, end, strokeWidth = 2.dp.toPx())
+            }
+        }
+    }
 }
 
 @Composable
@@ -61,7 +170,10 @@ private fun GuideStep(number: String, title: String, body: String) {
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(number, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, fontWeight = FontWeight.Bold)
+            Text(
+                title, fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.bodyLarge.copy(lineBreak = LineBreak.Heading),
+            )
             CheckNote(body)
         }
     }

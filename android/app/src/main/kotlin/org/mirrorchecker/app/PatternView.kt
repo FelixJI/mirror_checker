@@ -11,6 +11,7 @@ import android.view.SurfaceView
 import org.mirrorchecker.probe.DiagnosticPattern
 import org.mirrorchecker.probe.DisplaySnapshot
 import org.mirrorchecker.probe.PatternRenderer
+import org.mirrorchecker.probe.QuickTarget
 
 /**
  * 像素确定的全屏图案渲染（PR-03 验收：渲染坐标与参考图一致）。
@@ -81,13 +82,12 @@ class PatternView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     }
 
     /** 两次亮屏交换中间与两侧的验证点，诊断与标定配方保持独立。 */
-    internal fun showQuickTarget(display: DisplaySnapshot, id: String, index: Int) {
+    internal fun showQuickTarget(display: DisplaySnapshot, grid: QuickTarget, id: String, index: Int) {
         val width = display.surfaceWidthPx
         val height = display.surfaceHeightPx
         check(holder.surfaceFrame.width() == width && holder.surfaceFrame.height() == height) {
             "屏幕尺寸变化，请重新开始。"
         }
-        val grid = QuickTarget.forDisplay(display)
         val white = Paint().apply { color = Color.WHITE }
         post(width, height, id) { canvas ->
             canvas.drawColor(Color.BLACK)
