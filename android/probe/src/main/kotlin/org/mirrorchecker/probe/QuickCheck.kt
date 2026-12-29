@@ -783,9 +783,8 @@ object QuickCheck {
                 val flat = (if (middle == 0) zeros else hist[middle + 255]) > n * 3 / 5
                 // 明、暗条纹并存时，两端的分位数都可能落到条纹里。取至少约三分之一
                 // 像素所在的最窄区间，估计背景或条纹自身的波动。留一倍余量。
-                val signedDark = if (before == null) signedMiddle else quantile(n / 20) - 255
                 val darkSpread = if (before == null) 0 else minOf(
-                    signedMiddle - signedDark,
+                    signedMiddle - (quantile(n / 20) - 255),
                     2 * denseWidth(maxOf(1, n / 3)),
                 )
                 val largeDifference = before != null && side == LARGE_TILE
@@ -826,12 +825,17 @@ object QuickCheck {
                 val compactLimit = if (noise > 2 * compactSpan) {
                     signedMiddle + maxOf(5, 2 * levels)
                 } else 256
-                // 渐变斑的最暗一列可能低于整斑门槛。交叉差刚超过两倍底色跨度时，
-                // 另需明暗两端（第 5 至 95 百分位）跨度大于交叉差的三倍，避免把
-                // 独立颗粒当成交错纹。六点仍须高出带符号背景中值五级。
-                val textured = noise > 2 * levels ||
-                    (noise > 2 * compactSpan && signedBright - signedDark > 3 * noise)
-                val taperLimit = if (textured) signedMiddle + 5 else 256
+                // 交错纹抬高相邻像素的交叉差，隔一个像素再测通常会明显降低。
+                // 独立颗粒在两种间距下的波动接近，不靠远处条纹的明暗跨度决定是否补查。
+                // 隔点后还有颗粒时，六点中渐暗的边缘留一级余量。中心仍须达到 solidLimit。
+                val taperLimit = if (largeDifference && noise >= 4) {
+                    val spaced = noiseLevel(frame, before, x0, y0, x1, y1, stride = 2)
+                    when {
+                        spaced in 1..(noise / 2) -> signedMiddle + 4
+                        spaced == 0 || noise > 2 * levels -> signedMiddle + 5
+                        else -> 256
+                    }
+                } else 256
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
                 val peakLevel = if (scaledCenter) middle + 7 else patchLimit
@@ -968,12 +972,43 @@ object QuickCheck {
             return repeated(centers, SOFT_RADIUS / radiusFraction.start)
         }
 
+        // 一整行被亮纹盖住时，纵向只剩三对相邻点。要求它们组成三列，
+        // 并在同一侧隔一行的位置再找到至少两个实测点，不填补缺失的光斑。
+        private fun separatedRow(
+            points: List<Point>, starts: List<Point>, step: Point, tolerance: Double, maxPitch: Double,
+        ): Boolean {
+            val pitch = step.length
+            // 行可能旋转，按 y 排列的第二个点未必在两端中间。
+            fun aligned(a: Point, b: Point, c: Point): Boolean {
+                // 用两端估计一格，再核对中点。直接比较相邻两段会把中点偏差放大一倍。
+                val across = Point((c.x - a.x) / 2, (c.y - a.y) / 2)
+                return across.length in 12.0..maxPitch && abs(across.length - pitch) < 0.3 * pitch &&
+                    abs(step.dot(across)) < 0.2 * pitch * pitch && ((b - a) - across).length <= tolerance
+            }
+            val (a, b, c) = starts
+            if (!aligned(a, b, c) && !aligned(b, a, c) && !aligned(a, c, b)) return false
+            // 每对的起点在第 0 行，终点在第 1 行。第三排只能落在 −2 或 3，
+            // 距最近一排两格，沿用每格的误差余量。两点要在同一侧。
+            val gapTolerance = 2 * tolerance
+            fun supported(offset: Int) = starts.count { p ->
+                val x = p.x + offset * step.x
+                val y = p.y + offset * step.y
+                points.any { q ->
+                    val dx = q.x - x
+                    val dy = q.y - y
+                    dx * dx + dy * dy <= gapTolerance * gapTolerance
+                }
+            } >= 2
+            return supported(-2) || supported(3)
+        }
+
         // 两套图可能共用中心或一些光点，不能要求内点全部可见。至少八个剩余光斑中，
-        // 若有两种近似正交、长度相近的位移各出现四次，就不选其中一套给读数。
+        // 若有两种近似正交、长度相近的位移各出现四次，或能确认隔行点阵，就重拍。
         // 距离和容差是像素域的重拍条件。按 y 排序后只查目标行附近，限制搜索量。
         private fun repeated(points: List<Point>, maxPitch: Double = 180.0): Boolean {
             if (points.size < 8) return false
             val steps = ArrayList<Point>()
+            val pairStarts = ArrayList<Point>(4)
             var start = 0
             for (i in points.indices) {
                 while (points[i].y - points[start].y > maxPitch) start++
@@ -984,7 +1019,7 @@ object QuickCheck {
                     val tolerance = maxOf(1.75, 0.08 * pitch)
                     val d2 = tolerance * tolerance
                     if (steps.any { (it - step).length < tolerance }) continue
-                    var matches = 0
+                    pairStarts.clear()
                     var first = 0
                     // 三列四行的最远两点相隔两列、三行。即使横纵距相差约三成，
                     // 五个点距仍能容纳整组。不能把画面远端的巧合间距拼进来。
@@ -1003,13 +1038,14 @@ object QuickCheck {
                             if (dy > tolerance) break
                             val dx = points[k].x - tx
                             if (dx * dx + dy * dy <= d2) {
-                                matches++
+                                pairStarts.add(p)
                                 break
                             }
                         }
-                        if (matches >= 4) break
+                        if (pairStarts.size >= 4) break
                     }
-                    if (matches < 4) continue
+                    if (pairStarts.size == 3 && separatedRow(points, pairStarts, step, tolerance, maxPitch)) return true
+                    if (pairStarts.size < 4) continue
                     if (steps.any { abs(it.length - pitch) < 0.3 * pitch && abs(step.dot(it)) < 0.2 * pitch * pitch }) {
                         return true
                     }

@@ -5,6 +5,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mirrorchecker.probe.QuickResult.Direction
 import java.util.SplittableRandom
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
@@ -125,20 +127,25 @@ class QuickNoiseTest {
         assertTrue("首张亮帧有重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
     }
 
+    private fun primaryFrame(n: Int, litBackground: Byte = 37): CapturePixels {
+        val size = 448
+        val lit = n % 2 == 0
+        val pixels = ByteArray(size * size) { if (lit) litBackground else 34 }
+        val image = CapturePixels(n.toLong(), size, size, pixels)
+        if (lit) image.grid(320, 32.0 * 1.08, 32.0, 4.5, 152, centerOn = n == 4)
+        return image
+    }
+
     private fun verifyDarkGrid(
         litBackground: Byte = 37, texture: (Int, Int) -> Byte, drawDot: CapturePixels.(Int, Int) -> Unit,
     ) {
-        val size = 448
-        fun frame(n: Int): CapturePixels {
-            val lit = n % 2 == 0
-            val pixels = ByteArray(size * size) { if (lit) litBackground else 34 }
-            val image = CapturePixels(n.toLong(), size, size, pixels)
-            if (lit) image.grid(320, 32.0 * 1.08, 32.0, 4.5, 152, centerOn = n == 4)
-            return image
+        val dark = primaryFrame(1)
+        for (y in 0 until dark.height) for (x in 0 until dark.width / 2) {
+            dark.raw8[y * dark.width + x] = texture(x, y)
         }
-        val dark = frame(1)
-        for (y in 0 until size) for (x in 0 until size / 2) dark.raw8[y * size + x] = texture(x, y)
-        fun read() = QuickCheck.analyze(dark, frame(2), frame(3), frame(4))
+        fun read() = QuickCheck.analyze(
+            dark, primaryFrame(2, litBackground), primaryFrame(3), primaryFrame(4, litBackground),
+        )
         val single = read()
         assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
 
@@ -298,19 +305,23 @@ class QuickNoiseTest {
         }
     }
 
+    private fun CapturePixels.gradientSpot(x: Double, y: Double, plateau: Boolean) {
+        if (plateau) {
+            disc(x, y, 1.54) { 28 }
+            disc(x, y, 1.0) { 22 }
+        } else {
+            disc(x, y, 1.5) { 27 }
+            disc(x, y, 1.0) { 24 }
+            disc(x, y, 0.6) { 22 }
+        }
+    }
+
     private fun checkShiftedSpot(litBackground: Byte, dx: Int, dy: Int) {
         for (plateau in listOf(false, true)) {
             checkSlantedGrain(litBackground, nextInt = SplittableRandom(721177)::nextInt) { x, y ->
                 val cx = x + dx + if (plateau) 0.4 else 0.25
                 val cy = y + dy + 0.5
-                if (plateau) {
-                    disc(cx, cy, 1.54) { 28 }
-                    disc(cx, cy, 1.0) { 22 }
-                } else {
-                    disc(cx, cy, 1.5) { 27 }
-                    disc(cx, cy, 1.0) { 24 }
-                    disc(cx, cy, 0.6) { 22 }
-                }
+                gradientSpot(cx, cy, plateau)
             }
         }
     }
@@ -326,24 +337,131 @@ class QuickNoiseTest {
         checkShiftedSpot(30, 3, 3)
     }
 
+    private fun bandLevel(x: Int, y: Int, vertical: Boolean, nearShade: Int, farShade: Int): Int {
+        val u = if (vertical) x % 16 else (y + 8) % 16
+        return when {
+            u in 6..7 || (x % 2 == 0 && y % 2 == 0 && u != 8 && u != 10) -> 22
+            u in 2..5 -> nearShade + 2 * (u - 2)
+            u in 8..11 -> farShade + 2 * (u - 8)
+            else -> 34
+        }
+    }
+
+    private fun checkBands(
+        farShade: Int, vertical: Boolean, spot: CapturePixels.(Int, Int) -> Unit,
+    ) {
+        val grain = SplittableRandom(if (vertical) 721173 else 721174)
+        verifyDarkGrid(33, texture = { x, y ->
+            (bandLevel(x, y, vertical, 45, farShade) + grain.nextInt(-2, 3)).toByte()
+        }, drawDot = spot)
+    }
+
+    private fun checkVerticalBands(firstX: Double, farShade: Int, plateau: Boolean) {
+        checkBands(farShade, vertical = true) { col, row ->
+            val x = firstX + 16 * col
+            val y = 205.0 + 16 * row + if (plateau) 0.4 else 0.25
+            gradientSpot(x, y, plateau)
+        }
+    }
+
     @Test
     fun `深浅竖条之间的两列渐变也能揭示第二套点阵`() {
-        val grain = SplittableRandom(721173)
-        verifyDarkGrid(33, texture = { x, y ->
-            val u = x % 16
-            val value = when {
-                u in 6..7 || (x % 2 == 0 && y % 2 == 0 && u != 8 && u != 10) -> 22
-                u in 2..5 -> 45 + 2 * (u - 2)
-                u in 8..11 -> 56 + 2 * (u - 8)
-                else -> 34
-            }
-            (value + grain.nextInt(-2, 3)).toByte()
-        }) { col, row ->
-            val x = 66.5 + 16 * col
-            val y = 205.25 + 16 * row
-            disc(x, y, 1.5) { 27 }
+        checkVerticalBands(66.5, farShade = 56, plateau = false)
+    }
+
+    @Test
+    fun `远处条纹变暗一级不能吞掉另一条纹里的渐变斑`() {
+        // 斑点只覆盖第 3、4 列，变亮或变暗的是第 8 至 11 列（以 16 列为周期）。
+        for (shade in listOf(43, 42)) checkVerticalBands(67.5, shade, plateau = false)
+    }
+
+    @Test
+    fun `远处条纹变化时同样保留两列平顶斑`() {
+        for (shade in listOf(43, 42)) checkVerticalBands(67.5, shade, plateau = true)
+    }
+
+    @Test
+    fun `横纹与小斑内都有颗粒时保留渐暗的一列`() {
+        // 斑内每行比暗底低 5、10、10 级，再分别叠加 ±2 级颗粒。
+        val grain = SplittableRandom(812668)
+        checkBands(farShade = 42, vertical = false) { col, row ->
+            val x = 69.4 + 16 * col
+            val y = 203.5 + 16 * row
+            disc(x, y, 1.54) { 29 }
             disc(x, y, 1.0) { 24 }
-            disc(x, y, 0.6) { 22 }
+            disc(x, y, 1.54) { (it + grain.nextInt(-2, 3)).toByte() }
+        }
+    }
+
+    private fun checkInterruptedGrid(rotated: Boolean, gap: Int) {
+        fun read(shift: Double): QuickResult {
+            val dark = primaryFrame(1)
+            for (row in 0..3) for (col in -1..1) {
+                // 缺中间一排，隔行的那排只剩两点。保留三对相邻点。
+                val separated = row == (if (gap == 2) 3 else 0)
+                if (row == gap || (separated && col == 0)) continue
+                val u = 16.0 * col + if (separated) shift else 0.0
+                val v = (row - 1.5) * 16.0
+                val x = 96.0 + if (rotated) -v else u
+                val y = 222.0 + if (rotated) u else v
+                dark.disc(x, y, 2.24) { 18 }
+            }
+            return QuickCheck.analyze(dark, primaryFrame(2), primaryFrame(3), primaryFrame(4))
+        }
+
+        // 单凭三对位移相同的点不能判为重影。另两个点必须落在同一侧对应列。
+        val offset = read(7.0)
+        assertTrue(offset.toString(), offset is QuickResult.Reading && offset.direction == Direction.WIDER)
+        val aligned = read(0.0)
+        assertTrue(aligned.toString(), aligned is QuickResult.Retry && "重影" in aligned.advice)
+    }
+
+    @Test
+    fun `副图中间缺一排时核对隔行两点而不误拒错位散点`() {
+        checkInterruptedGrid(rotated = false, gap = 2)
+        checkInterruptedGrid(rotated = true, gap = 1)
+    }
+
+    @Test
+    fun `交错纹让斑心取整偏移时应按跨过的两格核对间距`() {
+        // 点距 21，候选中心的行坐标为 191、211、253。前一格 20，后两格共 42。
+        verifyDarkGrid(texture = { x, y -> if (x % 2 == 0 && y % 2 == 0) 22 else 34 }) { col, row ->
+            if (row != 2 && !(row == 3 && col == 1)) {
+                disc(75.0 + 21 * col, 190.5 + 21 * row, 2.94) { 18 }
+            }
+        }
+    }
+
+    @Test
+    fun `副图旋转且横纵距不同时不重复计算行中点的偏差`() {
+        val angle = 72.35 * PI / 180
+        verifyDarkGrid(texture = { x, y -> if (x % 2 == 0 && y % 2 == 0) 22 else 34 }) { col, row ->
+            // 某排亮心为 (92,223)、(97,239)、(103,257)，中点比两端的均值偏约 1.12 像素。
+            if (row != 1 && !(row == 0 && col == 0)) {
+                val u = (col - 1) * 19.0 * 0.93
+                val v = (row - 1.5) * 19.0
+                val x = 106.4 + u * cos(angle) - v * sin(angle)
+                val y = 236.75 + u * sin(angle) + v * cos(angle)
+                disc(x, y, 2.66) { 20 }
+            }
+        }
+    }
+
+    @Test
+    fun `横纹盖住副图第三排时仍要辨认隔行亮心`() {
+        val background = SplittableRandom(1446283)
+        val grain = SplittableRandom(960786)
+        verifyDarkGrid(29, texture = { x, y ->
+            val value = bandLevel(x, y, vertical = false, nearShade = 39, farShade = 37)
+            (value + background.nextInt(-1, 2)).toByte()
+        }) { col, row ->
+            // 斑心每行比条纹多移一格，第三排的两行像素都落在原本就亮的帧差上。
+            val x = 57.22 + 17 * col
+            val y = 188.5 + 17 * row
+            disc(x, y, 1.51) { 28 }
+            disc(x, y, 1.0) { 25 }
+            disc(x, y, 0.6) { 24 }
+            disc(x, y, 1.51) { (it + grain.nextInt(-1, 2)).toByte() }
         }
     }
 
