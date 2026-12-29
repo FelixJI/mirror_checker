@@ -629,7 +629,7 @@ object QuickCheck {
 
             // 细纹能把整排光点连成长条。另找局部亮心，四条直径各至少一侧变暗，
             // 另一侧允许跨过贴着圆点的细纹，但沿着亮线一直不变暗时就排除。
-            fun peak(x: Int, y: Int, value: Int): Boolean {
+            fun peak(x: Int, y: Int, value: Int, compact: Boolean = false): Boolean {
                 val i = y * width + x
                 val limit = value - 5
                 val right = width - 1 - x
@@ -647,14 +647,17 @@ object QuickCheck {
                         (a || falls(-d, 2 * step, back) || falls(-d, 3 * step, back)) &&
                         (b || falls(d, 2 * step, ahead) || falls(d, 3 * step, ahead))
                 }
+                fun around(step: Int, diag: Int) =
+                    drop(1, step, x, right) && drop(width, step, y, down) &&
+                        drop(width + 1, diag, minOf(x, y), minOf(right, down)) &&
+                        drop(width - 1, diag, minOf(right, y), minOf(x, down))
+
+                // 小斑紧贴交错纹时，偶数步长可能始终落在同一条亮纹上。
+                if (compact && around(3, 3)) return true
                 // 副图大小未知，按 4、8、16、32 像素检查。
                 var step = 4
                 while (step <= 32) {
-                    val diag = step * 3 / 4
-                    if (drop(1, step, x, right) && drop(width, step, y, down) &&
-                        drop(width + 1, diag, minOf(x, y), minOf(right, down)) &&
-                        drop(width - 1, diag, minOf(right, y), minOf(x, down))
-                    ) return true
+                    if (around(step, step * 3 / 4)) return true
                     step *= 2
                 }
                 return false
@@ -682,6 +685,24 @@ object QuickCheck {
                     if (count >= 3 && (right - left) * (v - top) >= 2) return true
                 }
                 return false
+            }
+
+            // 圆心落在像素间时，亮斑可能只剩两排各三个像素或十字加一个角。
+            // 允许边缘渐暗，仍须有六个相邻像素成片发亮，且从斑心向四周能看到回落。
+            fun compactPatch(x: Int, y: Int, limit: Int): Boolean {
+                if (x == 0 || y == 0 || x + 1 >= width || y + 1 >= height) return false
+                val i = y * width + x
+                fun bright(d: Int) = change(i + d) >= limit
+                if (!bright(1) || !bright(width)) return false
+                val left = bright(-1)
+                val top = bright(-width)
+                val corner = bright(width + 1)
+                val rows = left && corner && bright(width - 1)
+                val columns = top && corner && bright(1 - width)
+                val cross = left && top && (corner || bright(1 - width) || bright(width - 1) || bright(-width - 1))
+                return ((rows || columns || cross) && peak(x, y, change(i), compact = true)) ||
+                    (rows && peak(x, y + 1, change(i + width))) ||
+                    (columns && peak(x + 1, y, change(i + 1)))
             }
 
             // 多级亮暗条纹能同时抬高噪声、亮块和均值门槛。另查紧凑的实心圆。
@@ -736,6 +757,9 @@ object QuickCheck {
                     signedMiddle - (quantile(n / 20) - 255),
                     2 * denseWidth(maxOf(1, n / 3)),
                 )
+                val largeDifference = before != null && side == LARGE_TILE
+                // 六个相邻颗粒更容易偶然连成小斑。用最密集四分之一的跨度估计同一底色的起伏。
+                val compactSpan = if (largeDifference) denseWidth(maxOf(1, n / 4)) else 0
                 // 负帧差截为零、分位数取到同一级时，spread 可能为零。
                 // 非平坦背景和亮端达到成斑门槛的帧差仍需从原像素估计噪声。
                 val checkNoise = spread != 0 || !flat || (before != null && bright >= 4)
@@ -754,7 +778,6 @@ object QuickCheck {
                 val checkPatch = coarse > 0 || (before != null && noise >= 4)
                 // 独立颗粒把门槛推过背景亮端时，弱小点可能凑不齐六个相邻的亮像素。
                 // 在大分块用原始均值补查亮心，仍需向外变暗且沿两个方向重复排列。
-                val largeDifference = before != null && side == LARGE_TILE
                 val patchCenter = largeDifference && noise >= 4 && independent > bright
                 // 缓慢渐变叠加短线也可能产生非零交叉差。只有跨三像素的波动
                 // 大于近邻时，才有额外的缩放颗粒证据。原始帧和帧差都可能因
@@ -764,6 +787,9 @@ object QuickCheck {
                 val patchLimit = (if (patchCenter) signedMiddle else middle) + maxOf(5, noise)
                 val candidateLimit = if (checkSmall) patchLimit - 1 else patchLimit
                 val solidLimit = middle + 7
+                // 同一条亮纹上的颗粒也可能连成六个像素。仅在交错纹使交叉差
+                // 明显超过同一底色起伏时补查，六个像素都要超过三倍起伏。
+                val compactLimit = if (noise > 2 * compactSpan) middle + maxOf(5, 3 * compactSpan) else 256
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
                 val peakLevel = if (scaledCenter) solidLimit else patchLimit
@@ -800,7 +826,9 @@ object QuickCheck {
                         } else scaledCenter || supported
                         if (separate) keepSoftCenter(x, y)
                     }
-                    if (largeDifference && noise >= 4 && value >= solidLimit && solidPatch(x, y, solidLimit)) {
+                    if (largeDifference && noise >= 4 && value >= solidLimit &&
+                        (solidPatch(x, y, solidLimit) || (value >= compactLimit && compactPatch(x, y, compactLimit)))
+                    ) {
                         keepSoftCenter(x, y)
                     }
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。

@@ -53,7 +53,7 @@ class QuickNoiseTest {
 
     private fun analyze(
         width: Int, height: Int, ratio: Double, ghostFrame: Int? = null, ghostSignal: Int = 20,
-        scaledNoise: Boolean = false,
+        scaledNoise: Boolean = false, noise: Int = 5,
     ): QuickResult {
         // 每次重放同一组噪声，四帧各取一段，圆点内也保留颗粒。
         val random = Random(59)
@@ -63,7 +63,7 @@ class QuickNoiseTest {
             val pixels = if (scaledNoise) {
                 scaledBackground(width, height, background, random)
             } else {
-                ByteArray(width * height) { (background + random.nextInt(-5, 6)).toByte() }
+                ByteArray(width * height) { (background + random.nextInt(-noise, noise + 1)).toByte() }
             }
             val image = CapturePixels(n.toLong(), width, height, pixels)
             if (lit) image.grid(width / 2, 32.0 * ratio, 32.0, 4.5, 152, centerOn = n == 4)
@@ -93,6 +93,12 @@ class QuickNoiseTest {
     @Test
     fun `全高清四帧的独立颗粒不妨碍判读等距`() {
         expectReading(1920, 1080, 1.0, Direction.SIMILAR)
+    }
+
+    @Test
+    fun `全高清独立颗粒变强时不应把相邻的颗粒误作实心小斑`() {
+        val result = analyze(1920, 1080, 1.0, noise = 8)
+        assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.SIMILAR)
     }
 
     @Test
@@ -173,15 +179,67 @@ class QuickNoiseTest {
         checkVerticalStripes(43)
     }
 
-    @Test
-    fun `两档反向竖纹与交错底纹不能掩盖八像素小圆`() {
+    private fun verifyStripes(horizontal: Boolean = false, spot: CapturePixels.(Double, Double) -> Unit) {
         verifyDarkGrid(texture = { x, y ->
-            val u = x % 16
+            val u = (if (horizontal) y + 8 else x) % 16
             val dotted = x % 2 == 0 && y % 2 == 0 && u != 8 && u != 10
             when {
                 u == 6 || u == 7 || dotted -> 22
                 u in 2..5 -> 43
                 u in 8..11 -> 51
+                else -> 34
+            }
+        }) { col, row -> spot(64.0 + col * 16, 200.0 + row * 16) }
+    }
+
+    @Test
+    fun `两档反向竖纹与交错底纹不能掩盖八像素小圆`() {
+        verifyStripes { x, y -> disc(x, y + 0.5, 1.5) { 23 } }
+    }
+
+    @Test
+    fun `圆心移动十分之一像素后剩七个像素仍要识别副图`() {
+        verifyStripes { x, y -> disc(x, y + 0.6, 1.5) { 23 } }
+    }
+
+    @Test
+    fun `横纹里跨两列的六像素小斑仍要重拍`() {
+        verifyStripes(horizontal = true) { x, y -> disc(x + 0.5, y, 1.45) { 23 } }
+    }
+
+    @Test
+    fun `交错纹穿过六像素斑心时不能漏过完整点阵`() {
+        verifyStripes { x, y -> disc(x + 0.125, y + 0.125, 1.38) { 23 } }
+    }
+
+    @Test
+    fun `暗斑边缘渐浅仍需拒读第二套点阵`() {
+        // 从外到内覆盖。帧差中两端为 11，两侧四点为 15，中心两点为 19。
+        verifyStripes { x, y ->
+            disc(x, y + 0.5, 1.5) { 26 }
+            disc(x, y + 0.5, 1.2) { 22 }
+            disc(x, y + 0.5, 0.5) { 18 }
+        }
+    }
+
+    @Test
+    fun `渐变小斑跨两行且偏离列中心时仍要识别副图`() {
+        // 半径 1.5，中心向右偏 1/4 像素。两行的帧差从左到右均为 10、15、13。
+        verifyStripes { x, y ->
+            disc(x + 0.25, y + 0.5, 1.5) { 27 }
+            disc(x + 0.25, y + 0.5, 1.0) { 24 }
+            disc(x + 0.25, y + 0.5, 0.6) { 22 }
+        }
+    }
+
+    @Test
+    fun `亮条与斜向短纹相交时不能把条纹边缘误作斑心`() {
+        verifyDarkGrid(texture = { x, y ->
+            val u = x % 16
+            when {
+                u == 6 || u == 7 || (x + 2 * y) % 5 < 2 -> 22
+                u in 2..5 -> 39
+                u in 8..11 -> 43
                 else -> 34
             }
         }) { col, row ->
