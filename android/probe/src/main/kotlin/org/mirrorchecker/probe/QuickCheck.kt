@@ -376,7 +376,9 @@ object QuickCheck {
         private val regions = BrightRegions(width, height, MAX_AREA)
         private val peaks = BrightRegions(width, height, MAX_AREA)
         private val scores = regions.mask
+        // 尖亮心和整片抬升的光斑分别拟合，避免两类噪点凑出一套点阵。
         private val smallGrid = SmallGrid(width, height, scores)
+        private val broadGrid = SmallGrid(width, height, scores)
         private val softCenters = ArrayList<Point>()
         private val hist = IntArray(256)
 
@@ -438,9 +440,15 @@ object QuickCheck {
             // 局部阈值在分块处跳变，可能把一条亮纹截成许多小斑点。
             // 只在小区块检出时，换一个分块复核。任何一次扫描超限都拒读。
             smallGrid.reset()
+            broadGrid.reset()
             if (check(LARGE_TILE) != false) return true
             // clustered 扫完后 scores 已经清空，复用这张掩码索引原图上的小圆点。
-            if (before == null && smallGrid.matches { clearKnown(grid, known) }) return true
+            if (before == null) {
+                if (smallGrid.matches { clearKnown(grid, known) }) return true
+                // 两次拟合共用掩码，不能让上一组的候选参与下一组的位置查找。
+                scores.fill(0)
+                if (broadGrid.matches { clearKnown(grid, known) }) return true
+            }
             return when (check(32)) {
                 null -> true
                 false -> false
@@ -501,12 +509,21 @@ object QuickCheck {
                 return best
             }
 
+            fun patchSum(i: Int): Int {
+                var sum = 0
+                for (dy in -1..1) for (dx in -1..1) sum += signal(i + dy * width + dx)
+                return sum
+            }
+
             // 与沿八个方向平移三到六像素的 3×3 片区比较，排除延续的亮纹。
             // 阶梯斜纹可能在不同侧延续。若两侧整片都明显不同，即使单个像素
             // 恰好与一侧接近也保留。画面边缘只用看得见的一侧。
-            fun standsOut(i: Int, middle: Int): Boolean {
-                val value = roundPeak(i, middle)
-                if (value == 0) return false
+            fun inspectSpot(i: Int, middle: Int, value: Int) {
+                val peak = roundPeak(i, middle)
+                // 交错纹可能使一半外缘比部分亮心更亮。另查整片亮度，不依赖单像素的次序。
+                val core = patchSum(i)
+                val broad = core >= 9 * (middle + 7)
+                if (!broad && peak == 0) return
                 val px = i % width
                 val py = i / width
                 fun visible(x: Int, y: Int) = x in 1 until width - 1 && y in 1 until height - 1
@@ -530,13 +547,13 @@ object QuickCheck {
                     return false
                 }
                 for (d in 3..6) {
-                    if (!different(d, 0) || !different(0, d) || !different(d, d) || !different(d, -d)) return false
+                    if (!different(d, 0) || !different(0, d) || !different(d, d) || !different(d, -d)) return
                 }
                 // 也排除沿斜向每两格偏移一格的条纹。
                 for (d in 2..3) {
                     if (!different(2 * d, d) || !different(2 * d, -d) ||
                         !different(d, 2 * d) || !different(d, -2 * d)
-                    ) return false
+                    ) return
                 }
                 var surround = 0
                 var count = 0
@@ -547,19 +564,35 @@ object QuickCheck {
                         count++
                     }
                 }
-                if (count == 0 || surround > count * (value - 7)) return false
-                var core = 0
+                if (count == 0 || surround > count * (value - 7)) return
                 // 颗粒噪声常把深色像素夹在高光中间。允许一个边角落在暗底纹上。
                 var dim = 0
-                val floor = surround / count - 8
+                val local = surround / count
                 for (dy in -1..1) for (dx in -1..1) {
                     val sample = signal(i + dy * width + dx)
-                    if (sample < floor && ++dim > 1) return false
-                    core += sample
+                    if (sample < local - 8 && ++dim > 1) return
                 }
-                // 颗粒背景中要求整片抬升。若亮心本身明显突出，允许边缘更暗。
-                val margin = if (surround <= count * (value - 13)) 3 else 5
-                return (core - 9 * margin) * count >= 9 * surround
+
+                // 点状反射在四条轴线上都应比相邻两片的平均亮度高至少三级。
+                // 这样连续亮带上的颗粒和缓变斜坡不会仅因局部增亮而被当成光斑。
+                fun aboveSides(dx: Int, dy: Int): Boolean {
+                    val left = visible(px - dx, py - dy)
+                    val right = visible(px + dx, py + dy)
+                    if (!left && !right) return false
+                    val offset = dy * width + dx
+                    val a = if (left) patchSum(i - offset) else 0
+                    val b = if (right) patchSum(i + offset) else 0
+                    val sides = if (left && right) 2 else 1
+                    return a + b <= sides * (core - 9 * 3)
+                }
+                if (broad && (core - 9 * 8) * count >= 9 * surround &&
+                    aboveSides(3, 0) && aboveSides(0, 3) && aboveSides(3, 3) && aboveSides(3, -3)
+                ) broadGrid.add(i)
+                // 若亮心本身明显突出，仍允许边缘更暗。
+                if (peak > 0 && surround <= count * (peak - 7)) {
+                    val margin = if (surround <= count * (peak - 13)) 3 else 5
+                    if ((core - 9 * margin) * count >= 9 * surround) smallGrid.add(i)
+                }
             }
 
             // 光斑向外渐暗时，正对圆心的十字或跨圆心的 2×2 应比周围的背景亮。
@@ -716,11 +749,10 @@ object QuickCheck {
                     val i = y * width + x
                     val value = scores[i].toInt() and 255
                     // 原图里较弱的小亮心可能混在底纹中。只采集一次，不沿用截断的正差。
-                    if (before == null && side == LARGE_TILE && value >= middle + 8 && !smallGrid.full &&
-                        x in 2 until width - 2 && y in 2 until height - 2 &&
-                        standsOut(i, middle)
+                    if (before == null && side == LARGE_TILE && value >= middle + 8 &&
+                        !smallGrid.full && !broadGrid.full && x in 2 until width - 2 && y in 2 until height - 2
                     ) {
-                        smallGrid.add(i)
+                        inspectSpot(i, middle, value)
                     }
                     if (value < threshold) scores[i] = 0
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。

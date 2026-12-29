@@ -683,6 +683,26 @@ class QuickCheckTest {
             0.0, 55, true, center = Point(100.25, 200.25), switchMarkers = false, edgeDrop = 6, edgeVariation = 5,
             illumination = { x, _, _ -> if (x < 100) 12 else 0 }, background = ::bands,
         ), "重影")
+        // 交错纹贯穿整个圆点。亮心 55/64，外缘 44/58，部分外缘比暗一侧的亮心更亮。
+        for (switch in listOf(false, true)) {
+            retry(evaluate(
+                0.0, 55, true, switchMarkers = switch, edgeDrop = 6, edgeVariation = 5,
+                illumination = { x, y, _ -> if ((x + y) % 2 == 1) 9 else 0 }, background = ::bands,
+            ), "重影")
+        }
+        retry(evaluate(
+            17.0, 55, true, edgeDrop = 6, edgeVariation = 5,
+            illumination = { x, y, _ -> if ((x + y) % 2 == 0) 17 else 0 }, background = ::bands,
+        ), "重影")
+        retry(evaluate(
+            34.0, 55, true, center = Point(100.0, 200.0), edgeDrop = 6, edgeVariation = 5,
+            illumination = { _, y, _ -> if (y % 2 == 1) 12 else 0 }, background = ::bands,
+        ), "重影")
+        // 外缘暗处低于周围均值，不能要求每个像素都变亮。
+        retry(evaluate(
+            0.0, 55, true, center = Point(100.0, 200.0), edgeDrop = 6, edgeVariation = 14,
+            illumination = { x, y, _ -> if ((x + y) % 2 == 1) 9 else 0 }, background = ::bands,
+        ), "重影")
         // 圆心既有靠近角落的，也有落在亮纹上的。只比较画面内的相邻区域。
         retry(evaluate(
             0.0, 55, true, center = Point(16.5, 26.5), edgeDrop = 6, edgeVariation = 9, background = ::offset,
