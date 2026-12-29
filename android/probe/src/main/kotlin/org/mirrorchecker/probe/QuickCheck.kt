@@ -689,17 +689,43 @@ object QuickCheck {
 
             // 圆心落在像素间时，亮斑可能只剩两排各三个像素或十字加一个角。
             // 允许边缘渐暗，仍须有六个相邻像素成片发亮，且从斑心向四周能看到回落。
-            fun compactPatch(x: Int, y: Int, limit: Int): Boolean {
+            fun compactPatch(x: Int, y: Int, limit: Int, taper: Boolean = false): Boolean {
                 if (x == 0 || y == 0 || x + 1 >= width || y + 1 >= height) return false
                 val i = y * width + x
                 fun bright(d: Int) = change(i + d) >= limit
+                // 十字指向两个垂直方向。各轴中心都不能比边缘暗，至少一端要变暗。
+                fun fallsAlong(step: Int): Boolean {
+                    val center = change(i)
+                    val a = change(i - step)
+                    val b = change(i + step)
+                    return center >= maxOf(a, b) && center > minOf(a, b)
+                }
+                // 两排或两列平行时，先核对相应位置的起伏接近，避免两条无关亮纹拼成斑。
+                // 对应像素相差不超过两级，取均值后中心比每端至少亮一级，比两端平均亮两级。
+                fun ridge(offset: Int, step: Int): Boolean {
+                    val center = change(i + offset)
+                    val a = change(i + offset - step)
+                    val b = change(i + offset + step)
+                    val other = change(i)
+                    val left = change(i - step)
+                    val right = change(i + step)
+                    if (abs(center - other) > 2 || abs(a - left) > 2 || abs(b - right) > 2) return false
+                    val middleSum = center + other
+                    val firstSum = a + left
+                    val lastSum = b + right
+                    return middleSum >= maxOf(firstSum, lastSum) + 2 &&
+                        2 * middleSum - firstSum - lastSum >= 8
+                }
                 if (!bright(1) || !bright(width)) return false
                 val left = bright(-1)
                 val top = bright(-width)
                 val corner = bright(width + 1)
-                val rows = left && corner && bright(width - 1)
-                val columns = top && corner && bright(1 - width)
-                val cross = left && top && (corner || bright(1 - width) || bright(width - 1) || bright(-width - 1))
+                val rows = left && corner && bright(width - 1) &&
+                    (!taper || ridge(width, 1))
+                val columns = top && corner && bright(1 - width) &&
+                    (!taper || ridge(1, width))
+                val cross = left && top && (corner || bright(1 - width) || bright(width - 1) || bright(-width - 1)) &&
+                    (!taper || (fallsAlong(1) && fallsAlong(width)))
                 return ((rows || columns || cross) && peak(x, y, change(i), compact = true)) ||
                     (rows && peak(x, y + 1, change(i + width))) ||
                     (columns && peak(x + 1, y, change(i + 1)))
@@ -791,9 +817,13 @@ object QuickCheck {
                 val solidLimit = signedMiddle + 7
                 // 同一条亮纹上的颗粒也可能连成六个像素。仅在交错纹使交叉差
                 // 明显超过同一底色的起伏时补查。按含首尾的亮度级数留两倍余量，兼顾渐暗的边缘。
+                val levels = compactSpan + 1
                 val compactLimit = if (noise > 2 * compactSpan) {
-                    signedMiddle + maxOf(5, 2 * (compactSpan + 1))
+                    signedMiddle + maxOf(5, 2 * levels)
                 } else 256
+                // 渐变斑的最暗一列可能低于整斑门槛。仅在交错纹更明显时放宽边缘，
+                // 同时要求十字的两个方向或相邻两条剖面都有局部峰值，避免把亮纹当成一排圆点。
+                val taperLimit = if (noise > 2 * levels) signedMiddle + maxOf(5, levels) else 256
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
                 val peakLevel = if (scaledCenter) middle + 7 else patchLimit
@@ -832,7 +862,9 @@ object QuickCheck {
                         if (separate) keepSoftCenter(x, y)
                     }
                     if (largeDifference && noise >= 4 && signed >= solidLimit &&
-                        (solidPatch(x, y, solidLimit) || (signed >= compactLimit && compactPatch(x, y, compactLimit)))
+                        (solidPatch(x, y, solidLimit) ||
+                            (signed >= compactLimit && compactPatch(x, y, compactLimit)) ||
+                            (signed >= taperLimit && compactPatch(x, y, taperLimit, taper = true)))
                     ) {
                         keepSoftCenter(x, y)
                     }

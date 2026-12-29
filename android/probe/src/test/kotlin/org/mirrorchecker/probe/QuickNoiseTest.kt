@@ -223,10 +223,11 @@ class QuickNoiseTest {
         verifyStripes(litBackground = 20) { x, y -> disc(x, y + 0.6, 1.5) { 23 } }
     }
 
-    @Test
-    fun `亮屏压暗且有斜纹颗粒时仍能辨认渐变的小斑`() {
+    private fun checkSlantedGrain(
+        litBackground: Byte, jitter: Int = 2, spot: CapturePixels.(Double, Double) -> Unit,
+    ) {
         val random = Random(59)
-        verifyDarkGrid(litBackground = 28, texture = { x, y ->
+        verifyDarkGrid(litBackground, texture = { x, y ->
             val u = x % 16
             val v = (y + 8) % 16
             val phase = (u + v) % 16
@@ -236,13 +237,37 @@ class QuickNoiseTest {
                 phase in 8..11 -> 49 + phase - 8
                 else -> 34
             }
-            (value + random.nextInt(-2, 3)).toByte()
-        }) { col, row ->
-            val x = 64.25 + col * 16
-            val y = 200.5 + row * 16
-            disc(x, y, 1.5) { 24 }
-            disc(x, y, 1.0) { 20 }
-            disc(x, y, 0.6) { 18 }
+            (value + random.nextInt(-jitter, jitter + 1)).toByte()
+        }) { col, row -> spot(64.0 + col * 16, 200.0 + row * 16) }
+    }
+
+    @Test
+    fun `亮屏压暗且有斜纹颗粒时仍能辨认渐变的小斑`() {
+        checkSlantedGrain(28) { x, y ->
+            disc(x + 0.25, y + 0.5, 1.5) { 24 }
+            disc(x + 0.25, y + 0.5, 1.0) { 20 }
+            disc(x + 0.25, y + 0.5, 0.6) { 18 }
+        }
+    }
+
+    @Test
+    fun `小斑一侧的亮度增量较低也要识别两行连续的渐变`() {
+        // 暗底 34，亮底 30，斑内两行帧差均为 3、8、6 或 4、10、8。
+        for (stronger in listOf(false, true)) {
+            checkSlantedGrain(30) { x, y ->
+                disc(x + 0.25, y + 0.5, 1.5) { if (stronger) 26 else 27 }
+                disc(x + 0.25, y + 0.5, 1.0) { if (stronger) 22 else 24 }
+                disc(x + 0.25, y + 0.5, 0.6) { if (stronger) 20 else 22 }
+            }
+        }
+    }
+
+    @Test
+    fun `斜纹颗粒加重时保留单图并复核两列渐变`() {
+        checkSlantedGrain(32, jitter = 3) { x, y ->
+            disc(x + 0.5, y + 0.25, 1.5) { 28 }
+            disc(x + 0.5, y + 0.25, 1.0) { 25 }
+            disc(x + 0.5, y + 0.25, 0.6) { 24 }
         }
     }
 
