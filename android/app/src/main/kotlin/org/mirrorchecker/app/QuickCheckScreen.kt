@@ -46,7 +46,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.mirrorchecker.probe.CapturePixels
 import org.mirrorchecker.probe.QuickCheck
+import org.mirrorchecker.probe.QuickMode
 import org.mirrorchecker.probe.QuickResult
+import org.mirrorchecker.probe.QuickTarget
 
 private sealed interface CheckPage {
     data object Home : CheckPage
@@ -68,7 +70,12 @@ private val CheckColors = lightColorScheme(
 )
 
 @Composable
-internal fun QuickCheckScreen(activity: MainActivity, onTools: () -> Unit) {
+internal fun QuickCheckScreen(
+    activity: MainActivity,
+    mode: QuickMode,
+    onModeChange: (QuickMode) -> Unit,
+    onTools: () -> Unit,
+) {
     // 重建后不自动打开相机，不把帧、上次读数或示例恢复成新测量。
     var page by remember { mutableStateOf<CheckPage>(CheckPage.Home) }
     var prompt by remember { mutableStateOf<String?>(null) }
@@ -106,7 +113,7 @@ internal fun QuickCheckScreen(activity: MainActivity, onTools: () -> Unit) {
     if (current is CheckPage.Capture) {
         FullscreenAcquisition(activity, current.selection, "正在快检，点按屏幕取消。", capture = {
             check(page === current) { "本次快检已中止。" }
-            measureReflection(activity, current.selection)
+            measureReflection(activity, current.selection, mode)
         }) { result, error ->
             if (page !== current) return@FullscreenAcquisition
             page = when (result) {
@@ -132,9 +139,9 @@ internal fun QuickCheckScreen(activity: MainActivity, onTools: () -> Unit) {
                 ) {
                     when (current) {
                         CheckPage.Home -> {
-                            QuickGuide(onTools)
+                            QuickGuide(mode, onModeChange, onTools)
                             prompt?.let { Text(it, color = CheckColors.primary, fontWeight = FontWeight.Bold) }
-                            CheckButton("开始快检  ·  4 秒倒计时", ::start)
+                            CheckButton("开始快检", ::start)
                             OutlinedButton(
                                 onClick = { page = CheckPage.Demo },
                                 modifier = Modifier.fillMaxWidth(),
@@ -142,19 +149,26 @@ internal fun QuickCheckScreen(activity: MainActivity, onTools: () -> Unit) {
                             CheckNote("全程离线，快检照片只在内存中处理。无需拍人，模拟示例也无需相机。")
                         }
                         CheckPage.Countdown -> {
-                            Countdown(activity) { if (page == CheckPage.Countdown) page = it }
+                            Countdown(activity, mode) { if (page == CheckPage.Countdown) page = it }
                             OutlinedButton(onClick = ::home, modifier = Modifier.fillMaxWidth()) { Text("取消") }
                         }
                         is CheckPage.Result -> {
-                            CheckHeading("本次快检 · 局部反射")
+                            CheckHeading("本次快检 · ${mode.label}")
                             ReadingPanel(current.reading)
-                            CheckNote("在同一位置重新摆放再测一次。若方向不一致，先检查角度和手持晃动。")
+                            CheckNote("保持相同距离，在同一位置摆正手机再测一次。若方向不一致，先检查角度和手持晃动。")
                             CheckButton("再测一次", ::start)
                         }
                         is CheckPage.Retry -> {
                             CheckHeading("这次没有读数")
                             Text(current.advice, style = MaterialTheme.typography.titleMedium)
-                            CheckNote("竖握手机，让屏幕与镜面平行。完整照到点阵后，保持不动直到屏幕恢复。")
+                            CheckNote("${mode.label} · ${mode.distance}")
+                            Text(mode.aim)
+                            CheckNote(
+                                when (mode) {
+                                    QuickMode.STANDARD -> "保持手机与镜面平行。照不全时，返回首页换小镜点阵。"
+                                    QuickMode.SMALL_MIRROR -> "先摆正，再平移对准。若已照全但点太小，在能对焦的范围内稍微靠近。"
+                                },
+                            )
                             CheckButton("重新快检", ::start)
                         }
                         CheckPage.Demo -> QuickDemo()
@@ -177,7 +191,7 @@ private fun CheckButton(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun Countdown(activity: MainActivity, advance: (CheckPage) -> Unit) {
+private fun Countdown(activity: MainActivity, mode: QuickMode, advance: (CheckPage) -> Unit) {
     var seconds by remember { mutableIntStateOf(4) }
     fun cancel() {
         advance(CheckPage.Retry("倒计时已中止。请回到应用后重新开始。"))
@@ -217,21 +231,25 @@ private fun Countdown(activity: MainActivity, advance: (CheckPage) -> Unit) {
         }
     }
     CheckHeading("把屏幕转向镜子")
+    Text("${mode.label} · ${mode.distance}", fontWeight = FontWeight.Bold)
     Text(seconds.toString(), style = MaterialTheme.typography.displayLarge, color = CheckColors.primary)
-    Text("让手机与镜面平行，握稳。点阵会亮起两次，等画面恢复再移动。")
+    Text(mode.aim)
+    Text("保持手机与镜面平行，握稳。点阵会亮起两次，等画面恢复再移动。")
     CheckNote("拍摄时点按屏幕或按返回键可取消。")
 }
 
 private suspend fun CaptureDisplay.measureReflection(
     activity: MainActivity,
     selection: CaptureSelection,
+    mode: QuickMode,
 ): QuickResult {
-    QuickTarget.forDisplay(display) // 先检查竖屏和遮挡，失败时不打开相机。
+    // 拍摄前核对竖屏和遮挡。四帧共用同一份布局，每次曝光前后仍校验实际窗口。
+    val grid = QuickTarget.forDisplay(display, mode)
     val frames = ArrayList<CapturePixels>(4)
     CameraDiagnosticCapture.capture(activity, selection.camera.cameraId, selection.stream, request) { next ->
         repeat(4) { index ->
             val id = "quick_$index"
-            val (_, captured) = expose(id, next) { it.showQuickTarget(display, id, index) }
+            val (_, captured) = expose(id, next) { it.showQuickTarget(display, grid, id, index) }
             val pixels = captured.data.pixels
             // 只有 REALTIME 与提交时使用同一时钟。图像与元数据已在 CameraDiagnosticCapture 配对。
             if (selection.camera.timestampSource == "REALTIME") {

@@ -65,6 +65,7 @@ import org.mirrorchecker.probe.DisplaySnapshot
 import org.mirrorchecker.probe.PatternKind
 import org.mirrorchecker.probe.PreviewMirroring
 import org.mirrorchecker.probe.ProbeReport
+import org.mirrorchecker.probe.QuickMode
 import org.mirrorchecker.probe.SensorSummary
 import org.mirrorchecker.probe.StreamPlanner
 import org.mirrorchecker.probe.TrialResult
@@ -115,6 +116,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AppRoot(activity: MainActivity) {
     var screen by rememberSaveable { mutableStateOf("home") }
+    // 离开快检或重建时只记住点阵选择，不恢复相机和读数。
+    var quickMode by rememberSaveable { mutableStateOf(QuickMode.STANDARD) }
     when (screen) {
         "report" -> ReportScreen(onExit = { screen = "probe" })
         "pattern" -> PatternScreen(activity, onExit = { screen = "probe" })
@@ -128,7 +131,9 @@ fun AppRoot(activity: MainActivity) {
             onOpenReport = { screen = "report" },
             onOpenCalibration = { screen = "calibration" },
         )
-        else -> QuickCheckScreen(activity, onTools = { screen = "probe" })
+        else -> QuickCheckScreen(
+            activity, quickMode, onModeChange = { quickMode = it }, onTools = { screen = "probe" },
+        )
     }
 }
 
