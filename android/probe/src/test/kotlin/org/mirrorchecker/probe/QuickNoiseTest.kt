@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mirrorchecker.probe.QuickResult.Direction
+import java.util.SplittableRandom
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
@@ -224,9 +225,10 @@ class QuickNoiseTest {
     }
 
     private fun checkSlantedGrain(
-        litBackground: Byte, jitter: Int = 2, spot: CapturePixels.(Double, Double) -> Unit,
+        litBackground: Byte, jitter: Int = 2,
+        nextInt: (Int, Int) -> Int = Random(59)::nextInt,
+        spot: CapturePixels.(Double, Double) -> Unit,
     ) {
-        val random = Random(59)
         verifyDarkGrid(litBackground, texture = { x, y ->
             val u = x % 16
             val v = (y + 8) % 16
@@ -237,7 +239,7 @@ class QuickNoiseTest {
                 phase in 8..11 -> 49 + phase - 8
                 else -> 34
             }
-            (value + random.nextInt(-jitter, jitter + 1)).toByte()
+            (value + nextInt(-jitter, jitter + 1)).toByte()
         }) { col, row -> spot(64.0 + col * 16, 200.0 + row * 16) }
     }
 
@@ -268,6 +270,31 @@ class QuickNoiseTest {
             disc(x + 0.5, y + 0.25, 1.5) { 28 }
             disc(x + 0.5, y + 0.25, 1.0) { 25 }
             disc(x + 0.5, y + 0.25, 0.6) { 24 }
+        }
+    }
+
+    @Test
+    fun `小斑中心落在两列之间时允许最高两列等亮`() {
+        // 两行帧差均为 2、8、8。左侧低于整斑门槛，中列并不比右列更亮。
+        checkSlantedGrain(30) { x, y ->
+            disc(x + 0.4, y + 0.5, 1.54) { 28 }
+            disc(x + 0.4, y + 0.5, 1.0) { 22 }
+        }
+    }
+
+    @Test
+    fun `斑内和斜纹背景都有颗粒时仍要检出渐变小斑`() {
+        // 分别固定底纹与斑内的颗粒，两次只改变渐变方向。
+        for (vertical in listOf(false, true)) {
+            val grain = SplittableRandom(811077)
+            checkSlantedGrain(32, nextInt = SplittableRandom(721177)::nextInt) { x, y ->
+                val cx = x + if (vertical) 0.5 else 0.25
+                val cy = y + if (vertical) 0.25 else 0.5
+                disc(cx, cy, 1.5) { 27 }
+                disc(cx, cy, 1.0) { 24 }
+                disc(cx, cy, 0.6) { 22 }
+                disc(cx, cy, 1.5) { (it + grain.nextInt(-2, 3)).toByte() }
+            }
         }
     }
 

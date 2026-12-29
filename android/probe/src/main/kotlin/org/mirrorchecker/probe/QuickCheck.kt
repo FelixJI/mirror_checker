@@ -693,40 +693,25 @@ object QuickCheck {
                 if (x == 0 || y == 0 || x + 1 >= width || y + 1 >= height) return false
                 val i = y * width + x
                 fun bright(d: Int) = change(i + d) >= limit
-                // 十字指向两个垂直方向。各轴中心都不能比边缘暗，至少一端要变暗。
-                fun fallsAlong(step: Int): Boolean {
-                    val center = change(i)
-                    val a = change(i - step)
-                    val b = change(i + step)
-                    return center >= maxOf(a, b) && center > minOf(a, b)
-                }
-                // 两排或两列平行时，先核对相应位置的起伏接近，避免两条无关亮纹拼成斑。
-                // 对应像素相差不超过两级，取均值后中心比每端至少亮一级，比两端平均亮两级。
-                fun ridge(offset: Int, step: Int): Boolean {
-                    val center = change(i + offset)
-                    val a = change(i + offset - step)
-                    val b = change(i + offset + step)
-                    val other = change(i)
-                    val left = change(i - step)
-                    val right = change(i + step)
-                    if (abs(center - other) > 2 || abs(a - left) > 2 || abs(b - right) > 2) return false
-                    val middleSum = center + other
-                    val firstSum = a + left
-                    val lastSum = b + right
-                    return middleSum >= maxOf(firstSum, lastSum) + 2 &&
-                        2 * middleSum - firstSum - lastSum >= 8
-                }
                 if (!bright(1) || !bright(width)) return false
                 val left = bright(-1)
                 val top = bright(-width)
                 val corner = bright(width + 1)
-                val rows = left && corner && bright(width - 1) &&
-                    (!taper || ridge(width, 1))
-                val columns = top && corner && bright(1 - width) &&
-                    (!taper || ridge(1, width))
-                val cross = left && top && (corner || bright(1 - width) || bright(width - 1) || bright(-width - 1)) &&
-                    (!taper || (fallsAlong(1) && fallsAlong(width)))
-                return ((rows || columns || cross) && peak(x, y, change(i), compact = true)) ||
+                val rows = left && corner && bright(width - 1)
+                val columns = top && corner && bright(1 - width)
+                val cross = left && top && (corner || bright(1 - width) || bright(width - 1) || bright(-width - 1))
+                if (!rows && !columns && !cross) return false
+
+                // 两行或两列可能同亮，颗粒也会挪动最高点。只凑出六点时，检查横、竖及两条
+                // 对角线有无穿过中心的连续六点亮纹。十字与矩形同时成立时，至少还有第七点
+                // 支持横向和纵向的扩展。边界处看不全这段亮纹，也保留候选交给 peak 复核。
+                val extendsAcross = cross && (rows || columns)
+                if (taper && !extendsAcross && x >= 3 && y >= 3 && x + 3 < width && y + 3 < height) {
+                    fun through(d: Int) = bright(-2 * d) && bright(-d) && bright(d) && bright(2 * d) &&
+                        (bright(-3 * d) || bright(3 * d))
+                    if (through(1) || through(width) || through(width - 1) || through(width + 1)) return false
+                }
+                return peak(x, y, change(i), compact = true) ||
                     (rows && peak(x, y + 1, change(i + width))) ||
                     (columns && peak(x + 1, y, change(i + 1)))
             }
@@ -822,8 +807,8 @@ object QuickCheck {
                     signedMiddle + maxOf(5, 2 * levels)
                 } else 256
                 // 渐变斑的最暗一列可能低于整斑门槛。仅在交错纹更明显时放宽边缘，
-                // 同时要求十字的两个方向或相邻两条剖面都有局部峰值，避免把亮纹当成一排圆点。
-                val taperLimit = if (noise > 2 * levels) signedMiddle + maxOf(5, levels) else 256
+                // 六点仍须高出带符号背景中值五级，另排除贯穿斑心的连续亮纹。
+                val taperLimit = if (noise > 2 * levels) signedMiddle + 5 else 256
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
                 val peakLevel = if (scaledCenter) middle + 7 else patchLimit
