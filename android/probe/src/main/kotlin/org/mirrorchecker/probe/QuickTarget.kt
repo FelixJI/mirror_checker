@@ -13,6 +13,10 @@ class QuickTarget private constructor(
 ) {
     val radiusPx = (0.14 * minOf(dx, dy)).roundToInt()
 
+    // 画布圆心在像素中心。奇数点距时，取整后的验证点比四行测量点的中心高半像素。
+    internal val centerXPx get() = x0 + dx + 0.5f
+    internal val centerYPx get() = y0 + 1.5f * dy + 0.5f
+
     fun forEachDot(centerOn: Boolean, draw: (Int, Int) -> Unit) {
         for (row in 0..3) for (col in 0..2) draw(x0 + col * dx, y0 + row * dy)
         forEachMarker(centerOn, draw)
@@ -79,6 +83,30 @@ class QuickTarget private constructor(
                 return CapturePixels(n, w, h, pixels)
             }
             return QuickCheck.analyze(frame(1), frame(2), frame(3), frame(4))
+        }
+    }
+}
+
+/** 仅用于试摆的画布坐标。顶部前摄的横向位置由用户指定，纵向估为距顶边 4% 屏高。 */
+class QuickAim private constructor(
+    val lensXPx: Float,
+    val lensYPx: Float,
+    val targetXPx: Float,
+    val targetYPx: Float,
+) {
+    val aimXPx = (lensXPx + targetXPx) / 2f
+    val aimYPx = (lensYPx + targetYPx) / 2f
+
+    companion object {
+        fun forDisplay(display: DisplaySnapshot, mode: QuickMode, lensXFraction: Float): QuickAim {
+            require(lensXFraction in 0f..1f) { "前摄横向位置须在屏宽的 0% 到 100% 之间。" }
+            val grid = QuickTarget.forDisplay(display, mode)
+            return QuickAim(
+                display.surfaceWidthPx * lensXFraction,
+                display.surfaceHeightPx * 0.04f,
+                grid.centerXPx,
+                grid.centerYPx,
+            )
         }
     }
 }
