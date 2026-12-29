@@ -158,4 +158,63 @@ class QuickNoiseTest {
             disc(64.0 + col * 16, 200.5 + row * 16, 1.5) { 23 }
         }
     }
+
+    @Test
+    fun `首张暗帧的竖带与交错底纹可读但其中另有一套小暗斑时要拒读`() {
+        verifyDarkGrid(texture = { x, y ->
+            val phase = x % 16
+            val dotted = x % 2 == 0 && y % 2 == 0 && phase != 8 && phase != 10
+            if (phase == 6 || phase == 7 || dotted) 22 else 34
+        }) { col, row ->
+            disc(64.0 + col * 16, 200.5 + row * 16, 1.5) { 23 }
+        }
+    }
+
+    @Test
+    fun `四帧独立颗粒中仍要识别首张暗帧里仅暗八级的小暗斑点阵`() {
+        verifySmallDots(seed = 3, noise = 5, litBackground = 37, x = 45.0, y = 85.5)
+    }
+
+    @Test
+    fun `亮屏背景被压暗时不能漏掉小暗斑也不能误拒单图`() {
+        verifySmallDots(seed = 423, noise = 4, litBackground = 32, x = 53.5, y = 94.0)
+    }
+
+    @Test
+    fun `小点阵的主图边缘不能再拼成一套重影`() {
+        val (dark1, lit1, dark2, lit2) = noisyFrames(seed = 3, noise = 5, litBackground = 37) { centerOn ->
+            grid(220, 20.0, 20.0, 2.8, 152, centerOn)
+        }
+        val result = QuickCheck.analyze(dark1, lit1, dark2, lit2)
+        assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.SIMILAR)
+    }
+
+    private fun noisyFrames(
+        seed: Int, noise: Int, litBackground: Int, drawGrid: CapturePixels.(Boolean) -> Unit,
+    ): List<CapturePixels> {
+        val random = Random(seed)
+        return List(4) { i ->
+            val lit = i % 2 == 1
+            val background = if (lit) litBackground else 34
+            val pixels = ByteArray(320 * 240) { (background + random.nextInt(-noise, noise + 1)).toByte() }
+            val image = CapturePixels(i + 1L, 320, 240, pixels)
+            if (lit) image.drawGrid(i == 3)
+            image
+        }
+    }
+
+    private fun verifySmallDots(seed: Int, noise: Int, litBackground: Int, x: Double, y: Double) {
+        val (dark1, lit1, dark2, lit2) = noisyFrames(seed, noise, litBackground) { centerOn ->
+            grid(220, 34.56, 32.0, 4.5, 152, centerOn)
+        }
+        fun read() = QuickCheck.analyze(dark1, lit1, dark2, lit2)
+        val single = read()
+        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
+
+        for (row in 0..3) for (col in 0..2) {
+            dark1.disc(x + col * 18, y + row * 20, 1.5) { (it - 8).toByte() }
+        }
+        val result = read()
+        assertTrue("颗粒中有重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
+    }
 }

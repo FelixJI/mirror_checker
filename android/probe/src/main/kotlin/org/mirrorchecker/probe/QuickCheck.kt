@@ -380,7 +380,7 @@ object QuickCheck {
         private val scores = regions.mask
         private val weakSpots = WeakSpots(width, height, scores)
         private val softCenters = ArrayList<Point>()
-        // 亮度与交叉差沿用 0..255，2×2 最小帧差取 -255..255，计数时平移到非负。
+        // 帧差和 2×2 最小帧差取 -255..255，计数时平移到非负。交叉差绝对值沿用 0..255。
         private val hist = IntArray(511)
 
         private fun quantile(rank: Int): Int {
@@ -445,13 +445,35 @@ object QuickCheck {
 
             fun signal(i: Int) = change(i).coerceAtLeast(0)
 
-            // 颗粒会把微弱的圆点切碎。中心及其 3×3 邻域的均值都升高时保留中心，
-            // 负差也要计入均值，避免把暗部的随机起伏截成亮斑。
-            fun raisedPatch(x: Int, y: Int, limit: Int): Boolean {
+            // 大圆点的边缘也会出现小亮心。排除已知点后再计数，超限标记保留到本轮结束。
+            val centerExclusion = grid.radius * 1.5
+            // 新增的均值窗口最远延伸两像素，不能让窗口里的主图边缘拼出第二套点阵。
+            // 除原有的圆心距离要求外，整个窗口还需避开 clearKnown 扣除的范围。
+            val patchExclusion = maxOf(centerExclusion, knownRadius(grid) + 2)
+            fun keepSoftCenter(x: Int, y: Int, exclusion: Double = centerExclusion) {
+                if (softCenters.size > MAX_EXTRA_SPOTS) return
+                val p = Point(x.toDouble(), y.toDouble())
+                if (known.none { (it - p).length < exclusion } &&
+                    softCenters.none { (it - p).length < 3.0 }
+                ) softCenters.add(p)
+            }
+
+            // 颗粒会把微弱的圆点切碎。用 3×3 均值补查，负差也要计入，避免把暗部起伏截成亮斑。
+            fun raisedPatch(x: Int, y: Int, limit: Int, between: Boolean): Boolean {
                 if (x == 0 || y == 0 || x + 1 == width || y + 1 == height) return false
-                var total = 0
-                for (dy in -1..1) for (dx in -1..1) total += change((y + dy) * width + x + dx)
-                return total >= 9 * limit
+                val i = width * y + x
+                val row = change(i - 1) + change(i) + change(i + 1)
+                val edges = change(i - width) + change(i + width)
+                val right = change(i - width + 1)
+                val bottom = change(i + width - 1)
+                val common = row + edges + change(i + width + 1)
+                if (common + right + bottom + change(i - width - 1) >= 9 * limit) return true
+                if (!between) return false
+                // 圆心也可能落在两行或两列之间。沿长轴按 1、3、3、1 个像素取样，
+                // 与上面的窗口共用六个值。样本少一个，均值门槛多留一级。
+                val halfPixelLimit = 8 * (limit + 1)
+                if (y + 2 < height && common + bottom + change(i + 2 * width) >= halfPixelLimit) return true
+                return x + 2 < width && common + right + change(i + 2) >= halfPixelLimit
             }
 
             // 用每个 2×2 中最小的帧差衡量四个像素一起变亮的程度。负值也计入，
@@ -563,11 +585,7 @@ object QuickCheck {
                     if (x in x0 until x1 && y in y0 until y1 &&
                         softCenters.size <= MAX_EXTRA_SPOTS && raised(x, y, limit, rim)
                     ) {
-                        val p = Point(x.toDouble(), y.toDouble())
-                        // 大圆点的边缘也会出现小亮心。先排除已知点，再占用副图候选名额。
-                        if (known.none { (it - p).length < grid.radius * 1.5 } &&
-                            softCenters.none { (it - p).length < 3.0 }
-                        ) softCenters.add(p)
+                        keepSoftCenter(x, y)
                     }
                     return
                 }
@@ -592,7 +610,7 @@ object QuickCheck {
                 // 沿原方向看到最后一个有效像素。近处已有足够背景时，
                 // 不要求远处的备用样点也在画面内，画外也不算暗色。
                 fun falls(stride: Int, distance: Int, available: Int) =
-                    signal(i + stride * minOf(distance, available)) <= limit
+                    change(i + stride * minOf(distance, available)) <= limit
 
                 fun drop(d: Int, step: Int, back: Int, ahead: Int): Boolean {
                     val a = falls(-d, step, back)
@@ -622,27 +640,33 @@ object QuickCheck {
                 val y0 = ty * height / ny
                 val y1 = (ty + 1) * height / ny
                 hist.fill(0)
+                var zeros = 0
                 for (y in y0 until y1) for (x in x0 until x1) {
                     val i = y * width + x
-                    val value = signal(i)
-                    hist[value]++
-                    scores[i] = value.toByte()
+                    val signed = change(i)
+                    hist[signed + 255]++
+                    if (signed <= 0) zeros++
+                    scores[i] = signed.coerceAtLeast(0).toByte()
                 }
                 val n = (x1 - x0) * (y1 - y0)
                 // 取局部第 70 百分位为背景，按其两侧各 15 个百分点中较小的亮度差估计噪声。
                 // 若一侧跨过明暗纹的分界，不把整条明暗落差当成噪声。
-                val level = quantile(n * 7 / 10)
-                val spread = minOf(quantile(n * 17 / 20) - level, level - quantile(n * 11 / 20))
-                val bright = quantile(n * 19 / 20)
-                val middle = quantile(n / 2)
-                val flat = hist[middle] > n * 3 / 5
+                fun positive(rank: Int) = (quantile(rank) - 255).coerceAtLeast(0)
+                val level = positive(n * 7 / 10)
+                val spread = minOf(positive(n * 17 / 20) - level, level - positive(n * 11 / 20))
+                val bright = positive(n * 19 / 20)
+                val signedMiddle = quantile(n / 2) - 255
+                val middle = signedMiddle.coerceAtLeast(0)
+                val flat = (if (middle == 0) zeros else hist[middle + 255]) > n * 3 / 5
+                val darkSpread = signedMiddle - (quantile(n / 20) - 255)
                 // 负帧差截为零、分位数取到同一级时，spread 可能为零。
                 // 非平坦背景和亮端达到成斑门槛的帧差仍需从原像素估计噪声。
                 val checkNoise = spread != 0 || !flat || (before != null && bright >= 4)
                 val noise = if (checkNoise) noiseLevel(frame, before, x0, y0, x1, y1) else 0
-                // 逐像素的独立颗粒在相减后更明显。门槛取到帧差的第 95 百分位之上，
-                // 以交叉差中值的 1.5 倍封顶，避免把整条亮纹的落差当成噪声。
-                val independent = if (before == null) 0 else minOf(bright + 1, middle + 3 * noise / 2)
+                // 独立颗粒在相减后更明显。若交错纹抬高了交叉差，取中值到暗端的跨度封顶。
+                // 两者都用未截断的帧差，亮屏使相机自动压暗时也能估计背景起伏。
+                val jitter = minOf(noise, darkSpread)
+                val independent = if (before == null) 0 else minOf(bright + 1, middle + 3 * jitter / 2)
                 // 缩放后相邻像素常常一起变化。近邻差接近零时跨过 3×3 亮心再估计一次。
                 // 成片颗粒更容易连成斑，采用较高的单点门槛，但不超过亮端加四级。
                 val coarse = if (!flat && noise <= 1) noiseLevel(frame, before, x0, y0, x1, y1, stride = 3) else 0
@@ -651,9 +675,16 @@ object QuickCheck {
                 // 与亮纹相连时另找亮心，仍须满足八个方向的亮度变化。
                 val floor = maxOf(grain, middle + if (flat) 5 else maxOf(5, 6 * minOf(spread, noise)))
                 val checkPatch = coarse > 0 || (before != null && noise >= 4)
-                val patchLimit = middle + maxOf(5, noise)
+                // 独立颗粒把门槛推过背景亮端时，弱小点可能凑不齐六个相邻的亮像素。
+                // 在大分块用原始均值补查亮心，仍需向外变暗且沿两个方向重复排列。
+                val patchCenter = before != null && side == LARGE_TILE && noise >= 4 && independent > bright
+                val patchLimit = (if (patchCenter) signedMiddle else middle) + maxOf(5, noise)
                 val blockLimit = if (before != null && bright >= 4) {
-                    blockThreshold(x0, y0, x1, y1, correlated = coarse > 0)
+                    val limit = blockThreshold(x0, y0, x1, y1, correlated = coarse > 0)
+                    // 连续亮条也能填满 2×2。暗端平稳或交叉差较大时，限制亮条对门槛的影响。
+                    // 暗端跨度取两倍，至少留七级，且亮块内每个像素的帧差至少为四。
+                    val ceiling = signedMiddle + maxOf(7, 2 * darkSpread)
+                    if (noise >= darkSpread) minOf(limit, maxOf(4, ceiling)) else limit
                 } else 256
                 // 被普通门槛过滤的亮心须高出背景中值至少八级，同时超过较亮的背景纹理。
                 val coreLimit = maxOf(middle + 8, level + 2)
@@ -661,9 +692,12 @@ object QuickCheck {
                 for (y in y0 until y1) for (x in x0 until x1) {
                     val i = y * width + x
                     val value = scores[i].toInt() and 255
-                    if (value < threshold) {
-                        val supported = checkPatch && value >= middle + 3 && raisedPatch(x, y, patchLimit)
-                        if (!supported) scores[i] = 0
+                    val checkCenter = value >= middle + 3
+                    val supported = checkPatch && (patchCenter || (value < threshold && checkCenter)) &&
+                        raisedPatch(x, y, patchLimit, between = patchCenter)
+                    if (value < threshold && !(checkCenter && supported)) scores[i] = 0
+                    if (patchCenter && supported && peak(x, y, maxOf(value, patchLimit))) {
+                        keepSoftCenter(x, y, patchExclusion)
                     }
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
                     if (value in coreLimit..threshold) checkCore = true
@@ -686,11 +720,13 @@ object QuickCheck {
             return hasBlocks
         }
 
+        private fun knownRadius(grid: Grid, scale: Int = 1) = grid.radius / scale + 1.5
+
         private fun clearKnown(grid: Grid, known: List<Point>, scale: Int = 1) {
             // 已知圆心按缩小后的像素中心换算。原图上还需从亮心掩膜里扣掉这些点。
             val w = (width + scale - 1) / scale
             val h = (height + scale - 1) / scale
-            val r = grid.radius / scale + 1.5
+            val r = knownRadius(grid, scale)
             for (spot in known) {
                 val cx = (spot.x + 0.5) / scale - 0.5
                 val cy = (spot.y + 0.5) / scale - 0.5
