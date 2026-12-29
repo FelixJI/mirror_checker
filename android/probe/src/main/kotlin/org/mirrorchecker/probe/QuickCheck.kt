@@ -689,7 +689,8 @@ object QuickCheck {
 
             // 圆心落在像素间时，亮斑可能只剩两排各三个像素或十字加一个角。
             // 允许边缘渐暗，仍须有六个相邻像素成片发亮，且从斑心向四周能看到回落。
-            fun compactPatch(x: Int, y: Int, limit: Int, taper: Boolean = false): Boolean {
+            fun compactPatch(x: Int, y: Int, limit: Int, edgeDrop: Int = 0): Boolean {
+                val taper = edgeDrop > 0
                 if (x == 0 || y == 0 || x + 1 >= width || y + 1 >= height) return false
                 val i = y * width + x
                 fun bright(d: Int) = change(i + d) >= limit
@@ -702,14 +703,32 @@ object QuickCheck {
                 val cross = left && top && (corner || bright(1 - width) || bright(width - 1) || bright(-width - 1))
                 if (!rows && !columns && !cross) return false
 
-                // 两行或两列可能同亮，颗粒也会挪动最高点。只凑出六点时，检查横、竖及两条
-                // 对角线有无穿过中心的连续六点亮纹。十字与矩形同时成立时，至少还有第七点
-                // 支持横向和纵向的扩展。边界处看不全这段亮纹，也保留候选交给 peak 复核。
+                // 两个中心都落在同一条亮纹上时，沿纹可能一直看不到回落。按两排的均值
+                // 比较中间与两端（用和免去舍入）。至少一端要比中心暗，差值严格超过
+                // 底纹起伏且大于四级。紧邻矩形的四边也都要各有一处同样的回落。
+                if (taper && x >= 2 && y >= 2 && x + 2 < width && y + 2 < height) {
+                    fun fades(d: Int, next: Int): Boolean {
+                        val center = change(i) + change(i + next)
+                        val edgeLimit = center - 2 * edgeDrop
+                        fun dim(j: Int) = 2 * change(i + j) < edgeLimit
+                        fun edge(j: Int) = change(i + j) + change(i + j + next) < edgeLimit
+                        fun outside(j: Int) = dim(j) || dim(j + next)
+                        return (edge(d) || edge(-d)) && outside(2 * d) && outside(-2 * d) &&
+                            (dim(-next) || dim(-next + d) || dim(-next - d)) &&
+                            (dim(2 * next) || dim(2 * next + d) || dim(2 * next - d))
+                    }
+                    if ((rows && fades(1, width)) || (columns && fades(width, 1))) return true
+                }
+
+                // 只凑出六点时排除贯穿亮纹。矩形的两个中心都要沿同一方向连续亮六点，
+                // 仅一排接上底纹仍交给 peak 复核。十字与矩形同时成立则至少有第七点支持。
                 val extendsAcross = cross && (rows || columns)
-                if (taper && !extendsAcross && x >= 3 && y >= 3 && x + 3 < width && y + 3 < height) {
-                    fun through(d: Int) = bright(-2 * d) && bright(-d) && bright(d) && bright(2 * d) &&
-                        (bright(-3 * d) || bright(3 * d))
-                    if (through(1) || through(width) || through(width - 1) || through(width + 1)) return false
+                if (taper && !extendsAcross && x >= 3 && y >= 3 && x + 4 < width && y + 4 < height) {
+                    fun through(offset: Int, d: Int) =
+                        bright(offset - 2 * d) && bright(offset - d) && bright(offset + d) && bright(offset + 2 * d) &&
+                            (bright(offset - 3 * d) || bright(offset + 3 * d))
+                    fun stripe(d: Int) = through(0, d) && (!rows || through(width, d)) && (!columns || through(1, d))
+                    if (stripe(1) || stripe(width) || stripe(width - 1) || stripe(width + 1)) return false
                 }
                 return peak(x, y, change(i), compact = true) ||
                     (rows && peak(x, y + 1, change(i + width))) ||
@@ -764,8 +783,9 @@ object QuickCheck {
                 val flat = (if (middle == 0) zeros else hist[middle + 255]) > n * 3 / 5
                 // 明、暗条纹并存时，两端的分位数都可能落到条纹里。取至少约三分之一
                 // 像素所在的最窄区间，估计背景或条纹自身的波动。留一倍余量。
+                val signedDark = if (before == null) signedMiddle else quantile(n / 20) - 255
                 val darkSpread = if (before == null) 0 else minOf(
-                    signedMiddle - (quantile(n / 20) - 255),
+                    signedMiddle - signedDark,
                     2 * denseWidth(maxOf(1, n / 3)),
                 )
                 val largeDifference = before != null && side == LARGE_TILE
@@ -806,9 +826,12 @@ object QuickCheck {
                 val compactLimit = if (noise > 2 * compactSpan) {
                     signedMiddle + maxOf(5, 2 * levels)
                 } else 256
-                // 渐变斑的最暗一列可能低于整斑门槛。仅在交错纹更明显时放宽边缘，
-                // 六点仍须高出带符号背景中值五级，另排除贯穿斑心的连续亮纹。
-                val taperLimit = if (noise > 2 * levels) signedMiddle + 5 else 256
+                // 渐变斑的最暗一列可能低于整斑门槛。交叉差刚超过两倍底色跨度时，
+                // 另需明暗两端（第 5 至 95 百分位）跨度大于交叉差的三倍，避免把
+                // 独立颗粒当成交错纹。六点仍须高出带符号背景中值五级。
+                val textured = noise > 2 * levels ||
+                    (noise > 2 * compactSpan && signedBright - signedDark > 3 * noise)
+                val taperLimit = if (textured) signedMiddle + 5 else 256
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
                 val peakLevel = if (scaledCenter) middle + 7 else patchLimit
@@ -849,7 +872,7 @@ object QuickCheck {
                     if (largeDifference && noise >= 4 && signed >= solidLimit &&
                         (solidPatch(x, y, solidLimit) ||
                             (signed >= compactLimit && compactPatch(x, y, compactLimit)) ||
-                            (signed >= taperLimit && compactPatch(x, y, taperLimit, taper = true)))
+                            (signed >= taperLimit && compactPatch(x, y, taperLimit, edgeDrop = maxOf(4, compactSpan))))
                     ) {
                         keepSoftCenter(x, y)
                     }

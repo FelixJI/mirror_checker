@@ -298,6 +298,55 @@ class QuickNoiseTest {
         }
     }
 
+    private fun checkShiftedSpot(litBackground: Byte, dx: Int, dy: Int) {
+        for (plateau in listOf(false, true)) {
+            checkSlantedGrain(litBackground, nextInt = SplittableRandom(721177)::nextInt) { x, y ->
+                val cx = x + dx + if (plateau) 0.4 else 0.25
+                val cy = y + dy + 0.5
+                if (plateau) {
+                    disc(cx, cy, 1.54) { 28 }
+                    disc(cx, cy, 1.0) { 22 }
+                } else {
+                    disc(cx, cy, 1.5) { 27 }
+                    disc(cx, cy, 1.0) { 24 }
+                    disc(cx, cy, 0.6) { 22 }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `斑心第一排与底纹相连时仍要核对第二排`() {
+        // 斑内每排帧差为 6、11、9 或 5、11、11。首排连成亮线，次排两边明显变暗。
+        checkShiftedSpot(33, 0, 9)
+    }
+
+    @Test
+    fun `双行斜纹穿过两个斑心时保留两排都有的渐暗边缘`() {
+        checkShiftedSpot(30, 3, 3)
+    }
+
+    @Test
+    fun `深浅竖条之间的两列渐变也能揭示第二套点阵`() {
+        val grain = SplittableRandom(721173)
+        verifyDarkGrid(33, texture = { x, y ->
+            val u = x % 16
+            val value = when {
+                u in 6..7 || (x % 2 == 0 && y % 2 == 0 && u != 8 && u != 10) -> 22
+                u in 2..5 -> 45 + 2 * (u - 2)
+                u in 8..11 -> 56 + 2 * (u - 8)
+                else -> 34
+            }
+            (value + grain.nextInt(-2, 3)).toByte()
+        }) { col, row ->
+            val x = 66.5 + 16 * col
+            val y = 205.25 + 16 * row
+            disc(x, y, 1.5) { 27 }
+            disc(x, y, 1.0) { 24 }
+            disc(x, y, 0.6) { 22 }
+        }
+    }
+
     @Test
     fun `亮屏压暗的全高清单图不能把独立颗粒当成重影`() {
         val result = analyze(1920, 1080, 1.0, litBackground = 28)
