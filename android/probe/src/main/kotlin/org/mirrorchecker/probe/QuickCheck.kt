@@ -689,7 +689,9 @@ object QuickCheck {
 
             // 圆心落在像素间时，亮斑可能只剩两排各三个像素或十字加一个角。
             // 允许边缘渐暗，仍须有六个相邻像素成片发亮，且从斑心向四周能看到回落。
-            fun compactPatch(x: Int, y: Int, limit: Int, edgeDrop: Int = 0): Boolean {
+            fun compactPatch(
+                x: Int, y: Int, limit: Int, edgeDrop: Int = 0, surroundDrop: Int = 0,
+            ): Boolean {
                 val taper = edgeDrop > 0
                 if (x == 0 || y == 0 || x + 1 >= width || y + 1 >= height) return false
                 val i = y * width + x
@@ -720,15 +722,35 @@ object QuickCheck {
                     if ((rows && fades(1, width)) || (columns && fades(width, 1))) return true
                 }
 
-                // 只凑出六点时排除贯穿亮纹。矩形的两个中心都要沿同一方向连续亮六点，
-                // 仅一排接上底纹仍交给 peak 复核。十字与矩形同时成立则至少有第七点支持。
+                // 亮纹沿同一方向贯穿矩形的两个中心时也能拼出六个亮点。
+                // 渐暗斑若有第七点支持（十字同时成立）可交给 peak 复核。
+                // 仅靠局部反差补查的矩形须能排除贯穿亮纹，画面边缘没有足够余量。
                 val extendsAcross = cross && (rows || columns)
-                if (taper && !extendsAcross && x >= 3 && y >= 3 && x + 4 < width && y + 4 < height) {
+                val surrounded = surroundDrop > 0
+                val canCheckStripe = x >= 3 && y >= 3 && x + 4 < width && y + 4 < height
+                if (surrounded && (!canCheckStripe || (!rows && !columns))) return false
+                if (canCheckStripe && (surrounded || (taper && !extendsAcross))) {
                     fun through(offset: Int, d: Int) =
                         bright(offset - 2 * d) && bright(offset - d) && bright(offset + d) && bright(offset + 2 * d) &&
                             (bright(offset - 3 * d) || bright(offset + 3 * d))
                     fun stripe(d: Int) = through(0, d) && (!rows || through(width, d)) && (!columns || through(1, d))
                     if (stripe(1) || stripe(width) || stripe(width - 1) || stripe(width + 1)) return false
+                }
+
+                // 亮帧整体明暗变化时，亮端和均值门槛的相对位置可能改变。
+                // 直接按带符号的帧差检查高出背景的六点，外侧落差须严格超过局部噪声。
+                if (surrounded) {
+                    fun enclosed(d: Int, next: Int): Boolean {
+                        // 一排可能恰与亮纹相连，另一排的两端和外侧仍须明显变暗。
+                        fun exposed(offset: Int, outward: Int): Boolean {
+                            val j = i + offset
+                            val edge = minOf(change(j), change(j + d), change(j - d)) - surroundDrop
+                            return change(j + outward) < edge &&
+                                change(j + 2 * d) < edge && change(j - 2 * d) < edge
+                        }
+                        return exposed(0, -next) || exposed(next, next)
+                    }
+                    return (rows && enclosed(1, width)) || (columns && enclosed(width, 1))
                 }
                 return peak(x, y, change(i), compact = true) ||
                     (rows && peak(x, y + 1, change(i + width))) ||
@@ -875,6 +897,7 @@ object QuickCheck {
                     }
                     if (largeDifference && noise >= 4 && signed >= solidLimit &&
                         (solidPatch(x, y, solidLimit) ||
+                            compactPatch(x, y, solidLimit, surroundDrop = noise) ||
                             (signed >= compactLimit && compactPatch(x, y, compactLimit)) ||
                             (signed >= taperLimit && compactPatch(x, y, taperLimit, edgeDrop = maxOf(4, compactSpan))))
                     ) {

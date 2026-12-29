@@ -380,6 +380,68 @@ class QuickNoiseTest {
         for (shade in listOf(43, 42)) checkVerticalBands(67.5, shade, plateau = true)
     }
 
+    private fun checkPlaidBands(
+        litBackground: Byte, vertical: Boolean = true, farShade: Int = 56, noise: Int = 1, ripple: Int = 2,
+        drawDot: CapturePixels.(Int, Int) -> Unit,
+    ) {
+        val grain = SplittableRandom(if (vertical) 721173 else 721174)
+        verifyDarkGrid(litBackground, texture = { x, y ->
+            val stripe = bandLevel(x, y, vertical, nearShade = 45, farShade = farShade)
+            val square = if ((x / 2 + y / 2) % 2 == 0) ripple else -ripple
+            (stripe + square + grain.nextInt(-noise, noise + 1)).toByte()
+        }, drawDot = drawDot)
+    }
+
+    private fun checkPlaidSpot(litBackground: Byte, plateau: Boolean, weak: Boolean = false) {
+        checkPlaidBands(litBackground) { col, row ->
+            val x = 67.5 + 16 * col
+            val y = 205.0 + 16 * row + if (plateau) 0.4 else 0.25
+            // 两列三行。较弱的两种斑形沿用竖纹对照，中心相对暗底分别降低 12 或 14 级。
+            if (weak) {
+                gradientSpot(x, y, plateau)
+            } else if (plateau) {
+                disc(x, y, 1.54) { 27 }
+                disc(x, y, 1.0) { 20 }
+            } else {
+                disc(x, y, 1.5) { 26 }
+                disc(x, y, 1.0) { 22 }
+                disc(x, y, 0.6) { 20 }
+            }
+        }
+    }
+
+    @Test
+    fun `竖纹叠加方格时亮帧整体变亮不能吞掉完整渐变副图`() {
+        for (level in listOf<Byte>(33, 37)) checkPlaidSpot(level, plateau = false)
+    }
+
+    @Test
+    fun `亮帧背景跨过暗底后方格内的两列平顶斑仍需重拍`() {
+        for (level in listOf<Byte>(33, 37)) checkPlaidSpot(level, plateau = true)
+    }
+
+    @Test
+    fun `隔点仍有方格起伏时保留较弱的副图`() {
+        for (level in listOf<Byte>(33, 37)) {
+            for (plateau in listOf(false, true)) checkPlaidSpot(level, plateau, weak = true)
+        }
+    }
+
+    @Test
+    fun `较强的方格起伏本身不应误报成重影`() {
+        checkPlaidBands(33, farShade = 42, noise = 2, ripple = 3) { col, row ->
+            gradientSpot(67.5 + 16 * col, 205.4 + 16 * row, plateau = true)
+        }
+    }
+
+    @Test
+    fun `斑点有一排贴在横向亮带上时仍能识别另一排`() {
+        checkPlaidBands(37, vertical = false) { col, row ->
+            // 亮带从第 206 行开始。小斑的第 205 行在两端和外侧都有明显回落。
+            gradientSpot(69.4 + 16 * col, 205.5 + 16 * row, plateau = true)
+        }
+    }
+
     @Test
     fun `横纹与小斑内都有颗粒时保留渐暗的一列`() {
         // 斑内每行比暗底低 5、10、10 级，再分别叠加 ±2 级颗粒。
