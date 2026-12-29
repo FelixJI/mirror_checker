@@ -12,9 +12,11 @@ internal class WeakSpots(
     private val scores: ByteArray,
     private val scale: Int = 1,
 ) {
-    // 尖亮心和整片抬升的光斑分别拟合，避免两类噪点凑出一套点阵。
+    // 尖亮心、相邻亮点和整片抬升的光斑分别拟合，避免混合噪点凑出一套点阵。
     private val sharp = if (scale == 1) SmallGrid(width, height, scores) else null
+    private val pairs = SmallGrid(width, height, scores)
     private val broad = SmallGrid(width, height, scores)
+    private val grids = listOfNotNull(sharp, pairs, broad)
 
     // SmallGrid 的一步为 12–28 像素。原图、二分之一、四分之一和八分之一可覆盖快检点距范围。
     private val smaller: WeakSpots? = if (scale < 8 && minOf(width, height) >= 64) {
@@ -23,19 +25,16 @@ internal class WeakSpots(
     private val reduced = smaller?.let { ByteArray(it.width * it.height) }
 
     fun detect(frame: ByteArray, clearKnown: (Int) -> Unit): Boolean {
-        sharp?.reset()
-        broad.reset()
+        for (grid in grids) grid.reset()
         val size = width * height
         // 先扣除主图再计数。主图在较小的画面里可能单独占满候选上限。
         scores.fill(1, 0, size)
         clearKnown(scale)
         scan(frame)
-        scores.fill(0, 0, size)
-        if (sharp != null) {
-            if (sharp.matches()) return true
+        for (grid in grids) {
             scores.fill(0, 0, size)
+            if (grid.matches()) return true
         }
-        if (broad.matches()) return true
         if (smaller == null || reduced == null) return false
         // 每个像素取相邻 2×2 的均值。奇数尺寸只重复末行或末列，不丢边缘。
         for (y in 0 until smaller.height) {
@@ -123,6 +122,34 @@ internal class WeakSpots(
         return best
     }
 
+    // 圆点外缘有阴影时，亮心两像素也能参与成组复核。用背景颗粒的强度调节门槛。
+    // 在 15×15 外圈抽取至多 16 个 3×3 小块，比较上边和下边的水平亮度差。
+    // 横竖条纹和交错底纹在这两行的差值相等，随机颗粒则会拉大差异。
+    private fun aboveNoise(frame: ByteArray, px: Int, py: Int, contrast: Int): Boolean {
+        fun value(i: Int) = frame[i].toInt() and 255
+        var checks = 0
+        var total = 0
+        // 对比至少是上述差异均值的 1.5 倍。差异均值超过六级就不用这一类证据。
+        val budget = minOf(18, 2 * contrast)
+        for (dy in -6..6 step 3) {
+            val y = py + dy
+            if (y !in 1 until height - 1) continue
+            for (dx in -6..6 step 3) {
+                if (abs(dx) != 6 && abs(dy) != 6) continue
+                val x = px + dx
+                if (x !in 1 until width - 1) continue
+                val i = y * width + x
+                val top = value(i - width + 1) - value(i - width - 1)
+                val bottom = value(i + width + 1) - value(i + width - 1)
+                checks++
+                // 验证点可能碰到其中一两个小块，单块最多计入噪声上限的两倍。
+                total += minOf(12, abs(top - bottom))
+                if (3 * total > 16 * budget) return false
+            }
+        }
+        return checks >= 4 && 3 * total <= checks * budget
+    }
+
     // 分块中值可能被远处的亮带抬高。小圆点只与自身周围 15×15 去掉 7×7 的背景比较。
     // 两个窗口各保留一行横向前缀和，换行时加进底行、减去顶行。画角只计算画内面积。
     private fun scan(frame: ByteArray) {
@@ -133,48 +160,67 @@ internal class WeakSpots(
             return sum
         }
 
-        // 与沿八个方向平移三到六像素的 3×3 片区比较，排除延续的亮纹。
-        // 阶梯斜纹可能在不同侧延续。若两侧整片都明显不同，即使单个像素
-        // 恰好与一侧接近也保留。画面边缘只用看得见的一侧。
         fun inspectSpot(i: Int, surround: Int, count: Int) {
             val local = (surround + count - 1) / count
+            val contrast = signal(i) - local
             // 缩小后的像素已经取过均值，不能再把颗粒间的单点亮度差当作尖亮心。
-            val peak = if (sharp != null) roundPeak(i, frame, background = local) else 0
+            val peak = if (sharp != null && contrast >= 7) roundPeak(i, frame, background = local) else 0
             // 交错纹可能使一半外缘比部分亮心更亮。另查整片亮度，不依赖单像素的次序。
             val core = patchSum(i)
-            val raised = (core - 9 * 8) * count >= 9 * surround
-            if (!raised && peak == 0) return
+            val raised = contrast >= 7 && (core - 9 * 8) * count >= 9 * surround
+            // 至少两个相邻像素突出，取其中较暗者。缩小后，要求有更大的对比，
+            // 降低带噪亮纹在缩小图里被误认成一排圆点的概率。
+            val adjacent = maxOf(
+                maxOf(signal(i - 1), signal(i + 1)), maxOf(signal(i - width), signal(i + width)),
+            )
+            val paired = minOf(contrast, adjacent - local)
             val px = i % width
             val py = i / width
+            val pairMargin = if (scale == 1) 4 else 8
+            val distinctPair = paired >= pairMargin && aboveNoise(frame, px, py, paired)
+            if (!distinctPair && !raised && peak == 0) return
+
             fun visible(x: Int, y: Int) = x in 1 until width - 1 && y in 1 until height - 1
-            fun different(dx: Int, dy: Int): Boolean {
-                val left = visible(px - dx, py - dy)
-                val right = visible(px + dx, py + dy)
-                val d = dx + dy * width
-                var minus = 0
-                var plus = 0
-                var nearest = 0
-                for (v in -1..1) for (u in -1..1) {
-                    val j = i + v * width + u
-                    val a = signal(j)
-                    val b = if (left) abs(a - signal(j - d)) else 255
-                    val c = if (right) abs(a - signal(j + d)) else 255
-                    minus += b
-                    plus += c
-                    nearest += minOf(b, c)
-                    if (nearest > 18 || minOf(minus, plus) > 45) return true
+            // 与沿不同方向平移后的 3×3 片区比较，排除延续的亮纹。
+            // 阶梯斜纹可能在不同侧延续。若两侧整片都明显不同，即使单个像素
+            // 恰好与一侧接近也保留。画面边缘只用看得见的一侧。
+            fun isolated(pair: Boolean): Boolean {
+                // 只靠相邻两个像素作为亮心时，片区差异要更明显。
+                val nearestLimit = if (pair) 36 else 18
+                val sideLimit = if (pair) 54 else 45
+                fun continues(dx: Int, dy: Int): Boolean {
+                    val left = visible(px - dx, py - dy)
+                    val right = visible(px + dx, py + dy)
+                    val d = dx + dy * width
+                    var minus = 0
+                    var plus = 0
+                    var nearest = 0
+                    for (v in -1..1) for (u in -1..1) {
+                        val j = i + v * width + u
+                        val a = signal(j)
+                        val b = if (left) abs(a - signal(j - d)) else 255
+                        val c = if (right) abs(a - signal(j + d)) else 255
+                        minus += b
+                        plus += c
+                        nearest += minOf(b, c)
+                        if (nearest > nearestLimit || minOf(minus, plus) > sideLimit) return false
+                    }
+                    return true
                 }
-                return false
+                for (d in 3..6) {
+                    if (continues(d, 0) || continues(0, d) || continues(d, d) || continues(d, -d)) return false
+                }
+                for (d in 2..3) {
+                    if (continues(2 * d, d) || continues(2 * d, -d) ||
+                        continues(d, 2 * d) || continues(d, -2 * d)
+                    ) return false
+                }
+                // 缓斜纹可能隔好几列才上下错开一个像素。
+                if (pair && (continues(8, 1) || continues(8, -1) || continues(1, 8) || continues(1, -8))) return false
+                return true
             }
-            for (d in 3..6) {
-                if (!different(d, 0) || !different(0, d) || !different(d, d) || !different(d, -d)) return
-            }
-            // 也排除沿斜向每两格偏移一格的条纹。
-            for (d in 2..3) {
-                if (!different(2 * d, d) || !different(2 * d, -d) ||
-                    !different(d, 2 * d) || !different(d, -2 * d)
-                ) return
-            }
+            if (distinctPair && isolated(pair = true)) pairs.add(i)
+            if ((!raised && peak == 0) || !isolated(pair = false)) return
             // 颗粒噪声常把深色像素夹在高光中间。允许一个边角落在暗底纹上。
             var dim = 0
             for (dy in -1..1) for (dx in -1..1) {
@@ -233,8 +279,8 @@ internal class WeakSpots(
                 val end = minOf(x + 4, width)
                 val sum = outer[right] - outer[left] - (inner[end] - inner[start])
                 val count = rows * (right - left) - centerRows * (end - start)
-                if (count > 0 && (signal(i) - 7) * count >= sum) inspectSpot(i, sum, count)
-                if (sharp?.full == true || broad.full) return
+                if (count > 0 && (signal(i) - 4) * count >= sum) inspectSpot(i, sum, count)
+                if (sharp?.full == true || broad.full || pairs.full) return
             }
         }
     }

@@ -597,16 +597,15 @@ class QuickCheckTest {
         assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.WIDER)
     }
 
-    @Test
-    fun `另一套点阵不能因点距和方向不同而被忽略`() {
+    private inner class SecondReflection {
         // 两暗帧亮度 24。第二套在亮帧中升到 55，正好低于单点差分门槛。
-        val main = capture(grid(28.0, 26.0), radius = 3.0)
+        private val main = capture(grid(28.0, 26.0), radius = 3.0)
         val separate = Point(100.5, 200.5)
         fun evaluate(
             angle: Double, level: Int, includeSecond: Boolean, fixed: Boolean = false, center: Point = separate,
             scale: Int = 1, switchMarkers: Boolean = true, edgeDrop: Int = 0,
             edgeVariation: Int = 0, illumination: (Int, Int, Boolean) -> Int = { _, _, _ -> 0 },
-            background: (Int, Int) -> Int = { _, _ -> 20 },
+            secondBackground: ((Int, Int) -> Int)? = null, background: (Int, Int) -> Int = { _, _ -> 20 },
         ): QuickResult {
             val points = grid(14.0 * scale, 16.0 * scale, angle).map {
                 Point(it.x - 240 + center.x, it.y - 200 + center.y)
@@ -614,6 +613,7 @@ class QuickCheckTest {
             val secondary = capture(points, radius = 2.0 * scale)
             val core = if (edgeDrop == 0) secondary else capture(points, radius = scale.toDouble())
             fun frame(second: Boolean, lit: Boolean): CapturePixels {
+                val backdrop = if (second) secondBackground ?: background else background
                 val primary = if (second) main.marked else main.on
                 val marked = second && !fixed && switchMarkers
                 val other = if (marked) secondary.marked else secondary.on
@@ -629,7 +629,7 @@ class QuickCheckTest {
                             val falloff = if (inside) 0 else edgeDrop + if ((x + y) % 2 == 0) edgeVariation else 0
                             brightness - falloff + illumination(x, y, inside)
                         }
-                        lit -> background(i % primary.width, i / primary.width)
+                        lit -> backdrop(i % primary.width, i / primary.width)
                         else -> 24
                     }.toByte()
                 })
@@ -639,6 +639,10 @@ class QuickCheckTest {
                 frame(true, false).copy(timestampNs = 3), frame(true, true).copy(timestampNs = 4),
             )
         }
+    }
+
+    @Test
+    fun `另一套点阵不能因点距和方向不同而被忽略`() = with(SecondReflection()) {
         assertEquals(Direction.WIDER, (evaluate(0.0, 55, false) as QuickResult.Reading).direction)
         retry(evaluate(0.0, 55, true), "重影")
         retry(evaluate(37.0, 40, true), "重影")
@@ -798,6 +802,55 @@ class QuickCheckTest {
             if (x < 164 && (y < 168 || y >= 232) && y % 6 < 3) 40 else 20
         }
         checkStripes { _, y -> if ((y < 136 || y >= 264) && y % 8 < 4) 50 else 20 }
+    }
+
+    @Test
+    fun `重影外圈有深色像素时仍要核对圆心的位置`() = with(SecondReflection()) {
+        // 两个外缘像素处在阴影里，但 2×2 亮心仍很清楚。验证点固定或跟随主图时都需拒读。
+        fun bands(x: Int, y: Int) = if (x < 190) 23 + 4 * (y % 8 + (x + y) % 2) else 20
+        fun shaded(x: Int, y: Int) = when {
+            x < 64 -> 64
+            x < 160 -> bands(x, y + 2)
+            else -> 20
+        }
+        assertEquals(Direction.WIDER, (evaluate(0.0, 55, false, background = ::shaded) as QuickResult.Reading).direction)
+        for (switch in listOf(false, true)) {
+            retry(evaluate(
+                0.0, 55, true, switchMarkers = switch, edgeDrop = 6, edgeVariation = 20,
+                illumination = { x, y, _ -> if ((x + y) % 2 == 1) 3 else 0 }, background = ::shaded,
+            ), "重影")
+        }
+        retry(evaluate(
+            17.0, 55, true, center = Point(100.25, 200.5), edgeDrop = 6, edgeVariation = 24,
+            background = ::shaded,
+        ), "重影")
+        // 亮心低于最亮的条纹，或整套副图的点距放大四倍。
+        retry(evaluate(
+            17.0, 51, true, switchMarkers = false, edgeDrop = 6, edgeVariation = 20, background = ::shaded,
+        ), "重影")
+        retry(evaluate(
+            0.0, 55, true, center = Point(112.5, 200.5), scale = 4, edgeDrop = 6, edgeVariation = 24,
+            illumination = { x, y, _ -> if ((x + y) % 2 == 0) 3 else 0 }, background = ::bands,
+        ), "重影")
+
+        // 两次亮屏的颗粒不同，圆点和验证点都落在细条纹上。只改变副图的有无。
+        fun texture(seed: Long): (Int, Int) -> Int {
+            val random = java.util.Random(seed)
+            val grain = IntArray(96 * 400) { random.nextInt(9) - 4 }
+            return { x, y ->
+                when {
+                    x < 64 -> 64
+                    x < 160 -> 23 + 4 * ((x + 4) % 8) + 8 * ((x + y) % 2) + grain[96 * y + x - 64]
+                    else -> 20
+                }
+            }
+        }
+        fun noisy(double: Boolean) = evaluate(
+            0.0, 51, double, center = Point(100.25, 200.25), edgeDrop = 6, edgeVariation = 20,
+            background = texture(120836), secondBackground = texture(120838),
+        )
+        assertEquals(Direction.WIDER, (noisy(false) as QuickResult.Reading).direction)
+        retry(noisy(true), "重影")
     }
 
     @Test
