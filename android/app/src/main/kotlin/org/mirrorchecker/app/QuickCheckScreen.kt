@@ -54,7 +54,9 @@ private sealed interface CheckPage {
     data object Home : CheckPage
     data object Countdown : CheckPage
     data class Capture(val selection: CaptureSelection) : CheckPage
-    data class Result(val reading: QuickResult.Reading) : CheckPage
+    class Result(val reading: QuickResult.Reading) : CheckPage
+    class ChoosePlace(val result: Result) : CheckPage
+    class Comparison(val pending: Result? = null) : CheckPage
     data class Retry(val advice: String) : CheckPage
     data object Demo : CheckPage
 }
@@ -76,7 +78,9 @@ internal fun QuickCheckScreen(
     onModeChange: (QuickMode) -> Unit,
     onTools: () -> Unit,
 ) {
-    // 重建后不自动打开相机，不把帧、上次读数或示例恢复成新测量。
+    val comparison = activity.quickComparison
+    val round = comparison.round
+    // 只在本次界面保留未确认的测量和选择，重建后回到首页。
     var page by remember { mutableStateOf<CheckPage>(CheckPage.Home) }
     var prompt by remember { mutableStateOf<String?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -101,8 +105,13 @@ internal fun QuickCheckScreen(
     // 从点击开始到完成始终由同一个观察器守住交接窗口，包括 Surface 还未就绪的那一帧。
     DisposableEffect(activity) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE && (page == CheckPage.Countdown || page is CheckPage.Capture)) {
-                page = CheckPage.Retry("应用离开前台，本次快检已中止。请重新开始。")
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                when (page) {
+                    CheckPage.Countdown, is CheckPage.Capture ->
+                        page = CheckPage.Retry("应用离开前台，本次快检已中止。请重新开始。")
+                    is CheckPage.Result, is CheckPage.ChoosePlace, is CheckPage.Comparison -> home()
+                    else -> Unit
+                }
             }
         }
         activity.lifecycle.addObserver(observer)
@@ -125,7 +134,16 @@ internal fun QuickCheckScreen(
         return
     }
 
-    BackHandler(enabled = current != CheckPage.Home) { home() }
+    fun back() {
+        // 系统返回回调可跨重组保留，处理时读取实际页面，不捕获注册时的快照。
+        when (val shown = page) {
+            is CheckPage.ChoosePlace -> page = shown.result
+            is CheckPage.Comparison -> page = shown.pending ?: CheckPage.Home
+            is CheckPage.Capture, CheckPage.Home -> Unit
+            else -> home()
+        }
+    }
+    BackHandler(enabled = current != CheckPage.Home, onBack = ::back)
     MaterialTheme(colorScheme = CheckColors) {
         Box(
             Modifier.fillMaxSize().background(CheckColors.background).safeDrawingPadding(),
@@ -139,9 +157,13 @@ internal fun QuickCheckScreen(
                 ) {
                     when (current) {
                         CheckPage.Home -> {
-                            QuickGuide(mode, onModeChange, onTools)
+                            QuickGuide(mode, { if (page === current) onModeChange(it) }, onTools)
                             prompt?.let { Text(it, color = CheckColors.primary, fontWeight = FontWeight.Bold) }
                             CheckButton("开始快检", ::start)
+                            OutlinedButton(
+                                onClick = { page = CheckPage.Comparison() },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text("本轮对照 · ${round.entries(mode).size} 条") }
                             OutlinedButton(
                                 onClick = { page = CheckPage.Demo },
                                 modifier = Modifier.fillMaxWidth(),
@@ -155,8 +177,38 @@ internal fun QuickCheckScreen(
                         is CheckPage.Result -> {
                             CheckHeading("本次快检 · ${mode.label}")
                             ReadingPanel(current.reading)
-                            CheckNote("保持相同距离，在同一位置摆正手机再测一次。若方向不一致，先检查角度和手持晃动。")
+                            CheckNote("对照前先记下这次读数。复测时对准同一位置，保持角度和距离。")
                             CheckButton("再测一次", ::start)
+                            val full = round.isFull(mode)
+                            OutlinedButton(
+                                onClick = {
+                                    if (page === current) {
+                                        page = if (full) CheckPage.Comparison(current) else CheckPage.ChoosePlace(current)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(if (full) "本轮已满 · 管理记录" else "记录这次读数") }
+                        }
+                        is CheckPage.ChoosePlace -> {
+                            PlacePicker(mode, current.result.reading, onCancel = ::back) { place ->
+                                // 同一张结果页只消费一次。连点和已退出页面的回调不能重复添加。
+                                if (page !== current) return@PlacePicker
+                                val next = comparison.round.add(mode, place, current.result.reading)
+                                if (next == null) {
+                                    page = CheckPage.Comparison(current.result)
+                                } else {
+                                    comparison.round = next
+                                    page = CheckPage.Comparison()
+                                }
+                            }
+                        }
+                        is CheckPage.Comparison -> {
+                            ComparisonPanel(
+                                mode, round, pending = current.pending != null,
+                                onContinue = if (current.pending == null) ::start else ::back,
+                                onChange = { if (page === current && comparison.round === round) comparison.round = it },
+                            )
+                            TextButton(onClick = ::home, modifier = Modifier.fillMaxWidth()) { Text("返回首页") }
                         }
                         is CheckPage.Retry -> {
                             CheckHeading("这次没有读数")
@@ -184,7 +236,7 @@ internal fun QuickCheckScreen(
 }
 
 @Composable
-private fun CheckButton(label: String, onClick: () -> Unit) {
+internal fun CheckButton(label: String, onClick: () -> Unit) {
     Button(onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
         Text(label, style = MaterialTheme.typography.titleMedium)
     }
