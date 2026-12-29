@@ -196,13 +196,19 @@ internal fun QuickDemo() {
     }
 }
 
-@Composable
-internal fun ReadingPanel(reading: QuickResult.Reading, demo: Boolean = false) {
-    val title = when (reading.direction) {
+internal val QuickResult.Direction.label: String
+    get() = when (this) {
         QuickResult.Direction.WIDER -> "横向偏宽"
         QuickResult.Direction.NARROWER -> "横向偏窄"
         QuickResult.Direction.SIMILAR -> "间距相近"
     }
+
+internal val QuickResult.Reading.spacing: String
+    get() = "横向 ${oneDecimal(horizontalPx)} 像素   /   纵向 ${oneDecimal(verticalPx)} 像素"
+
+@Composable
+internal fun ReadingPanel(reading: QuickResult.Reading, demo: Boolean = false) {
+    val title = reading.direction.label
     val difference = abs(reading.relativeChange) * 100
     val change = when {
         difference < 0.05 -> "横纵点距基本相同"
@@ -210,13 +216,13 @@ internal fun ReadingPanel(reading: QuickResult.Reading, demo: Boolean = false) {
         else -> "横向点距比纵向小约 ${oneDecimal(difference)}%"
     }
     DotPanel(if (demo) "模拟 · $title" else "图案$title", change, (1.0 + reading.relativeChange).toFloat())
-    Text("横向 ${oneDecimal(reading.horizontalPx)} 像素   /   纵向 ${oneDecimal(reading.verticalPx)} 像素")
+    Text(reading.spacing)
     CheckNote("空心圈是等距参考，亮点按本次比例绘制。横纵同倍缩放时，间距也会相近。")
     Text("局部图案未经标定，不能换算成人体宽高变化，也不能证明整面镜子平整。")
     CheckNote("手机角度、镜头和屏幕像素比例都可能影响结果。")
 }
 
-private fun oneDecimal(value: Double) = String.format(Locale.ROOT, "%.1f", value)
+internal fun oneDecimal(value: Double) = String.format(Locale.ROOT, "%.1f", value)
 
 /** 空心圆标记等距位置，实点表示本次横纵间距之比；不放大偏差。 */
 @Composable

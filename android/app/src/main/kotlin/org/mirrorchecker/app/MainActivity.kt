@@ -14,6 +14,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -78,6 +79,7 @@ import java.time.Instant
  * 诊断模式不等待几何标定即可采样；绑定 preliminary 档案的采集仍为 diagnostic，不输出定量镜面结论（§5.1）。
  */
 class MainActivity : ComponentActivity() {
+    internal val quickComparison by viewModels<QuickComparisonModel>()
     internal val diagnosticSessions by lazy { DiagnosticSessionStore(File(filesDir, "diagnostic-sessions")) }
     internal val calibrationProfiles by lazy { CalibrationProfileStore(File(filesDir, "calibration-profiles")) }
 
@@ -116,7 +118,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun AppRoot(activity: MainActivity) {
     var screen by rememberSaveable { mutableStateOf("home") }
-    // 离开快检或重建时只记住点阵选择，不恢复相机和读数。
+    // 这里只恢复点阵选择。主动记下的数字由 ViewModel 暂存，不写入进程恢复数据。
     var quickMode by rememberSaveable { mutableStateOf(QuickMode.STANDARD) }
     when (screen) {
         "report" -> ReportScreen(onExit = { screen = "probe" })
