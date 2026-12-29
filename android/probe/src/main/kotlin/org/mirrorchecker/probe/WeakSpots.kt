@@ -125,12 +125,10 @@ internal class WeakSpots(
     // 圆点外缘有阴影时，亮心两像素也能参与成组复核。用背景颗粒的强度调节门槛。
     // 在 15×15 外圈抽取至多 16 个 3×3 小块，比较上边和下边的水平亮度差。
     // 横竖条纹和交错底纹在这两行的差值相等，随机颗粒则会拉大差异。
-    private fun aboveNoise(frame: ByteArray, px: Int, py: Int, contrast: Int): Boolean {
+    private fun aboveNoise(frame: ByteArray, px: Int, py: Int, budget: Int): Boolean {
         fun value(i: Int) = frame[i].toInt() and 255
         var checks = 0
         var total = 0
-        // 对比至少是上述差异均值的 1.5 倍。差异均值超过六级就不用这一类证据。
-        val budget = minOf(18, 2 * contrast)
         for (dy in -6..6 step 3) {
             val y = py + dy
             if (y !in 1 until height - 1) continue
@@ -148,6 +146,41 @@ internal class WeakSpots(
             }
         }
         return checks >= 4 && 3 * total <= checks * budget
+    }
+
+    private val slopes = IntArray(4 * 15)
+
+    // 规则底纹在相隔两行时可能恰好反相。沿窗口的边取样，看垂直于边的亮度差能否按
+    // 同一个周期重复。每条边取 15 个样本。画角只用可见的边，沿边移动取样段直到完全在画内。
+    private fun periodic(frame: ByteArray, px: Int, py: Int, budget: Int): Boolean {
+        if (width < 15 || height < 15) return false
+        fun sample(side: Int, start: Int, step: Int, across: Int) {
+            for (a in 0..14) {
+                val i = start + a * step
+                slopes[15 * side + a] = (frame[i + across].toInt() and 255) - (frame[i - across].toInt() and 255)
+            }
+        }
+        var sides = 0
+        val x0 = (px - 7).coerceIn(0, width - 15)
+        val y0 = (py - 7).coerceIn(0, height - 15)
+        if (px >= 7) sample(sides++, y0 * width + px - 6, width, 1)
+        if (px + 7 < width) sample(sides++, y0 * width + px + 6, width, 1)
+        if (py >= 7) sample(sides++, (py - 6) * width + x0, 1, width)
+        if (py + 7 < height) sample(sides++, (py + 6) * width + x0, 1, width)
+        // 每条边至少比较三处，沿用对比与噪声的相对门槛。
+        next@ for (length in 3..12) {
+            val limit = (15 - length) * sides * budget
+            var error = 0
+            for (side in 0 until sides) {
+                val start = 15 * side
+                for (i in start + length until start + 15) {
+                    error += minOf(12, abs(slopes[i] - slopes[i - length]))
+                    if (3 * error > limit) continue@next
+                }
+            }
+            return true
+        }
+        return false
     }
 
     // 分块中值可能被远处的亮带抬高。小圆点只与自身周围 15×15 去掉 7×7 的背景比较。
@@ -177,7 +210,10 @@ internal class WeakSpots(
             val px = i % width
             val py = i / width
             val pairMargin = if (scale == 1) 4 else 8
-            val distinctPair = paired >= pairMargin && aboveNoise(frame, px, py, paired)
+            // 对比至少是外围差异均值的 1.5 倍。差异均值超过六级就不用这一类证据。
+            val budget = minOf(18, 2 * paired)
+            val distinctPair = paired >= pairMargin &&
+                (aboveNoise(frame, px, py, budget) || periodic(frame, px, py, budget))
             if (!distinctPair && !raised && peak == 0) return
 
             fun visible(x: Int, y: Int) = x in 1 until width - 1 && y in 1 until height - 1

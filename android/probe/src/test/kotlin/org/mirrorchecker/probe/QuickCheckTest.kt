@@ -824,6 +824,27 @@ class QuickCheckTest {
             17.0, 55, true, center = Point(100.25, 200.5), edgeDrop = 6, edgeVariation = 24,
             background = ::shaded,
         ), "重影")
+        // 规则底纹在相隔两行时可能恰好反相。既要拒绝有暗边的副图，也要保留同底纹单图。
+        fun patterned(center: Point, background: (Int, Int) -> Int) {
+            val single = evaluate(0.0, 55, false, center = center, background = background) as QuickResult.Reading
+            assertEquals(Direction.WIDER, single.direction)
+            for (switch in listOf(false, true)) {
+                retry(evaluate(
+                    0.0, 55, true, center = center, switchMarkers = switch, edgeDrop = 6, edgeVariation = 20,
+                    illumination = { x, y, _ -> if ((x + y) % 2 == 1) 3 else 0 }, background = background,
+                ), "重影")
+            }
+        }
+        fun checker(x: Int, y: Int, value: Int) = if ((x / 2 + y / 2) % 2 == 0) value else -value
+        for (value in listOf(2, -3)) {
+            patterned(separate) { x, y -> shaded(x, y) + if (x in 64 until 160) checker(x, y, value) else 0 }
+        }
+        patterned(Point(100.25, 200.25)) { x, y ->
+            shaded(x, y) + if (x !in 64 until 160) 0 else if ((x + y) % 3 == 0) 3 else -3
+        }
+        // 副图完整入镜，左上圆心距左边和上边各两个像素。
+        patterned(Point(16.0, 26.0)) { x, y -> if (x < 160) bands(x, y) + checker(x, y, 2) else 20 }
+
         // 亮心低于最亮的条纹，或整套副图的点距放大四倍。
         retry(evaluate(
             17.0, 51, true, switchMarkers = false, edgeDrop = 6, edgeVariation = 20, background = ::shaded,
