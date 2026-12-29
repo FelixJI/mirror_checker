@@ -10,7 +10,7 @@ data class QuickEntry(
     val reading: QuickResult.Reading,
 )
 
-/** 本轮快检的内存快照。两套点阵共用递增编号，分别限量、分别比较。 */
+/** 本轮快检的内存快照。各点阵共用递增编号，分别限量、分别比较。 */
 class QuickRound private constructor(
     private val byMode: Map<QuickMode, List<QuickEntry>>,
     private val nextNumber: Long,

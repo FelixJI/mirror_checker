@@ -129,7 +129,7 @@ internal fun ComparisonPanel(
         },
         onContinue,
     )
-    CheckNote("按手选位置对照，不能判断整镜平整或人体比例。仅本次使用时保留，换镜前分别清空两种点阵。")
+    CheckNote("按手选位置对照，不能判断整镜平整或人体比例。仅本次使用时保留，换镜前分别清空用过的点阵。")
     if (entries.isNotEmpty()) {
         CheckNote("横向点距相对纵向的差值。中线为 0，左端 −20%，右端 +20%。")
     }
@@ -155,7 +155,7 @@ internal fun ComparisonPanel(
         title = { Text(if (one == null) "清空${mode.label}的 ${entries.size} 条记录？" else "删除记录 ${one.number}？") },
         text = {
             Text(
-                if (one == null) "另一种点阵的记录会保留。清空后无法恢复。"
+                if (one == null) "其他点阵的记录会保留。清空后无法恢复。"
                 else "${mode.label} · ${one.place.label} · ${one.reading.direction.label}  ${one.reading.percent}",
             )
         },

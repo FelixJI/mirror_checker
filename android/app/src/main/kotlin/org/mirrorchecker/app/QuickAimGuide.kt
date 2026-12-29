@@ -36,7 +36,6 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -126,7 +125,6 @@ internal fun QuickAimGuide(
 
 @Composable
 internal fun LensAdjustment(mode: QuickMode) {
-    Text("${mode.label} · ${mode.distance}", fontWeight = FontWeight.Bold)
     Text("拖动滑块，让白线对齐顶部前摄。把金环对准" +
         if (mode == QuickMode.SMALL_MIRROR) "小镜中央。" else "想检查的位置。")
     CheckNote("前摄高度为估计值。滑块只调示意，点阵不动。")
@@ -136,7 +134,7 @@ internal fun LensAdjustment(mode: QuickMode) {
 private fun AimMarks(mode: QuickMode, aim: QuickAim) {
     val gold = Color(0xFFFFD58C)
     val mint = Color(0xFF8FF2CB)
-    val height = if (mode == QuickMode.STANDARD) 0.55f else 0.45f
+    val height = if (mode == QuickMode.SMALL_MIRROR) 0.45f else 0.55f
     Canvas(Modifier.fillMaxWidth().fillMaxHeight(height)) {
         val lens = Offset(aim.lensXPx, aim.lensYPx)
         val target = Offset(aim.targetXPx, aim.targetYPx)

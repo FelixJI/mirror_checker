@@ -50,19 +50,27 @@ internal fun CheckNote(text: String) {
     Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
 }
 
-internal val QuickMode.label: String
+private val QuickMode.shortLabel: String
     get() = when (this) {
-        QuickMode.STANDARD -> "标准点阵"
-        QuickMode.SMALL_MIRROR -> "小镜点阵"
+        QuickMode.STANDARD -> "标准"
+        QuickMode.SMALL_MIRROR -> "小镜"
+        QuickMode.FAR -> "远距"
     }
 
+internal val QuickMode.label: String get() = "${shortLabel}点阵"
+
 internal val QuickMode.distance: String
-    get() = if (this == QuickMode.SMALL_MIRROR) "距镜约 20 厘米" else "距镜 25–40 厘米"
+    get() = when (this) {
+        QuickMode.STANDARD -> "距镜 25–40 厘米"
+        QuickMode.SMALL_MIRROR -> "距镜约 20 厘米"
+        QuickMode.FAR -> "距镜约 60 厘米"
+    }
 
 internal val QuickMode.aim: String
     get() = when (this) {
         QuickMode.STANDARD -> "用前摄与屏幕中心连线的中点对准。大镜子可分上、中、下几处测。"
         QuickMode.SMALL_MIRROR -> "点阵中心在屏幕上方约四分之一处。用它与前摄连线的中点对准小镜中央。"
+        QuickMode.FAR -> "把手机拿远，用前摄与屏幕中心连线的中点对准大镜上同一处。"
     }
 
 @Composable
@@ -100,13 +108,13 @@ private fun ModePicker(mode: QuickMode, onModeChange: (QuickMode) -> Unit) {
                 Modifier.weight(1f).heightIn(min = 48.dp)
                     .background(if (active) Color.White else Color.Transparent, RoundedCornerShape(14.dp))
                     .selectable(active, role = Role.RadioButton, onClick = { onModeChange(choice) })
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    .padding(horizontal = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 RadioButton(selected = active, onClick = null)
                 Text(
-                    choice.label,
+                    choice.shortLabel,
                     style = MaterialTheme.typography.labelLarge,
                     color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
@@ -135,7 +143,11 @@ private fun AimingPanel(mode: QuickMode, onPrepare: () -> Unit) {
                 style = MaterialTheme.typography.titleLarge.copy(lineBreak = LineBreak.Heading),
             )
             Text(
-                if (compact) "点阵缩小上移" else "照不全？试试小镜点阵",
+                when (mode) {
+                    QuickMode.STANDARD -> "照不全？试试小镜点阵"
+                    QuickMode.SMALL_MIRROR -> "小镜点阵缩小上移"
+                    QuickMode.FAR -> "放大点阵，适合大镜复测"
+                },
                 color = Color(0xFFC9EBE4),
                 style = MaterialTheme.typography.bodyMedium.copy(lineBreak = LineBreak.Heading),
             )
@@ -159,9 +171,13 @@ private fun AimingPanel(mode: QuickMode, onPrepare: () -> Unit) {
                 style = Stroke(width = 1.5.dp.toPx()),
             )
             drawCircle(Color.White, w * 0.042f, Offset(center.x, lens))
-            val step = w * (if (compact) 0.2f else 1f / 3f)
+            val step = w * when (mode) {
+                QuickMode.STANDARD -> 1f / 3f
+                QuickMode.SMALL_MIRROR -> 0.2f
+                QuickMode.FAR -> 3f / 7f
+            }
             for (row in 0..3) for (col in -1..1) {
-                drawCircle(mint, step * 0.15f, Offset(center.x + col * step, middle + (row - 1.5f) * step))
+                drawCircle(mint, step * 0.14f, Offset(center.x + col * step, middle + (row - 1.5f) * step))
             }
             for (side in -1..1 step 2) {
                 val start = Offset(center.x + side * w * 0.42f, aim)

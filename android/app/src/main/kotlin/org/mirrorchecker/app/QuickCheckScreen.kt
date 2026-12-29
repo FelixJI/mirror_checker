@@ -209,6 +209,7 @@ internal fun QuickCheckScreen(
                         TextButton(onClick = ::home) { Text("返回") }
                     }
                     CheckNote(current.note)
+                    Text("${mode.label} · ${mode.distance}", fontWeight = FontWeight.Bold)
                     if (hasAim) LensAdjustment(mode)
                     CheckButton(if (authorized()) "开始快检" else "申请相机权限", ::start)
                 } else if (current is CheckPage.Countdown) {
@@ -247,7 +248,11 @@ internal fun QuickCheckScreen(
                         is CheckPage.Result -> {
                             CheckHeading("本次快检 · ${mode.label}")
                             ReadingPanel(current.reading)
-                            CheckNote("对照前先记下这次读数。复测时对准同一位置，保持角度和距离。")
+                            if (mode == QuickMode.STANDARD && current.reading.direction == QuickResult.Direction.SIMILAR) {
+                                CheckNote("近处相近，远处可能不同。大镜可先记下读数，再回首页选「远距」，距镜约 60 厘米复测同一处。")
+                            } else {
+                                CheckNote("对照前先记下这次读数。复测时对准同一位置，保持角度和距离。")
+                            }
                             CheckButton("再测一次", ::start)
                             val full = round.isFull(mode)
                             OutlinedButton(
@@ -289,6 +294,7 @@ internal fun QuickCheckScreen(
                                 when (mode) {
                                     QuickMode.STANDARD -> "保持手机与镜面平行。照不全时，返回首页换小镜点阵。"
                                     QuickMode.SMALL_MIRROR -> "先摆正，再平移对准。若已照全但点太小，在能对焦的范围内稍微靠近。"
+                                    QuickMode.FAR -> "请摆正手机。点太小时稍微靠近。照不全或仍看不清时，回首页换标准点阵，从近处再试。"
                                 },
                             )
                             CheckButton("重新快检", ::start)
