@@ -4,12 +4,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mirrorchecker.probe.QuickResult.Direction
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.random.Random
 
 class QuickNoiseTest {
-    private fun scaledBackground(width: Int, height: Int, background: Int, random: Random): ByteArray {
+    private fun scaledBackground(
+        width: Int, height: Int, background: Int, random: Random, noise: Int = 4,
+    ): ByteArray {
         val stride = width / 2 + 1
-        val source = IntArray(stride * (height / 2 + 1)) { background + random.nextInt(-4, 5) }
+        val source = IntArray(stride * (height / 2 + 1)) { background + random.nextInt(-noise, noise + 1) }
         return ByteArray(width * height) { i ->
             val x = i % width
             val y = i / width
@@ -169,6 +173,32 @@ class QuickNoiseTest {
         checkVerticalStripes(43)
     }
 
+    @Test
+    fun `两档反向竖纹与交错底纹不能掩盖八像素小圆`() {
+        verifyDarkGrid(texture = { x, y ->
+            val u = x % 16
+            val dotted = x % 2 == 0 && y % 2 == 0 && u != 8 && u != 10
+            when {
+                u == 6 || u == 7 || dotted -> 22
+                u in 2..5 -> 43
+                u in 8..11 -> 51
+                else -> 34
+            }
+        }) { col, row ->
+            disc(64.0 + col * 16, 200.5 + row * 16, 1.5) { 23 }
+        }
+    }
+
+    @Test
+    fun `渐变背景上的短线本身可读但不能掩盖暗斑点阵`() {
+        verifyDarkGrid(texture = { x, y ->
+            val drop = if ((x + 1) % 3 == 0 && y % 5 < 2) 15 else (3 * sin((x + y) * 0.184)).roundToInt()
+            (34 - drop).toByte()
+        }) { col, row ->
+            disc(64.0 + col * 16, 200.5 + row * 16, 1.5) { 23 }
+        }
+    }
+
     private fun checkVerticalStripes(stripe: Byte) {
         verifyDarkGrid(texture = { x, y ->
             val phase = x % 16
@@ -225,7 +255,18 @@ class QuickNoiseTest {
 
     @Test
     fun `紧邻主图且不重叠的小暗斑不能被当作主图边缘`() {
-        val (dark1, lit1, dark2, lit2) = noisyFrames(seed = 6, noise = 5, litBackground = 37) { centerOn ->
+        verifyNearDots(seed = 6, noise = 5, scaledNoise = false, x = 207.0, radius = 1.8, signal = 10)
+    }
+
+    @Test
+    fun `缩放颗粒中的小暗斑紧贴主图时仍要拒读`() {
+        verifyNearDots(seed = 3, noise = 3, scaledNoise = true, x = 197.0, radius = 1.5, signal = 8)
+    }
+
+    private fun verifyNearDots(
+        seed: Int, noise: Int, scaledNoise: Boolean, x: Double, radius: Double, signal: Int,
+    ) {
+        val (dark1, lit1, dark2, lit2) = noisyFrames(seed, noise, 37, scaledNoise) { centerOn ->
             grid(220, 18.0, 20.0, 2.8, 152, centerOn)
         }
         fun read() = QuickCheck.analyze(dark1, lit1, dark2, lit2)
@@ -234,28 +275,41 @@ class QuickNoiseTest {
 
         // 圆心横向错开五像素，两套圆斑之间还留着一列背景。
         for (row in 0..3) for (col in 0..2) {
-            dark1.disc(207.0 + col * 18, 90.5 + row * 20, 1.8) { (it - 10).toByte() }
+            dark1.disc(x + col * 18, 90.5 + row * 20, radius) { (it - signal).toByte() }
         }
         val result = read()
         assertTrue("近邻重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
     }
 
+    @Test
+    fun `双线性放大的颗粒可读但另有八级小暗斑点阵时要拒读`() {
+        verifySmallDots(seed = 59, noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true)
+        verifySmallDots(seed = 3, noise = 4, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true)
+    }
+
     private fun noisyFrames(
-        seed: Int, noise: Int, litBackground: Int, drawGrid: CapturePixels.(Boolean) -> Unit,
+        seed: Int, noise: Int, litBackground: Int, scaledNoise: Boolean = false,
+        drawGrid: CapturePixels.(Boolean) -> Unit,
     ): List<CapturePixels> {
         val random = Random(seed)
         return List(4) { i ->
             val lit = i % 2 == 1
             val background = if (lit) litBackground else 34
-            val pixels = ByteArray(320 * 240) { (background + random.nextInt(-noise, noise + 1)).toByte() }
+            val pixels = if (scaledNoise) {
+                scaledBackground(320, 240, background, random, noise)
+            } else {
+                ByteArray(320 * 240) { (background + random.nextInt(-noise, noise + 1)).toByte() }
+            }
             val image = CapturePixels(i + 1L, 320, 240, pixels)
             if (lit) image.drawGrid(i == 3)
             image
         }
     }
 
-    private fun verifySmallDots(seed: Int, noise: Int, litBackground: Int, x: Double, y: Double) {
-        val (dark1, lit1, dark2, lit2) = noisyFrames(seed, noise, litBackground) { centerOn ->
+    private fun verifySmallDots(
+        seed: Int, noise: Int, litBackground: Int, x: Double, y: Double, scaledNoise: Boolean = false,
+    ) {
+        val (dark1, lit1, dark2, lit2) = noisyFrames(seed, noise, litBackground, scaledNoise) { centerOn ->
             grid(220, 34.56, 32.0, 4.5, 152, centerOn)
         }
         fun read() = QuickCheck.analyze(dark1, lit1, dark2, lit2)

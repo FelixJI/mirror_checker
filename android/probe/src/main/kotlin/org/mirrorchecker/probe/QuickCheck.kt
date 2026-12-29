@@ -660,6 +660,50 @@ object QuickCheck {
                 return false
             }
 
+            // 相邻 2×2 的交叉差能揭示小圆弧，但缩放会让一次变化出现在多个窗口。
+            // 在 5×5 内至少三处突变，且分布在两行两列以上、超出单个 2×2 范围。
+            fun hasSharpEdges(x: Int, y: Int): Boolean {
+                if (x < 2 || y < 2 || x + 2 >= width || y + 2 >= height) return false
+                val i = y * width + x
+                var count = 0
+                var left = 2
+                var right = -1
+                var top = 2
+                for (v in -1..2) for (u in -1..2) {
+                    val j = i + v * width + u
+                    val slope = change(j) - change(j - 1)
+                    val above = change(j - width) - change(j - width - 1)
+                    if (abs(slope - above) < 5) continue
+                    count++
+                    left = minOf(left, u)
+                    right = maxOf(right, u)
+                    top = minOf(top, v)
+                    // 逐行扫描，v 就是当前最下行。单行或单列的跨度积为 0，2×2 内至多为 1。
+                    if (count >= 3 && (right - left) * (v - top) >= 2) return true
+                }
+                return false
+            }
+
+            // 多级亮暗条纹能同时抬高噪声、亮块和均值门槛。另查紧凑的实心圆。
+            // 按 3×3 或 1、3、3、1 逐点核对。允许中心上下四级的颗粒，
+            // 减少把渐变条纹算成实心圆的机会。跨行或跨列时至少一个中心要向四周变暗。
+            fun solidPatch(x: Int, y: Int, limit: Int): Boolean {
+                if (x == 0 || y == 0 || x + 1 >= width || y + 1 >= height) return false
+                val i = y * width + x
+                val center = change(i)
+                val low = maxOf(limit, center - 4)
+                fun bright(d: Int) = change(i + d) in low..(center + 4)
+                if (!bright(-1) || !bright(1) || !bright(-width) || !bright(width)) return false
+                val bottom = bright(width + 1) && bright(width - 1)
+                val right = bright(width + 1) && bright(1 - width)
+                val square = bottom && right && bright(-1 - width)
+                val tall = bottom && y + 2 < height && bright(2 * width)
+                val wide = right && x + 2 < width && bright(2)
+                return ((square || tall || wide) && peak(x, y, center)) ||
+                    (tall && peak(x, y + 1, change(i + width))) ||
+                    (wide && peak(x + 1, y, change(i + 1)))
+            }
+
             val nx = maxOf(1, (width + side / 2) / side)
             val ny = maxOf(1, (height + side / 2) / side)
             for (ty in 0 until ny) for (tx in 0 until nx) {
@@ -710,8 +754,18 @@ object QuickCheck {
                 val checkPatch = coarse > 0 || (before != null && noise >= 4)
                 // 独立颗粒把门槛推过背景亮端时，弱小点可能凑不齐六个相邻的亮像素。
                 // 在大分块用原始均值补查亮心，仍需向外变暗且沿两个方向重复排列。
-                val patchCenter = before != null && side == LARGE_TILE && noise >= 4 && independent > bright
+                val largeDifference = before != null && side == LARGE_TILE
+                val patchCenter = largeDifference && noise >= 4 && independent > bright
+                // 缓慢渐变叠加短线也可能产生非零交叉差。只有跨三像素的波动
+                // 大于近邻时，才有额外的缩放颗粒证据。
+                val scaledCenter = largeDifference && coarse > noise
+                val checkSmall = patchCenter || scaledCenter
                 val patchLimit = (if (patchCenter) signedMiddle else middle) + maxOf(5, noise)
+                val candidateLimit = if (checkSmall) patchLimit - 1 else patchLimit
+                val solidLimit = middle + 7
+                // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
+                // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
+                val peakLevel = if (scaledCenter) solidLimit else patchLimit
                 val blockLimit = if (before != null && bright >= 4) {
                     val limit = blockThreshold(x0, y0, x1, y1, correlated = coarse > 0)
                     // 连续亮条也能填满 2×2。暗端平稳或交叉差较大时，限制亮条对门槛的影响。
@@ -726,18 +780,24 @@ object QuickCheck {
                     val i = y * width + x
                     val value = scores[i].toInt() and 255
                     val checkCenter = value >= middle + 3
-                    // 只给紧邻主图的小亮心留一级余量。先快筛，再对命中的少数窗口核对
-                    // 原门槛和主图边缘，普通轮廓与远处亮心仍须通过原门槛。
-                    val candidate = checkPatch && (patchCenter || (value < threshold && checkCenter)) &&
-                        raisedPatch(x, y, if (patchCenter) patchLimit - 1 else patchLimit, between = patchCenter)
-                    val supported = candidate && (!patchCenter || raisedPatch(x, y, patchLimit, between = true))
+                    // 先给紧邻主图或处在缩放颗粒里的亮心留一级余量。普通轮廓仍用原门槛，
+                    // 缩放颗粒中的弱亮心还要有清楚的边缘，碰到主图则扣除主图再查。
+                    val checkMean = patchCenter || (checkCenter && (scaledCenter || value < threshold))
+                    val candidate = checkPatch && checkMean &&
+                        raisedPatch(x, y, candidateLimit, between = checkSmall)
+                    val supported = candidate && (!checkSmall || raisedPatch(x, y, patchLimit, between = patchCenter))
                     if (value < threshold && !(checkCenter && supported)) scores[i] = 0
-                    if (patchCenter && candidate && peak(x, y, maxOf(value, patchLimit))) {
+                    if (candidate && (patchCenter || (scaledCenter && hasSharpEdges(x, y))) &&
+                        peak(x, y, maxOf(value, peakLevel))
+                    ) {
                         val near = known.any { hypot(x - it.x, y - it.y) < patchReach }
                         val separate = if (near) {
-                            raisedPatch(x, y, patchLimit - 1, between = true, maskWith = signedMiddle)
-                        } else supported
+                            raisedPatch(x, y, candidateLimit, between = true, maskWith = signedMiddle)
+                        } else scaledCenter || supported
                         if (separate) keepSoftCenter(x, y)
+                    }
+                    if (largeDifference && noise >= 4 && value >= solidLimit && solidPatch(x, y, solidLimit)) {
+                        keepSoftCenter(x, y)
                     }
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
                     if (value in coreLimit..threshold) checkCore = true
