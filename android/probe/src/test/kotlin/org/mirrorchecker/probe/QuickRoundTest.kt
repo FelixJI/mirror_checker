@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mirrorchecker.probe.QuickMode.FAR
 import org.mirrorchecker.probe.QuickMode.SMALL_MIRROR
 import org.mirrorchecker.probe.QuickMode.STANDARD
 import org.mirrorchecker.probe.QuickPlace.LOWER
@@ -39,6 +40,30 @@ class QuickRoundTest {
         val removed = round.remove(STANDARD, 1L)
         assertEquals(listOf(3L, 4L), removed.entries(STANDARD).map { it.number })
         assertEquals(RepeatStatus.ONE, removed.status(STANDARD, UPPER))
+    }
+
+    @Test
+    fun `三种点阵交替保存时共用编号，各自限量、判断方向和清空`() {
+        var round = QuickRound()
+        repeat(12) {
+            round = round.add(STANDARD, SPOT, wider)!!
+                .add(SMALL_MIRROR, SPOT, narrower)!!
+                .add(FAR, SPOT, if (it == 0) wider else narrower)!!
+        }
+        for (mode in QuickMode.entries) {
+            assertTrue(round.isFull(mode))
+            assertNull(round.add(mode, LOWER, wider))
+        }
+        assertEquals((3L..36L step 3).toList(), round.entries(FAR).map { it.number })
+        assertEquals(RepeatStatus.MIXED, round.status(FAR, SPOT))
+
+        val cleared = round.clear(FAR)
+        assertEquals(RepeatStatus.EMPTY, cleared.status(FAR, SPOT))
+        for (mode in listOf(STANDARD, SMALL_MIRROR)) {
+            assertEquals(RepeatStatus.SAME_DIRECTION, round.status(mode, SPOT))
+            assertEquals(round.entries(mode), cleared.entries(mode))
+        }
+        assertEquals(37L, cleared.add(FAR, SPOT, wider)!!.entries(FAR).single().number)
     }
 
     @Test

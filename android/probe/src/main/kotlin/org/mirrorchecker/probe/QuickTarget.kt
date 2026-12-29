@@ -2,7 +2,7 @@ package org.mirrorchecker.probe
 
 import kotlin.math.roundToInt
 
-enum class QuickMode { STANDARD, SMALL_MIRROR }
+enum class QuickMode { STANDARD, SMALL_MIRROR, FAR }
 
 /** 三列对应手机横向，四行对应纵向。以相同的整数像素间距排布，避免按屏幕长宽拉伸。 */
 class QuickTarget private constructor(
@@ -41,11 +41,13 @@ class QuickTarget private constructor(
             val step = when (mode) {
                 QuickMode.STANDARD -> standardStep
                 QuickMode.SMALL_MIRROR -> standardStep * 3 / 5
+                // 横向两格、纵向三格，四边各留约六分之一格给圆边。乘法用 Long 防止溢出。
+                QuickMode.FAR -> minOf((w - 1) * 3L / 7, (h - 1) * 3L / 10).toInt()
             }
-            require(step >= 32) { "屏幕区域太小，请全屏打开。" }
+            require(standardStep >= 32 && step >= 32) { "屏幕区域太小，请全屏打开。" }
             val top = when (mode) {
                 // 标准模式保留原来的取整顺序，避免奇数点距时偏移一像素。
-                QuickMode.STANDARD -> (h - 1 - 3 * step) / 2
+                QuickMode.STANDARD, QuickMode.FAR -> (h - 1 - 3 * step) / 2
                 // 小镜模式让中心验证点靠近屏幕上方，短竖屏也给首行留出半个点距。
                 QuickMode.SMALL_MIRROR -> maxOf((h - 1) / 4, 2 * step) - 3 * step / 2
             }

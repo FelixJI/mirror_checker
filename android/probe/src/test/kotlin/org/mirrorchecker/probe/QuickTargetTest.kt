@@ -58,11 +58,40 @@ class QuickTargetTest {
     }
 
     @Test
-    fun `任一验证点单独被遮住一个边缘像素也拒绝开始拍摄`() {
+    fun `远距按宽度或短竖屏高度放大，奇偶点距均居中等距且只切换验证点`() {
+        QuickTarget.forDisplay(display(720, 1600), QuickMode.FAR).assertPattern(
+            listOf(51, 359, 667), listOf(337, 645, 953, 1261),
+            listOf(205 to 799, 513 to 799), 359 to 799, radius = 43,
+        )
+        QuickTarget.forDisplay(display(1081, 1205), QuickMode.FAR).assertPattern(
+            listOf(179, 540, 901), listOf(60, 421, 782, 1143),
+            listOf(359 to 601, 720 to 601), 540 to 601, radius = 51,
+        )
+    }
+
+    @Test
+    fun `远距在最小屏和宽高限制交界处也大于标准且所有圆边留在屏内`() {
+        val screens = listOf(
+            display(97, 129), display(97, 137), display(97, 138), display(97, 139),
+            display(1080, 1205), display(1081, 2401), display(Int.MAX_VALUE - 1, Int.MAX_VALUE),
+        )
+        for (screen in screens) {
+            val target = QuickTarget.forDisplay(screen, QuickMode.FAR)
+            val r = target.radiusPx
+            assertTrue(r > QuickTarget.forDisplay(screen, QuickMode.STANDARD).radiusPx)
+            for ((x, y) in target.dots(false) + target.dots(true).last()) {
+                assertTrue(x in r until (screen.surfaceWidthPx - r))
+                assertTrue(y in r until (screen.surfaceHeightPx - r))
+            }
+        }
+    }
+
+    @Test
+    fun `任一测量点或验证点单独被遮住一个边缘像素也拒绝开始拍摄`() {
         for (mode in QuickMode.entries) {
             val target = QuickTarget.forDisplay(display(), mode)
-            val markers = target.dots(false).takeLast(2) + target.dots(true).last()
-            for ((x, y) in markers) {
+            val points = target.dots(false) + target.dots(true).last()
+            for ((x, y) in points) {
                 val pixel = RectPx(x + target.radiusPx, y, 1, 1)
                 val error = assertThrows(IllegalArgumentException::class.java) {
                     QuickTarget.forDisplay(display().copy(occlusionsPx = listOf(pixel)), mode)
@@ -83,16 +112,21 @@ class QuickTargetTest {
     }
 
     @Test
-    fun `两种模式都拒绝横屏和不足三十二像素的点距`() {
+    fun `各模式均拒绝横屏、标准点距或自身点距不足三十二像素的屏幕`() {
         for (mode in QuickMode.entries) {
             assertThrows(IllegalArgumentException::class.java) {
                 QuickTarget.forDisplay(display(2400, 1080), mode)
             }
-            val minWidth = if (mode == QuickMode.STANDARD) 97 else 163
+            val minWidth = if (mode == QuickMode.SMALL_MIRROR) 163 else 97
+            val minHeight = if (mode == QuickMode.SMALL_MIRROR) 217 else 129
             assertThrows(IllegalArgumentException::class.java) {
                 QuickTarget.forDisplay(display(minWidth - 1, 320), mode)
             }
             QuickTarget.forDisplay(display(minWidth, 320), mode)
+            assertThrows(IllegalArgumentException::class.java) {
+                QuickTarget.forDisplay(display(minWidth, minHeight - 1), mode)
+            }
+            QuickTarget.forDisplay(display(minWidth, minHeight), mode)
         }
     }
 
