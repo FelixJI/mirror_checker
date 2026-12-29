@@ -36,24 +36,22 @@ internal class SmallGrid(private val width: Int, private val height: Int, privat
         count++
     }
 
-    // 各处光照可能不同。标记候选并去掉主图后，只核对相对位置。过密时拒读。
-    fun matches(clearKnown: () -> Unit): Boolean {
+    // 各处光照可能不同。主图已扣除，只核对相对位置。过密时拒读。
+    fun matches(): Boolean {
         if (count < 11) return false
         if (full) return true
         for (i in 0 until count) scores[candidates[i]] = 1
-        clearKnown()
         // 每格边长等于最大一步。只需检查相邻九格，避免反复扫描整幅图。
         heads.fill(-1)
         for (i in 0 until count) {
             val p = candidates[i]
-            if (scores[p].toInt() == 0) continue
             val cell = p / width / MAX_STEP * columns + p % width / MAX_STEP
             next[i] = heads[cell]
             heads[cell] = i
         }
         for (i in 0 until count) {
             val p = candidates[i]
-            if (scores[p].toInt() != 0 && crosses(p)) return true
+            if (crosses(p)) return true
         }
         return false
     }

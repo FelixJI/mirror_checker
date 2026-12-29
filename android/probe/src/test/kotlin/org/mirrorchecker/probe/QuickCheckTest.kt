@@ -580,6 +580,24 @@ class QuickCheckTest {
     }
 
     @Test
+    fun `缩小后有颗粒的连续亮纹仍能读出主图`() {
+        val w = 640
+        val h = 480
+        val pair = capture(grid(25.92, 24.0, angle = 11.5), radius = 3.36, width = w, height = h)
+        val random = Random(947)
+        val background = IntArray(w * h) { i ->
+            (60 + (i % w) / 19 + 15 * sin((i / w) / 9.0)).toInt() + random.nextInt(-16, 17)
+        }
+        fun shade(frame: CapturePixels) = frame.copy(raw8 = ByteArray(w * h) { i ->
+            val v = background[i] + random.nextInt(-4, 5)
+            if (frame.raw8[i] == pair.off.raw8[i]) v.toByte() else 201.toByte()
+        })
+        fun frames() = PairFrames(shade(pair.off), shade(pair.on), shade(pair.marked))
+        val result = check(frames(), frames())
+        assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.WIDER)
+    }
+
+    @Test
     fun `另一套点阵不能因点距和方向不同而被忽略`() {
         // 两暗帧亮度 24。第二套在亮帧中升到 55，正好低于单点差分门槛。
         val main = capture(grid(28.0, 26.0), radius = 3.0)
@@ -698,6 +716,24 @@ class QuickCheckTest {
             34.0, 55, true, center = Point(100.0, 200.0), edgeDrop = 6, edgeVariation = 5,
             illumination = { _, y, _ -> if (y % 2 == 1) 12 else 0 }, background = ::bands,
         ), "重影")
+        // 点距翻倍或变为四倍，亮心和外缘同样被交错纹照亮。
+        fun widerBands(x: Int, y: Int) = if (x < 190) 23 + 4 * (y % 8 + (x + y) % 2) else 20
+        assertEquals(Direction.WIDER, (evaluate(0.0, 55, false, background = ::widerBands) as QuickResult.Reading).direction)
+        for (scale in listOf(2, 4)) {
+            retry(evaluate(
+                0.0, 55, true, center = Point(112.5, 200.5), scale = scale, edgeDrop = 6, edgeVariation = 5,
+                illumination = { x, y, _ -> if ((x + y) % 2 == 1) 17 else 0 }, background = ::widerBands,
+            ), "重影")
+        }
+        // 远处的亮带可以改变整块的中值，但不应该淹没圆点自身的局部对比。
+        fun sideLight(x: Int, y: Int) = if (x < 64) 64 else bands(x, y)
+        assertEquals(Direction.WIDER, (evaluate(0.0, 55, false, background = ::sideLight) as QuickResult.Reading).direction)
+        for (switch in listOf(false, true)) {
+            retry(evaluate(
+                0.0, 55, true, switchMarkers = switch, edgeDrop = 6, edgeVariation = 5,
+                illumination = { x, y, _ -> if ((x + y) % 2 == 1) 9 else 0 }, background = ::sideLight,
+            ), "重影")
+        }
         // 外缘暗处低于周围均值，不能要求每个像素都变亮。
         retry(evaluate(
             0.0, 55, true, center = Point(100.0, 200.0), edgeDrop = 6, edgeVariation = 14,
