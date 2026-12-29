@@ -148,4 +148,14 @@ class QuickNoiseTest {
             disc(63.0 + col * 18, 190.5 + row * 18, 1.5) { 22 }
         }
     }
+
+    @Test
+    fun `首张暗帧的多级交错底纹可读但其中另有一套小暗斑时要拒读`() {
+        val drops = intArrayOf(3, 6, 9, 12, 12, 12, 12, 12)
+        verifyDarkGrid(texture = { x, y ->
+            if (x % 2 == 0 && y % 2 == 0) (34 - drops[(x / 2) % drops.size]).toByte() else 34
+        }) { col, row ->
+            disc(64.0 + col * 16, 200.5 + row * 16, 1.5) { 23 }
+        }
+    }
 }

@@ -30,7 +30,6 @@ object QuickCheck {
     private const val MAX_EXTRA_SPOTS = 96
     private const val LARGE_TILE = 112
     private const val SOFT_RADIUS = 4
-    private const val BLOCK_CONTRAST = 7
     private const val PEAK_MASK = 1
     private const val BLOCK_MASK = 2
     private const val MAX_COMPACTNESS = 1.12
@@ -381,7 +380,8 @@ object QuickCheck {
         private val scores = regions.mask
         private val weakSpots = WeakSpots(width, height, scores)
         private val softCenters = ArrayList<Point>()
-        private val hist = IntArray(256)
+        // 亮度与交叉差沿用 0..255，2×2 最小帧差取 -255..255，计数时平移到非负。
+        private val hist = IntArray(511)
 
         private fun quantile(rank: Int): Int {
             var count = 0
@@ -389,22 +389,7 @@ object QuickCheck {
                 count += hist[i]
                 if (count >= rank) return i
             }
-            return 255
-        }
-
-        // 暗底与亮纹之间若有一段亮度只占区块像素的不到 2%，单独复核亮块。
-        // 取亮度跨度的约四分之一、至少三级，避免把渐变纹中的量化间隔误当作分界。
-        // 只从暗底附近找，排除普通颗粒背景与主图强光点之间的间隔。
-        private fun hasContrastGap(dark: Int, bright: Int, count: Int): Boolean {
-            val span = bright - dark
-            if (span < BLOCK_CONTRAST) return false
-            val gap = maxOf(3, span / 4)
-            for (start in dark + 1..minOf(dark + BLOCK_CONTRAST, bright - gap)) {
-                var samples = 0
-                for (i in start until start + gap) samples += hist[i]
-                if (samples * 50 < count) return true
-            }
-            return false
+            return hist.lastIndex
         }
 
         // 条纹和斜坡会拉大亮度分位差。用相隔 stride 行的两段水平差之差估计噪声，
@@ -467,6 +452,30 @@ object QuickCheck {
                 var total = 0
                 for (dy in -1..1) for (dx in -1..1) total += change((y + dy) * width + x + dx)
                 return total >= 9 * limit
+            }
+
+            // 用每个 2×2 中最小的帧差衡量四个像素一起变亮的程度。负值也计入，
+            // 否则自动曝光压暗亮帧时会丢失背景的起伏。相邻窗口共用一列。
+            fun blockThreshold(x0: Int, y0: Int, x1: Int, y1: Int, correlated: Boolean): Int {
+                hist.fill(0)
+                for (y in y0 + 1 until y1) {
+                    val row = y * width
+                    var left = minOf(change(row + x0), change(row + x0 - width))
+                    for (x in x0 + 1 until x1) {
+                        val i = row + x
+                        val right = minOf(change(i), change(i - width))
+                        hist[minOf(left, right) + 255]++
+                        left = right
+                    }
+                }
+                val n = (x1 - x0 - 1) * (y1 - y0 - 1)
+                // 用最小值的第 5 至 95 百分位估计背景跨度。门槛在亮端之上
+                // 再留跨度的四分之三，且至少四级。缩放颗粒容易成片，多留两级。
+                // 不直接加跨像素的落差，周期纹的落差可能大于圆点信号。
+                val low = quantile(n / 20) - 255
+                val high = quantile(n * 19 / 20) - 255
+                val margin = if (correlated) 6 else 4
+                return maxOf(4, high + maxOf(margin, 3 * (high - low) / 4))
             }
 
             // 交错底纹会抬高交叉差，八像素小圆的 3×3 均值又会被背景拉低。
@@ -627,10 +636,6 @@ object QuickCheck {
                 val bright = quantile(n * 19 / 20)
                 val middle = quantile(n / 2)
                 val flat = hist[middle] > n * 3 / 5
-                // 明暗各半时中值可能落在亮纹上，用下四分位估计暗底。
-                val dark = if (before != null) quantile(n / 4) else 0
-                val blockLimit = dark + BLOCK_CONTRAST
-                val separated = before != null && hasContrastGap(dark, bright, n)
                 // 负帧差截为零、分位数取到同一级时，spread 可能为零。
                 // 非平坦背景和亮端达到成斑门槛的帧差仍需从原像素估计噪声。
                 val checkNoise = spread != 0 || !flat || (before != null && bright >= 4)
@@ -647,6 +652,9 @@ object QuickCheck {
                 val floor = maxOf(grain, middle + if (flat) 5 else maxOf(5, 6 * minOf(spread, noise)))
                 val checkPatch = coarse > 0 || (before != null && noise >= 4)
                 val patchLimit = middle + maxOf(5, noise)
+                val blockLimit = if (before != null && bright >= 4) {
+                    blockThreshold(x0, y0, x1, y1, correlated = coarse > 0)
+                } else 256
                 // 被普通门槛过滤的亮心须高出背景中值至少八级，同时超过较亮的背景纹理。
                 val coreLimit = maxOf(middle + 8, level + 2)
                 var checkCore = false
@@ -660,7 +668,7 @@ object QuickCheck {
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
                     if (value in coreLimit..threshold) checkCore = true
                     var flags = if (value >= floor && peak(x, y, value)) PEAK_MASK else 0
-                    if (separated && value >= blockLimit && inBrightBlock(x, y, blockLimit)) {
+                    if (value >= blockLimit && inBrightBlock(x, y, blockLimit)) {
                         flags = flags or BLOCK_MASK
                         hasBlocks = true
                     }
