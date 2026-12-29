@@ -53,13 +53,13 @@ class QuickNoiseTest {
 
     private fun analyze(
         width: Int, height: Int, ratio: Double, ghostFrame: Int? = null, ghostSignal: Int = 20,
-        scaledNoise: Boolean = false, noise: Int = 5,
+        scaledNoise: Boolean = false, noise: Int = 5, litBackground: Int = 37,
     ): QuickResult {
         // 每次重放同一组噪声，四帧各取一段，圆点内也保留颗粒。
         val random = Random(59)
         fun frame(n: Int): CapturePixels {
             val lit = n % 2 == 0
-            val background = if (lit) 37 else 34
+            val background = if (lit) litBackground else 34
             val pixels = if (scaledNoise) {
                 scaledBackground(width, height, background, random)
             } else {
@@ -124,11 +124,13 @@ class QuickNoiseTest {
         assertTrue("首张亮帧有重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
     }
 
-    private fun verifyDarkGrid(texture: (Int, Int) -> Byte, drawDot: CapturePixels.(Int, Int) -> Unit) {
+    private fun verifyDarkGrid(
+        litBackground: Byte = 37, texture: (Int, Int) -> Byte, drawDot: CapturePixels.(Int, Int) -> Unit,
+    ) {
         val size = 448
         fun frame(n: Int): CapturePixels {
             val lit = n % 2 == 0
-            val pixels = ByteArray(size * size) { if (lit) 37 else 34 }
+            val pixels = ByteArray(size * size) { if (lit) litBackground else 34 }
             val image = CapturePixels(n.toLong(), size, size, pixels)
             if (lit) image.grid(320, 32.0 * 1.08, 32.0, 4.5, 152, centerOn = n == 4)
             return image
@@ -179,8 +181,10 @@ class QuickNoiseTest {
         checkVerticalStripes(43)
     }
 
-    private fun verifyStripes(horizontal: Boolean = false, spot: CapturePixels.(Double, Double) -> Unit) {
-        verifyDarkGrid(texture = { x, y ->
+    private fun verifyStripes(
+        horizontal: Boolean = false, litBackground: Byte = 37, spot: CapturePixels.(Double, Double) -> Unit,
+    ) {
+        verifyDarkGrid(litBackground, texture = { x, y ->
             val u = (if (horizontal) y + 8 else x) % 16
             val dotted = x % 2 == 0 && y % 2 == 0 && u != 8 && u != 10
             when {
@@ -200,6 +204,52 @@ class QuickNoiseTest {
     @Test
     fun `圆心移动十分之一像素后剩七个像素仍要识别副图`() {
         verifyStripes { x, y -> disc(x, y + 0.6, 1.5) { 23 } }
+    }
+
+    @Test
+    fun `亮屏时背景变暗仍要识别八像素小圆`() {
+        // 暗帧底色 34，亮帧底色 28。斑内帧差只有 5，实际比周围高 11 级。
+        verifyStripes(litBackground = 28) { x, y -> disc(x, y + 0.5, 1.5) { 23 } }
+    }
+
+    @Test
+    fun `亮屏时背景变暗仍要识别七像素小斑`() {
+        verifyStripes(litBackground = 29) { x, y -> disc(x, y + 0.6, 1.5) { 23 } }
+    }
+
+    @Test
+    fun `帧差全为负的区域也不能漏过另一套点阵`() {
+        // 左半幅最亮帧差为 −2。斑内 −3，仍高于背景中值 −14。
+        verifyStripes(litBackground = 20) { x, y -> disc(x, y + 0.6, 1.5) { 23 } }
+    }
+
+    @Test
+    fun `亮屏压暗且有斜纹颗粒时仍能辨认渐变的小斑`() {
+        val random = Random(59)
+        verifyDarkGrid(litBackground = 28, texture = { x, y ->
+            val u = x % 16
+            val v = (y + 8) % 16
+            val phase = (u + v) % 16
+            val value = when {
+                phase in 6..7 || (u + 2 * v) % 5 == 0 -> 22
+                phase in 2..5 -> 42 + phase - 2
+                phase in 8..11 -> 49 + phase - 8
+                else -> 34
+            }
+            (value + random.nextInt(-2, 3)).toByte()
+        }) { col, row ->
+            val x = 64.25 + col * 16
+            val y = 200.5 + row * 16
+            disc(x, y, 1.5) { 24 }
+            disc(x, y, 1.0) { 20 }
+            disc(x, y, 0.6) { 18 }
+        }
+    }
+
+    @Test
+    fun `亮屏压暗的全高清单图不能把独立颗粒当成重影`() {
+        val result = analyze(1920, 1080, 1.0, litBackground = 28)
+        assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.SIMILAR)
     }
 
     @Test

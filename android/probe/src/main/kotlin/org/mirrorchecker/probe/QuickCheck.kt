@@ -739,7 +739,6 @@ object QuickCheck {
                     val signed = change(i)
                     hist[signed + 255]++
                     if (signed <= 0) zeros++
-                    scores[i] = signed.coerceAtLeast(0).toByte()
                 }
                 val n = (x1 - x0) * (y1 - y0)
                 // 取局部第 70 百分位为背景，按其两侧各 15 个百分点中较小的亮度差估计噪声。
@@ -747,7 +746,8 @@ object QuickCheck {
                 fun positive(rank: Int) = (quantile(rank) - 255).coerceAtLeast(0)
                 val level = positive(n * 7 / 10)
                 val spread = minOf(positive(n * 17 / 20) - level, level - positive(n * 11 / 20))
-                val bright = positive(n * 19 / 20)
+                val signedBright = quantile(n * 19 / 20) - 255
+                val bright = signedBright.coerceAtLeast(0)
                 val signedMiddle = quantile(n / 2) - 255
                 val middle = signedMiddle.coerceAtLeast(0)
                 val flat = (if (middle == 0) zeros else hist[middle + 255]) > n * 3 / 5
@@ -761,8 +761,9 @@ object QuickCheck {
                 // 六个相邻颗粒更容易偶然连成小斑。用最密集四分之一的跨度估计同一底色的起伏。
                 val compactSpan = if (largeDifference) denseWidth(maxOf(1, n / 4)) else 0
                 // 负帧差截为零、分位数取到同一级时，spread 可能为零。
-                // 非平坦背景和亮端达到成斑门槛的帧差仍需从原像素估计噪声。
-                val checkNoise = spread != 0 || !flat || (before != null && bright >= 4)
+                // 即使亮端也被截成零，大分块仍需按带符号的分位数判断亮端是否高出背景至少四级。
+                val checkNoise = spread != 0 || !flat || (before != null && bright >= 4) ||
+                    (largeDifference && signedBright - signedMiddle >= 4)
                 val noise = if (checkNoise) noiseLevel(frame, before, x0, y0, x1, y1) else 0
                 // 独立颗粒在相减后更明显。若交错纹抬高了交叉差，取中值到暗端的跨度封顶。
                 // 两者都用未截断的帧差，亮屏使相机自动压暗时也能估计背景起伏。
@@ -786,13 +787,16 @@ object QuickCheck {
                 val checkSmall = patchCenter || scaledCenter
                 val patchLimit = (if (patchCenter) signedMiddle else middle) + maxOf(5, noise)
                 val candidateLimit = if (checkSmall) patchLimit - 1 else patchLimit
-                val solidLimit = middle + 7
+                // 亮屏时相机可能整体压暗。保留带符号的背景和像素，按斑点相对背景的增量判断。
+                val solidLimit = signedMiddle + 7
                 // 同一条亮纹上的颗粒也可能连成六个像素。仅在交错纹使交叉差
-                // 明显超过同一底色起伏时补查，六个像素都要超过三倍起伏。
-                val compactLimit = if (noise > 2 * compactSpan) middle + maxOf(5, 3 * compactSpan) else 256
+                // 明显超过同一底色的起伏时补查。按含首尾的亮度级数留两倍余量，兼顾渐暗的边缘。
+                val compactLimit = if (noise > 2 * compactSpan) {
+                    signedMiddle + maxOf(5, 2 * (compactSpan + 1))
+                } else 256
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
-                val peakLevel = if (scaledCenter) solidLimit else patchLimit
+                val peakLevel = if (scaledCenter) middle + 7 else patchLimit
                 val blockLimit = if (before != null && bright >= 4) {
                     val limit = blockThreshold(x0, y0, x1, y1, correlated = coarse > 0)
                     // 连续亮条也能填满 2×2。暗端平稳或交叉差较大时，限制亮条对门槛的影响。
@@ -805,7 +809,8 @@ object QuickCheck {
                 var checkCore = false
                 for (y in y0 until y1) for (x in x0 until x1) {
                     val i = y * width + x
-                    val value = scores[i].toInt() and 255
+                    val signed = change(i)
+                    val value = signed.coerceAtLeast(0)
                     val checkCenter = value >= middle + 3
                     // 先给紧邻主图或处在缩放颗粒里的亮心留一级余量。普通轮廓仍用原门槛，
                     // 缩放颗粒中的弱亮心还要有清楚的边缘，碰到主图则扣除主图再查。
@@ -813,7 +818,7 @@ object QuickCheck {
                     val candidate = checkPatch && checkMean &&
                         raisedPatch(x, y, candidateLimit, between = checkSmall)
                     val supported = candidate && (!checkSmall || raisedPatch(x, y, patchLimit, between = patchCenter))
-                    if (value < threshold && !(checkCenter && supported)) scores[i] = 0
+                    scores[i] = if (value >= threshold || (checkCenter && supported)) value.toByte() else 0
                     // 原图里大块交替明暗的亮面也能形成重复亮心。补查原图时，
                     // 中心还须比本分块的背景（第 70 百分位）亮，不能只超过中值。
                     if (candidate && (before != null || value > level) &&
@@ -826,8 +831,8 @@ object QuickCheck {
                         } else scaledCenter || supported
                         if (separate) keepSoftCenter(x, y)
                     }
-                    if (largeDifference && noise >= 4 && value >= solidLimit &&
-                        (solidPatch(x, y, solidLimit) || (value >= compactLimit && compactPatch(x, y, compactLimit)))
+                    if (largeDifference && noise >= 4 && signed >= solidLimit &&
+                        (solidPatch(x, y, solidLimit) || (signed >= compactLimit && compactPatch(x, y, compactLimit)))
                     ) {
                         keepSoftCenter(x, y)
                     }
