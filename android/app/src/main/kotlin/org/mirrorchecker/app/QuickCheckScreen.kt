@@ -2,6 +2,7 @@ package org.mirrorchecker.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.view.ViewTreeObserver
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -9,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -51,13 +53,15 @@ import org.mirrorchecker.probe.QuickResult
 import org.mirrorchecker.probe.QuickTarget
 
 private sealed interface CheckPage {
-    data object Home : CheckPage
-    data object Countdown : CheckPage
-    data class Capture(val selection: CaptureSelection) : CheckPage
+    class Home : CheckPage
+    class Prepare(val note: String) : CheckPage
+    sealed interface Measuring : CheckPage { val rotation: Int }
+    class Countdown(override val rotation: Int) : Measuring
+    class Capture(val selection: CaptureSelection, override val rotation: Int) : Measuring
     class Result(val reading: QuickResult.Reading) : CheckPage
     class ChoosePlace(val result: Result) : CheckPage
     class Comparison(val pending: Result? = null) : CheckPage
-    data class Retry(val advice: String) : CheckPage
+    class Retry(val advice: String) : CheckPage
     data object Demo : CheckPage
 }
 
@@ -81,23 +85,37 @@ internal fun QuickCheckScreen(
     val comparison = activity.quickComparison
     val round = comparison.round
     // 只在本次界面保留未确认的测量和选择，重建后回到首页。
-    var page by remember { mutableStateOf<CheckPage>(CheckPage.Home) }
+    var page by remember { mutableStateOf<CheckPage>(CheckPage.Home()) }
+    var lensX by remember { mutableStateOf(0.5f) }
     var prompt by remember { mutableStateOf<String?>(null) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        prompt = if (granted) "已授权。准备好后再点开始，倒计时结束才会拍摄。"
-        else "未获相机权限。可先试模拟示例，或在系统设置中允许使用相机。"
+        if (page is CheckPage.Home) {
+            if (granted) {
+                page = CheckPage.Prepare("已授权。如有全屏提示，请先确认。")
+            } else {
+                prompt = "未获相机权限。可先试模拟示例，或在系统设置中允许使用相机。"
+            }
+        }
     }
     fun home() {
         prompt = null
-        page = CheckPage.Home
+        page = CheckPage.Home()
     }
+    fun authorized() = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED
+
+    val current = page
     fun start() {
-        home()
-        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            page = CheckPage.Countdown
+        // 旧页面的点击不能在失焦、取消或返回相同入口后重新启动倒计时。
+        if (page !== current || !activity.hasWindowFocus() ||
+            !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) return
+        prompt = null
+        if (authorized()) {
+            val rotation = activity.window.decorView.display?.rotation ?: return
+            page = CheckPage.Countdown(rotation)
         } else {
+            if (current !is CheckPage.Home) home()
             permission.launch(Manifest.permission.CAMERA)
         }
     }
@@ -107,7 +125,7 @@ internal fun QuickCheckScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
                 when (page) {
-                    CheckPage.Countdown, is CheckPage.Capture ->
+                    is CheckPage.Measuring ->
                         page = CheckPage.Retry("应用离开前台，本次快检已中止。请重新开始。")
                     is CheckPage.Result, is CheckPage.ChoosePlace, is CheckPage.Comparison -> home()
                     else -> Unit
@@ -115,10 +133,41 @@ internal fun QuickCheckScreen(
             }
         }
         activity.lifecycle.addObserver(observer)
-        onDispose { activity.lifecycle.removeObserver(observer) }
+        // 首次全屏的系统教学可能只短暂接管焦点，不能靠倒计时每秒一次的检查。
+        val decor = activity.window.decorView
+        val tree = decor.viewTreeObserver
+        val focus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+            if (!focused) {
+                when (page) {
+                    is CheckPage.Countdown ->
+                        page = CheckPage.Prepare("倒计时已停止。请先处理屏幕提示，准备好后重新开始。")
+                    is CheckPage.Capture ->
+                        page = CheckPage.Retry("快检已中止。如有系统提示，请先确认，再手动重试。")
+                    else -> Unit
+                }
+            }
+        }
+        tree.addOnWindowFocusChangeListener(focus)
+        onDispose {
+            activity.lifecycle.removeObserver(observer)
+            val active = if (tree.isAlive) tree else decor.viewTreeObserver
+            active.removeOnWindowFocusChangeListener(focus)
+        }
     }
 
-    val current = page
+    // 180° 转屏可能既不改变宽高也不失焦。倒计时和拍摄共用观察器，转回原方向也不续拍。
+    if (current is CheckPage.Measuring) {
+        DisposableEffect(activity) {
+            val decor = activity.window.decorView
+            val stop = DisplayProbe.observe(activity) {
+                val active = page
+                if (active is CheckPage.Measuring && decor.display?.rotation != active.rotation) {
+                    page = CheckPage.Retry("屏幕方向发生变化，快检已中止。请把前摄转回上方后重新对准。")
+                }
+            }
+            onDispose { stop() }
+        }
+    }
     if (current is CheckPage.Capture) {
         FullscreenAcquisition(activity, current.selection, "正在快检，点按屏幕取消。", capture = {
             check(page === current) { "本次快检已中止。" }
@@ -138,13 +187,36 @@ internal fun QuickCheckScreen(
         // 系统返回回调可跨重组保留，处理时读取实际页面，不捕获注册时的快照。
         when (val shown = page) {
             is CheckPage.ChoosePlace -> page = shown.result
-            is CheckPage.Comparison -> page = shown.pending ?: CheckPage.Home
-            is CheckPage.Capture, CheckPage.Home -> Unit
+            is CheckPage.Comparison -> page = shown.pending ?: CheckPage.Home()
+            is CheckPage.Capture, is CheckPage.Home -> Unit
             else -> home()
         }
     }
-    BackHandler(enabled = current != CheckPage.Home, onBack = ::back)
+    BackHandler(enabled = current !is CheckPage.Home, onBack = ::back)
     MaterialTheme(colorScheme = CheckColors) {
+        if (current is CheckPage.Prepare || current is CheckPage.Countdown) {
+            val move: ((Float) -> Unit)? = if (current is CheckPage.Prepare) {
+                { if (page === current) lensX = it }
+            } else null
+            QuickAimGuide(activity, mode, lensX, move) { hasAim ->
+                if (current is CheckPage.Prepare) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CheckHeading("全屏试摆")
+                        TextButton(onClick = ::home) { Text("返回") }
+                    }
+                    CheckNote(current.note)
+                    if (hasAim) LensAdjustment(mode)
+                    CheckButton(if (authorized()) "开始快检" else "申请相机权限", ::start)
+                } else if (current is CheckPage.Countdown) {
+                    Countdown(activity, mode, current.rotation, onCancel = ::home) { if (page === current) page = it }
+                }
+            }
+            return@MaterialTheme
+        }
         Box(
             Modifier.fillMaxSize().background(CheckColors.background).safeDrawingPadding(),
             contentAlignment = Alignment.TopCenter,
@@ -156,8 +228,10 @@ internal fun QuickCheckScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     when (current) {
-                        CheckPage.Home -> {
-                            QuickGuide(mode, { if (page === current) onModeChange(it) }, onTools)
+                        is CheckPage.Home -> {
+                            QuickGuide(mode, { if (page === current) onModeChange(it) }, onTools) {
+                                if (page === current) page = CheckPage.Prepare("试摆不使用相机。如有全屏提示，请先确认。")
+                            }
                             prompt?.let { Text(it, color = CheckColors.primary, fontWeight = FontWeight.Bold) }
                             CheckButton("开始快检", ::start)
                             OutlinedButton(
@@ -169,10 +243,6 @@ internal fun QuickCheckScreen(
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text("试试模拟示例") }
                             CheckNote("全程离线，快检照片只在内存中处理。无需拍人，模拟示例也无需相机。")
-                        }
-                        CheckPage.Countdown -> {
-                            Countdown(activity, mode) { if (page == CheckPage.Countdown) page = it }
-                            OutlinedButton(onClick = ::home, modifier = Modifier.fillMaxWidth()) { Text("取消") }
                         }
                         is CheckPage.Result -> {
                             CheckHeading("本次快检 · ${mode.label}")
@@ -224,7 +294,7 @@ internal fun QuickCheckScreen(
                             CheckButton("重新快检", ::start)
                         }
                         CheckPage.Demo -> QuickDemo()
-                        is CheckPage.Capture -> Unit
+                        is CheckPage.Prepare, is CheckPage.Measuring -> Unit
                     }
                     if (current is CheckPage.Result || current is CheckPage.Retry || current == CheckPage.Demo) {
                         TextButton(onClick = ::home, modifier = Modifier.fillMaxWidth()) { Text("返回首页") }
@@ -243,7 +313,13 @@ internal fun CheckButton(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun Countdown(activity: MainActivity, mode: QuickMode, advance: (CheckPage) -> Unit) {
+private fun Countdown(
+    activity: MainActivity,
+    mode: QuickMode,
+    rotation: Int,
+    onCancel: () -> Unit,
+    advance: (CheckPage) -> Unit,
+) {
     var seconds by remember { mutableIntStateOf(4) }
     fun cancel() {
         advance(CheckPage.Retry("倒计时已中止。请回到应用后重新开始。"))
@@ -272,7 +348,7 @@ private fun Countdown(activity: MainActivity, mode: QuickMode, advance: (CheckPa
                 seconds--
             }
             if (activity.hasWindowFocus() && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                advance(CheckPage.Capture(selection))
+                advance(CheckPage.Capture(selection, rotation))
             } else {
                 cancel()
             }
@@ -282,9 +358,16 @@ private fun Countdown(activity: MainActivity, mode: QuickMode, advance: (CheckPa
             advance(CheckPage.Retry("无法读取前摄。请关闭其他相机应用，检查权限后重试。"))
         }
     }
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(seconds.toString(), style = MaterialTheme.typography.displayLarge, color = CheckColors.primary)
+        OutlinedButton(onClick = onCancel) { Text("取消") }
+    }
     CheckHeading("把屏幕转向镜子")
     Text("${mode.label} · ${mode.distance}", fontWeight = FontWeight.Bold)
-    Text(seconds.toString(), style = MaterialTheme.typography.displayLarge, color = CheckColors.primary)
     Text(mode.aim)
     Text("保持手机与镜面平行，握稳。点阵会亮起两次，等画面恢复再移动。")
     CheckNote("拍摄时点按屏幕或按返回键可取消。")

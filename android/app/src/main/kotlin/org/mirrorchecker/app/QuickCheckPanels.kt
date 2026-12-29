@@ -2,6 +2,7 @@ package org.mirrorchecker.app
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -65,7 +66,12 @@ internal val QuickMode.aim: String
     }
 
 @Composable
-internal fun QuickGuide(mode: QuickMode, onModeChange: (QuickMode) -> Unit, onTools: () -> Unit) {
+internal fun QuickGuide(
+    mode: QuickMode,
+    onModeChange: (QuickMode) -> Unit,
+    onTools: () -> Unit,
+    onPrepare: () -> Unit,
+) {
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -75,7 +81,7 @@ internal fun QuickGuide(mode: QuickMode, onModeChange: (QuickMode) -> Unit, onTo
         TextButton(onClick = onTools) { Text("诊断工具") }
     }
     ModePicker(mode, onModeChange)
-    AimingPanel(mode)
+    AimingPanel(mode, onPrepare)
     GuideStep("1", "竖握手机，屏幕朝向镜子", "前摄在上，机身与镜面平行。前摄偏左或偏右时，对准点往同侧偏一半。")
     GuideStep("2", "对准想检查的位置", mode.aim)
     GuideStep("3", "倒计时 4 秒后，点阵亮起两次", "握稳，等屏幕恢复再移动。拍摄时点按屏幕可取消。")
@@ -112,11 +118,12 @@ private fun ModePicker(mode: QuickMode, onModeChange: (QuickMode) -> Unit) {
 
 // 顶部居中前摄的摆位示意。实际曝光只使用经 Surface 和遮挡校验的 QuickTarget。
 @Composable
-private fun AimingPanel(mode: QuickMode) {
+private fun AimingPanel(mode: QuickMode, onPrepare: () -> Unit) {
     val compact = mode == QuickMode.SMALL_MIRROR
     val gold = Color(0xFFFFD58C)
     Row(
         Modifier.fillMaxWidth().background(Color(0xFF103D3A), RoundedCornerShape(22.dp))
+            .clickable(role = Role.Button, onClick = onPrepare)
             .padding(horizontal = 18.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -133,7 +140,7 @@ private fun AimingPanel(mode: QuickMode) {
                 style = MaterialTheme.typography.bodyMedium.copy(lineBreak = LineBreak.Heading),
             )
             Text(
-                "短线示意对准高度",
+                "全屏试摆",
                 color = gold,
                 style = MaterialTheme.typography.labelLarge.copy(lineBreak = LineBreak.Heading),
             )
