@@ -129,7 +129,7 @@ class QuickNoiseTest {
         val single = read()
         assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
 
-        // 暗斑覆盖底纹，圆心落在相邻两行之间。只有正帧差中多出一套亮点。
+        // 暗斑覆盖底纹。只有正帧差中多出一套亮点。
         for (row in 0..3) for (col in 0..2) dark.drawDot(col, row)
         val result = read()
         assertTrue("底纹中有重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
@@ -161,12 +161,46 @@ class QuickNoiseTest {
 
     @Test
     fun `首张暗帧的竖带与交错底纹可读但其中另有一套小暗斑时要拒读`() {
+        checkVerticalStripes(34)
+    }
+
+    @Test
+    fun `在暗斑之间再加入反向的亮竖纹也不能掩盖副图`() {
+        checkVerticalStripes(43)
+    }
+
+    private fun checkVerticalStripes(stripe: Byte) {
         verifyDarkGrid(texture = { x, y ->
             val phase = x % 16
             val dotted = x % 2 == 0 && y % 2 == 0 && phase != 8 && phase != 10
-            if (phase == 6 || phase == 7 || dotted) 22 else 34
+            when {
+                phase == 11 -> stripe
+                phase == 6 || phase == 7 || dotted -> 22
+                else -> 34
+            }
         }) { col, row ->
             disc(64.0 + col * 16, 200.5 + row * 16, 1.5) { 23 }
+        }
+    }
+
+    @Test
+    fun `明暗斜纹之间仍要检出带亮度起伏的第二套点阵`() {
+        verifyDarkGrid(texture = { x, y ->
+            val u = x % 16
+            val v = (y + 8) % 16
+            when ((u + v) % 16) {
+                in 5..7 -> 22
+                in 11..13 -> 42
+                else -> if ((u + 2 * v) % 5 == 0) 22 else 34
+            }
+        }) { col, row ->
+            val cx = 64 + col * 16
+            val cy = 200 + row * 16
+            for (dy in -2..2) for (dx in -2..2) {
+                if (dx * dx + dy * dy <= 2.5 * 2.5) {
+                    raw8[(cy + dy) * width + cx + dx] = if ((dx + dy) % 2 == 0) 22 else 24
+                }
+            }
         }
     }
 
@@ -187,6 +221,23 @@ class QuickNoiseTest {
         }
         val result = QuickCheck.analyze(dark1, lit1, dark2, lit2)
         assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.SIMILAR)
+    }
+
+    @Test
+    fun `紧邻主图且不重叠的小暗斑不能被当作主图边缘`() {
+        val (dark1, lit1, dark2, lit2) = noisyFrames(seed = 6, noise = 5, litBackground = 37) { centerOn ->
+            grid(220, 18.0, 20.0, 2.8, 152, centerOn)
+        }
+        fun read() = QuickCheck.analyze(dark1, lit1, dark2, lit2)
+        val single = read()
+        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.NARROWER)
+
+        // 圆心横向错开五像素，两套圆斑之间还留着一列背景。
+        for (row in 0..3) for (col in 0..2) {
+            dark1.disc(207.0 + col * 18, 90.5 + row * 20, 1.8) { (it - 10).toByte() }
+        }
+        val result = read()
+        assertTrue("近邻重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
     }
 
     private fun noisyFrames(
