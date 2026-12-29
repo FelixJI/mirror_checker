@@ -757,8 +757,9 @@ object QuickCheck {
                 val largeDifference = before != null && side == LARGE_TILE
                 val patchCenter = largeDifference && noise >= 4 && independent > bright
                 // 缓慢渐变叠加短线也可能产生非零交叉差。只有跨三像素的波动
-                // 大于近邻时，才有额外的缩放颗粒证据。
-                val scaledCenter = largeDifference && coarse > noise
+                // 大于近邻时，才有额外的缩放颗粒证据。原始帧和帧差都可能因
+                // 跨距估噪而提高门槛，尤其暗帧中的小亮斑在正差分里可能消失。
+                val scaledCenter = side == LARGE_TILE && coarse > noise
                 val checkSmall = patchCenter || scaledCenter
                 val patchLimit = (if (patchCenter) signedMiddle else middle) + maxOf(5, noise)
                 val candidateLimit = if (checkSmall) patchLimit - 1 else patchLimit
@@ -787,7 +788,10 @@ object QuickCheck {
                         raisedPatch(x, y, candidateLimit, between = checkSmall)
                     val supported = candidate && (!checkSmall || raisedPatch(x, y, patchLimit, between = patchCenter))
                     if (value < threshold && !(checkCenter && supported)) scores[i] = 0
-                    if (candidate && (patchCenter || (scaledCenter && hasSharpEdges(x, y))) &&
+                    // 原图里大块交替明暗的亮面也能形成重复亮心。补查原图时，
+                    // 中心还须比本分块的背景（第 70 百分位）亮，不能只超过中值。
+                    if (candidate && (before != null || value > level) &&
+                        (patchCenter || (scaledCenter && hasSharpEdges(x, y))) &&
                         peak(x, y, maxOf(value, peakLevel))
                     ) {
                         val near = known.any { hypot(x - it.x, y - it.y) < patchReach }

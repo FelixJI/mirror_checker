@@ -199,6 +199,19 @@ class QuickNoiseTest {
         }
     }
 
+    @Test
+    fun `原始暗帧中明暗方格与短线相交不应误报重影`() {
+        verifyDarkGrid(texture = { x, y ->
+            when {
+                (x + 5) % 3 == 0 && (y + 2) % 5 < 2 -> 19
+                (x / 3 + y / 3) % 2 == 0 -> 31
+                else -> 37
+            }
+        }) { col, row ->
+            disc(64.0 + col * 16, 200.5 + row * 16, 1.5) { 23 }
+        }
+    }
+
     private fun checkVerticalStripes(stripe: Byte) {
         verifyDarkGrid(texture = { x, y ->
             val phase = x % 16
@@ -287,6 +300,30 @@ class QuickNoiseTest {
         verifySmallDots(seed = 3, noise = 4, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true)
     }
 
+    @Test
+    fun `缩放颗粒中仅暗帧变亮的小点阵也要拒读`() {
+        // 暗帧背景 31–37，斑内为 39–45。亮帧减去暗帧后副图变暗。
+        verifySmallDots(
+            seed = 3, noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true, signal = 8,
+        )
+    }
+
+    @Test
+    fun `第二张暗帧里的小亮斑不能因缩放颗粒被忽略`() {
+        verifySmallDots(
+            seed = 183, noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true,
+            signal = 8, extraFrames = 2..2,
+        )
+    }
+
+    @Test
+    fun `四帧都出现相同的小亮斑不能因相减抵消而读出方向`() {
+        verifySmallDots(
+            seed = 59, noise = 4, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true,
+            signal = 8, extraFrames = 0..3,
+        )
+    }
+
     private fun noisyFrames(
         seed: Int, noise: Int, litBackground: Int, scaledNoise: Boolean = false,
         drawGrid: CapturePixels.(Boolean) -> Unit,
@@ -308,16 +345,18 @@ class QuickNoiseTest {
 
     private fun verifySmallDots(
         seed: Int, noise: Int, litBackground: Int, x: Double, y: Double, scaledNoise: Boolean = false,
+        signal: Int = -8, extraFrames: IntRange = 0..0,
     ) {
-        val (dark1, lit1, dark2, lit2) = noisyFrames(seed, noise, litBackground, scaledNoise) { centerOn ->
+        val frames = noisyFrames(seed, noise, litBackground, scaledNoise) { centerOn ->
             grid(220, 34.56, 32.0, 4.5, 152, centerOn)
         }
+        val (dark1, lit1, dark2, lit2) = frames
         fun read() = QuickCheck.analyze(dark1, lit1, dark2, lit2)
         val single = read()
         assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
 
-        for (row in 0..3) for (col in 0..2) {
-            dark1.disc(x + col * 18, y + row * 20, 1.5) { (it - 8).toByte() }
+        for (i in extraFrames) for (row in 0..3) for (col in 0..2) {
+            frames[i].disc(x + col * 18, y + row * 20, 1.5) { (it + signal).toByte() }
         }
         val result = read()
         assertTrue("颗粒中有重影，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
