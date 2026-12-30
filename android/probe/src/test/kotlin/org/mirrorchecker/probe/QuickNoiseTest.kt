@@ -234,6 +234,7 @@ class QuickNoiseTest {
     private fun checkSlantedGrain(
         litBackground: Byte, jitter: Int = 2,
         nextInt: (Int, Int) -> Int = Random(59)::nextInt,
+        flatBands: Boolean = false,
         spot: CapturePixels.(Double, Double) -> Unit,
     ) {
         verifyDarkGrid(litBackground, texture = { x, y ->
@@ -242,12 +243,21 @@ class QuickNoiseTest {
             val phase = (u + v) % 16
             val value = when {
                 phase in 6..7 || (u + 2 * v) % 5 == 0 -> 22
-                phase in 2..5 -> 42 + phase - 2
-                phase in 8..11 -> 49 + phase - 8
+                phase in 2..5 -> if (flatBands) 39 else 42 + phase - 2
+                phase in 8..11 -> if (flatBands) 43 else 49 + phase - 8
                 else -> 34
             }
             (value + nextInt(-jitter, jitter + 1)).toByte()
         }) { col, row -> spot(64.0 + col * 16, 200.0 + row * 16) }
+    }
+
+    @Test
+    fun `亮帧压暗时斜纹交点不能拼成重影但同底上新增的暗斑仍需重拍`() {
+        for (jitter in 0..2) {
+            checkSlantedGrain(
+                20, jitter, nextInt = SplittableRandom(721177)::nextInt, flatBands = true,
+            ) { x, y -> disc(x, y + 0.6, 1.5) { 23 } }
+        }
     }
 
     @Test
@@ -452,6 +462,58 @@ class QuickNoiseTest {
             disc(x, y, 1.54) { 29 }
             disc(x, y, 1.0) { 24 }
             disc(x, y, 1.54) { (it + grain.nextInt(-2, 3)).toByte() }
+        }
+    }
+
+    @Test
+    fun `平坦背景压暗后仍应按局部反差辨认完整的暗斑副图`() {
+        // 斑内帧差从 +4 降到 +3、+2 或 −2，斑点相对背景仍高出十二或十六级。
+        for ((background, spot) in listOf(26 to 22, 25 to 22, 20 to 18, 16 to 18)) {
+            verifyDarkGrid(background.toByte(), texture = { _, _ -> 34 }) { col, row ->
+                disc(64.0 + col * 20, 190.5 + row * 20, 2.8) { spot.toByte() }
+            }
+        }
+    }
+
+    @Test
+    fun `四帧都有轻微颗粒时第二次曝光的负差里也能辨认暗斑点阵`() {
+        val noise = SplittableRandom(12894127)
+        val frames = List(4) { primaryFrame(it + 1, 16) }
+        for (frame in frames) {
+            val pixels = frame.raw8
+            for (i in pixels.indices) pixels[i] = (pixels[i] + noise.nextInt(-2, 3)).toByte()
+        }
+        fun read() = QuickCheck.analyze(frames[0], frames[1], frames[2], frames[3])
+        val single = read()
+        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
+        for (row in 0..3) for (col in 0..2) {
+            frames[2].disc(64.0 + col * 20, 190.5 + row * 20, 2.8) { (it - 12).toByte() }
+        }
+        val result = read()
+        assertTrue(result.toString(), result is QuickResult.Retry && "重影" in result.advice)
+    }
+
+    @Test
+    fun `缺一行后相邻行再缺中点仍有八个对齐的副斑`() {
+        for (missing in 0..1) {
+            verifyDarkGrid(texture = { _, _ -> 34 }) { col, row ->
+                if (row != 2 && !(row == missing && col == 1)) {
+                    disc(80.0 + 16 * col, 198.0 + 16 * row, 2.24) { 18 }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `倾斜的副图每行只剩两个光斑时也能核对八个实测位置`() {
+        val missing = listOf(2, 1, 0, 1)
+        val angle = 22 * PI / 180
+        verifyDarkGrid(texture = { _, _ -> 34 }) { col, row ->
+            if (col != missing[row]) {
+                val u = 16.0 * (col - 1)
+                val v = 16.0 * (row - 1.5)
+                disc(96 + u * cos(angle) - v * sin(angle), 222 + u * sin(angle) + v * cos(angle), 2.24) { 18 }
+            }
         }
     }
 

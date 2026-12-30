@@ -525,14 +525,14 @@ object QuickCheck {
                 val low = quantile(n / 20) - 255
                 val high = quantile(n * 19 / 20) - 255
                 val margin = if (correlated) 6 else 4
-                return maxOf(4, high + maxOf(margin, 3 * (high - low) / 4))
+                return high + maxOf(margin, 3 * (high - low) / 4)
             }
 
             // 交错底纹会抬高交叉差，八像素小圆的 3×3 均值又会被背景拉低。
             // 只保留属于完整 2×2 亮块的像素，去掉粘连的细线。仍须连成至少六个像素的光斑。
             fun inBrightBlock(x: Int, y: Int, limit: Int): Boolean {
                 val i = y * width + x
-                fun bright(j: Int) = signal(j) >= limit
+                fun bright(j: Int) = change(j) >= limit
                 fun filled(dx: Int): Boolean {
                     if (!bright(i + dx)) return false
                     return (y > 0 && bright(i - width) && bright(i - width + dx)) ||
@@ -861,12 +861,18 @@ object QuickCheck {
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
                 val peakLevel = if (scaledCenter) middle + 7 else patchLimit
-                val blockLimit = if (before != null && bright >= 4) {
+                // 自动曝光可能让整块帧差为负。大分块即使没有正向亮端，也按带符号的
+                // 局部背景查 2×2 亮块。小分块仍至少要有四级正差，避免把亮纹切成碎斑。
+                val dimmed = largeDifference && signedMiddle < 0
+                val blockLimit = if (before != null && (bright >= 4 || dimmed)) {
                     val limit = blockThreshold(x0, y0, x1, y1, correlated = coarse > 0)
                     // 连续亮条也能填满 2×2。暗端平稳或交叉差较大时，限制亮条对门槛的影响。
-                    // 暗端跨度取两倍，至少留七级，且亮块内每个像素的帧差至少为四。
+                    // 暗端跨度取两倍，至少留七级。
                     val ceiling = signedMiddle + maxOf(7, 2 * darkSpread)
-                    if (noise >= darkSpread) minOf(limit, maxOf(4, ceiling)) else limit
+                    // 低于原正差下限时，每个像素相对背景的反差还应超过交叉差中值，
+                    // 避免交错的斜纹被分割成成排的亮块。原本够亮的斑不提高门槛。
+                    val minimum = if (dimmed) minOf(4, signedMiddle + maxOf(4, noise + 1)) else 4
+                    maxOf(minimum, if (noise >= darkSpread) minOf(limit, ceiling) else limit)
                 } else 256
                 // 被普通门槛过滤的亮心须高出背景中值至少八级，同时超过较亮的背景纹理。
                 val coreLimit = maxOf(middle + 8, level + 2)
@@ -906,7 +912,7 @@ object QuickCheck {
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
                     if (value in coreLimit..threshold) checkCore = true
                     var flags = if (value >= floor && peak(x, y, value)) PEAK_MASK else 0
-                    if (value >= blockLimit && inBrightBlock(x, y, blockLimit)) {
+                    if (signed >= blockLimit && inBrightBlock(x, y, blockLimit)) {
                         flags = flags or BLOCK_MASK
                         hasBlocks = true
                     }
@@ -995,43 +1001,42 @@ object QuickCheck {
             return repeated(centers, SOFT_RADIUS / radiusFraction.start)
         }
 
-        // 一整行被亮纹盖住时，纵向只剩三对相邻点。要求它们组成三列，
-        // 并在同一侧隔一行的位置再找到至少两个实测点，不填补缺失的光斑。
-        private fun separatedRow(
-            points: List<Point>, starts: List<Point>, step: Point, tolerance: Double, maxPitch: Double,
+        // 把实测亮心投到两条近似正交的位移上。原点右方和下方各有一个已知点，
+        // 因此三列四行的点阵只可能覆盖列 −1..2、行 −2..3 中的六个窗口之一。
+        // 每个位置只记一次，既不补点也不把相邻窗口的散点拼起来。
+        private fun partialGrid(
+            points: List<Point>, origin: Point, across: Point, down: Point, tolerance: Double,
         ): Boolean {
-            val pitch = step.length
-            // 行可能旋转，按 y 排列的第二个点未必在两端中间。
-            fun aligned(a: Point, b: Point, c: Point): Boolean {
-                // 用两端估计一格，再核对中点。直接比较相邻两段会把中点偏差放大一倍。
-                val across = Point((c.x - a.x) / 2, (c.y - a.y) / 2)
-                return across.length in 12.0..maxPitch && abs(across.length - pitch) < 0.3 * pitch &&
-                    abs(step.dot(across)) < 0.2 * pitch * pitch && ((b - a) - across).length <= tolerance
-            }
-            val (a, b, c) = starts
-            if (!aligned(a, b, c) && !aligned(b, a, c) && !aligned(a, c, b)) return false
-            // 每对的起点在第 0 行，终点在第 1 行。第三排只能落在 −2 或 3，
-            // 距最近一排两格，沿用每格的误差余量。两点要在同一侧。
-            val gapTolerance = 2 * tolerance
-            fun supported(offset: Int) = starts.count { p ->
-                val x = p.x + offset * step.x
-                val y = p.y + offset * step.y
-                points.any { q ->
-                    val dx = q.x - x
-                    val dy = q.y - y
-                    dx * dx + dy * dy <= gapTolerance * gapTolerance
+            val det = across.x * down.y - across.y * down.x
+            var cells = 0
+            for (p in points) {
+                val x = p.x - origin.x
+                val y = p.y - origin.y
+                val col = ((x * down.y - y * down.x) / det).roundToInt()
+                if (col !in -1..2) continue
+                val row = ((across.x * y - across.y * x) / det).roundToInt()
+                if (row !in -2..3) continue
+                val dx = x - col * across.x - row * down.x
+                val dy = y - col * across.y - row * down.y
+                if (dx * dx + dy * dy <= tolerance * tolerance) {
+                    cells = cells or (1 shl ((row + 2) * 4 + col + 1))
                 }
-            } >= 2
-            return supported(-2) || supported(3)
+            }
+            if (cells.countOneBits() < 8) return false
+            for (y in 0..2) for (x in 0..1) {
+                val window = 0b0111_0111_0111_0111 shl (y * 4 + x)
+                if ((cells and window).countOneBits() >= 8) return true
+            }
+            return false
         }
 
-        // 两套图可能共用中心或一些光点，不能要求内点全部可见。至少八个剩余光斑中，
-        // 若有两种近似正交、长度相近的位移各出现四次，或能确认隔行点阵，就重拍。
+        // 两套图可能共用中心或一些光点。检查两种近似正交、长度相近的位移
+        // 是否各出现四次。缺行或缺列时，另查能否在一个三列四行窗口内实测到八个点。
         // 距离和容差是像素域的重拍条件。按 y 排序后只查目标行附近，限制搜索量。
         private fun repeated(points: List<Point>, maxPitch: Double = 180.0): Boolean {
             if (points.size < 8) return false
             val steps = ArrayList<Point>()
-            val pairStarts = ArrayList<Point>(4)
+            var fits = 0
             var start = 0
             for (i in points.indices) {
                 while (points[i].y - points[start].y > maxPitch) start++
@@ -1041,8 +1046,7 @@ object QuickCheck {
                     if (pitch !in 12.0..maxPitch) continue
                     val tolerance = maxOf(1.75, 0.08 * pitch)
                     val d2 = tolerance * tolerance
-                    if (steps.any { (it - step).length < tolerance }) continue
-                    pairStarts.clear()
+                    var pairs = 0
                     var first = 0
                     // 三列四行的最远两点相隔两列、三行。即使横纵距相差约三成，
                     // 五个点距仍能容纳整组。不能把画面远端的巧合间距拼进来。
@@ -1061,14 +1065,31 @@ object QuickCheck {
                             if (dy > tolerance) break
                             val dx = points[k].x - tx
                             if (dx * dx + dy * dy <= d2) {
-                                pairStarts.add(p)
+                                pairs++
                                 break
                             }
                         }
-                        if (pairStarts.size >= 4) break
+                        if (pairs >= 4) break
                     }
-                    if (pairStarts.size == 3 && separatedRow(points, pairStarts, step, tolerance, maxPitch)) return true
-                    if (pairStarts.size < 4) continue
+                    // 八点分到三列时，至少有两对纵向相邻点。取一对作纵轴，
+                    // 同排另一点可以在一格或两格外。相同位移也要核对不同的起点。
+                    if (pairs < 2) continue
+                    for (q in points) {
+                        val dx = q.x - origin.x
+                        val dy = q.y - origin.y
+                        val span = hypot(dx, dy)
+                        val columns = if (span > 1.3 * pitch) 2 else 1
+                        val columnPitch = span / columns
+                        if (columnPitch !in 12.0..maxPitch || abs(columnPitch - pitch) >= 0.3 * pitch ||
+                            abs(step.x * dx + step.y * dy) >= columns * 0.2 * pitch * pitch
+                        ) continue
+                        // 每次最多投影 192 个亮心，限制整组拟合次数，超限重拍。
+                        if (++fits > MAX_EXTRA_SPOTS * MAX_EXTRA_SPOTS) return true
+                        val across = Point(dx / columns, dy / columns)
+                        // 跨行推算时起点和步长都有取整误差，给单步容差额外留一半余量。
+                        if (partialGrid(points, origin, across, step, 1.5 * tolerance)) return true
+                    }
+                    if (pairs < 4 || steps.any { (it - step).length < tolerance }) continue
                     if (steps.any { abs(it.length - pitch) < 0.3 * pitch && abs(step.dot(it)) < 0.2 * pitch * pitch }) {
                         return true
                     }
