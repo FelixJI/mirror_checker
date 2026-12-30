@@ -482,6 +482,120 @@ class QuickNoiseTest {
     }
 
     @Test
+    fun `缓坡中的副斑不能把自身算进亮端而漏过另一种分块的复核`() {
+        for (radius in listOf(4.5, 5.0)) {
+            verifyDarkGrid(16, texture = { x, _ -> (26 + x / 7).toByte() }) { col, row ->
+                disc(48.0 + 32 * col, 176.5 + 32 * row, radius) { (it - 16).toByte() }
+            }
+        }
+    }
+
+    @Test
+    fun `大副斑跨过分块边界时仍能和同底单图区分`() {
+        verifyDarkGrid(20, texture = { x, _ -> (26 + minOf(x, 223 - x) / 7).toByte() }) { col, row ->
+            disc(64.0 + 32 * col, 192.5 + 32 * row, 4.8) { (it - 12).toByte() }
+        }
+    }
+
+    @Test
+    fun `圆点占据大半个局部窗口也不能用圆内亮度估算背景`() {
+        verifyDarkGrid(16, texture = { x, _ -> (26 + x / 7).toByte() }) { col, row ->
+            disc(30.0 + 80 * col, 104.5 + 80 * row, 11.2) { (it - 16).toByte() }
+        }
+    }
+
+    @Test
+    fun `第二张暗帧的斜向阴影可读但横跨阴影的柔边副图要重拍`() {
+        fun read(strength: Int): QuickResult {
+            val noise = SplittableRandom(568050)
+            val frames = (1..4).map { n ->
+                val image = primaryFrame(n, litBackground = 16)
+                val w = image.width
+                for (i in image.raw8.indices) {
+                    val x = i % w
+                    val y = i / w
+                    val band = if (n == 3 && x < w / 2 && (x + y / 3) / 41 % 2 == 0) 15 else 0
+                    image.raw8[i] = (image.raw8[i] + band + noise.nextInt(-1, 2)).toByte()
+                }
+                image
+            }
+            val dark = frames[2]
+            val angle = -63.28 * PI / 180
+            for (row in 0..3) for (col in -1..1) {
+                val dx = 1.08 * 36 * col
+                val dy = 36 * (row - 1.5)
+                val cx = 108.4 + dx * cos(angle) - dy * sin(angle)
+                val cy = 222.5 + dx * sin(angle) + dy * cos(angle)
+                for (y in cy.toInt() - 6..cy.toInt() + 6) for (x in cx.toInt() - 6..cx.toInt() + 6) {
+                    val distance = kotlin.math.hypot(x - cx, y - cy)
+                    val coverage = (0.5 + (36 * 0.14 - distance) / 1.6).coerceIn(0.0, 1.0)
+                    val i = y * dark.width + x
+                    dark.raw8[i] = (dark.raw8[i] - (strength * coverage).roundToInt()).toByte()
+                }
+            }
+            return QuickCheck.analyze(frames[0], frames[1], frames[2], frames[3])
+        }
+        val single = read(0)
+        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
+        for (strength in listOf(12, 16)) {
+            val result = read(strength)
+            assertTrue("斑内降低 $strength 级，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
+        }
+    }
+
+    @Test
+    fun `缓坡上四帧各有两级颗粒时要拦住大副斑`() {
+        val grain = SplittableRandom(2963285)
+        val frames = (1..4).map { n ->
+            val image = primaryFrame(n, litBackground = 16)
+            for (i in image.raw8.indices) {
+                val x = i % image.width
+                val bias = if (n == 1 && x < image.width / 2) x / 7 - 8 else 0
+                image.raw8[i] = (image.raw8[i] + bias + grain.nextInt(-2, 3)).toByte()
+            }
+            image
+        }
+        fun read() = QuickCheck.analyze(frames[0], frames[1], frames[2], frames[3])
+        val single = read()
+        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
+        for (row in 0..3) for (col in -1..1) {
+            frames[0].disc(106.0 + 34 * col, 218.5 + 34 * (row - 1.5), 34 * 0.14) { (it - 16).toByte() }
+        }
+        val pair = read()
+        assertTrue(pair.toString(), pair is QuickResult.Retry && "重影" in pair.advice)
+    }
+
+    @Test
+    fun `横向亮纹延伸到平坦区时纹理上的颗粒不能拼成另一套圆点`() {
+        val frames = (1..4).map { n ->
+            val image = primaryFrame(n, litBackground = 20)
+            if (n % 2 == 1) {
+                image.raw8.fill(24)
+            } else {
+                val grain = SplittableRandom(71972532)
+                for (y in 0 until image.height) {
+                    val band = y % 8
+                    val value = if (band in 3..6) 9 + 6 * band else 20
+                    for (x in 0 until 160) {
+                        image.raw8[y * image.width + x] = (value + grain.nextInt(-4, 5)).toByte()
+                    }
+                }
+            }
+            image
+        }
+        fun read() = QuickCheck.analyze(frames[0], frames[1], frames[2], frames[3])
+        val single = read()
+        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
+        for (lit in listOf(frames[1], frames[3])) {
+            for (row in 0..3) for (col in 0..2) {
+                lit.disc(64.0 + 14 * col, 200.5 + 16 * row, 2.0) { 55 }
+            }
+        }
+        val pair = read()
+        assertTrue(pair.toString(), pair is QuickResult.Retry && "重影" in pair.advice)
+    }
+
+    @Test
     fun `小分块拟合超限后不能因另一种分块没有候选而放行`() {
         val size = 672
         fun frame(index: Int): CapturePixels {

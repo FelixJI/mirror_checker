@@ -382,6 +382,8 @@ object QuickCheck {
         private val softCenters = ArrayList<Point>()
         // 帧差和 2×2 最小帧差取 -255..255，计数时平移到非负。交叉差绝对值沿用 0..255。
         private val hist = IntArray(511)
+        // 同一张图里可能有不同尺寸的圆。每档扩大一倍，中间加一档，减少恰好采到斑内或邻斑。
+        private val peakOffsets = intArrayOf(4, 6, 8, 12, 16, 24, 32)
 
         private fun quantile(rank: Int): Int {
             var count = 0
@@ -502,6 +504,25 @@ object QuickCheck {
                 val halfPixelLimit = 8 * (limit + 1)
                 if (y + 2 < height && common + bottom + sample(i + 2 * width) >= halfPixelLimit) return true
                 return x + 2 < width && common + right + sample(i + 2) >= halfPixelLimit
+            }
+
+            // 缓坡上的大圆可能占满小分块，连背景中值都取到斑内。直接查带符号的帧差。
+            // 同一个跨度、四条直径的两端都须至少低三级，且每对平均低七级。
+            // 两侧可以不等亮，但沿着连续亮条的方向不应满足条件。
+            fun localPeak(x: Int, y: Int, value: Int): Boolean {
+                val i = y * width + x
+                fun below(offset: Int): Boolean {
+                    val a = value - change(i - offset)
+                    val b = value - change(i + offset)
+                    return minOf(a, b) >= 3 && a + b >= 14
+                }
+                for (distance in peakOffsets) {
+                    if (x < distance || y < distance || x + distance >= width || y + distance >= height) break
+                    if (below(distance) && below(distance * width) &&
+                        below(distance * (width - 1)) && below(distance * (width + 1))
+                    ) return true
+                }
+                return false
             }
 
             // 用每个 2×2 中最小的帧差衡量四个像素一起变亮的程度。负值也计入，
@@ -805,8 +826,9 @@ object QuickCheck {
                 val flat = (if (middle == 0) zeros else hist[middle + 255]) > n * 3 / 5
                 // 明、暗条纹并存时，两端的分位数都可能落到条纹里。取至少约三分之一
                 // 像素所在的最窄区间，估计背景或条纹自身的波动。留一倍余量。
+                val signedDark = if (before == null) 0 else quantile(n / 20) - 255
                 val darkSpread = if (before == null) 0 else minOf(
-                    signedMiddle - (quantile(n / 20) - 255),
+                    signedMiddle - signedDark,
                     2 * denseWidth(maxOf(1, n / 3)),
                 )
                 val largeDifference = before != null && side == LARGE_TILE
@@ -817,6 +839,10 @@ object QuickCheck {
                 val checkNoise = spread != 0 || !flat || (before != null && bright >= 4) ||
                     (before != null && signedBright - signedMiddle >= 4)
                 val noise = if (checkNoise) noiseLevel(frame, before, x0, y0, x1, y1) else 0
+                // 平坦背景可能占大半块，交叉差中值看不出另一侧条纹上的颗粒。
+                // 此时复用刚算出的相邻交叉差直方图，第 95 百分位明显偏大就不额外补亮心。
+                val mixedGrain = largeDifference && checkNoise && flat &&
+                    quantile((x1 - x0 - 1) * (y1 - y0 - 1) * 19 / 20) >= maxOf(5, noise * 4)
                 // 独立颗粒在相减后更明显。若交错纹抬高了交叉差，取中值到暗端的跨度封顶。
                 // 两者都用未截断的帧差，亮屏使相机自动压暗时也能估计背景起伏。
                 val jitter = minOf(noise, darkSpread)
@@ -874,6 +900,11 @@ object QuickCheck {
                     val minimum = if (dimmed) minOf(4, signedMiddle + maxOf(4, noise + 1)) else 4
                     maxOf(minimum, if (noise >= darkSpread) minOf(limit, ceiling) else limit)
                 } else 256
+                // 只在低颗粒的大分块补查，避免把纹理的随机起伏当成亮心。
+                // 暗端只用于跳过明显不够亮的像素，是否高出周围仍由四条直径决定。
+                val localPeakLimit = if (largeDifference && noise <= 3 && coarse <= 2 && !mixedGrain) {
+                    signedDark + 7
+                } else 256
                 // 被普通门槛过滤的亮心须高出背景中值至少八级，同时超过较亮的背景纹理。
                 val coreLimit = maxOf(middle + 8, level + 2)
                 var checkCore = false
@@ -911,7 +942,9 @@ object QuickCheck {
                     }
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
                     if (value in coreLimit..threshold) checkCore = true
-                    var flags = if (value >= floor && peak(x, y, value)) PEAK_MASK else 0
+                    val isPeak = (value >= floor && peak(x, y, value)) ||
+                        (signed >= localPeakLimit && localPeak(x, y, signed))
+                    var flags = if (isPeak) PEAK_MASK else 0
                     if (signed >= blockLimit && inBrightBlock(x, y, blockLimit)) {
                         flags = flags or BLOCK_MASK
                         hasBlocks = true
