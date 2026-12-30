@@ -813,9 +813,9 @@ object QuickCheck {
                 // 六个相邻颗粒更容易偶然连成小斑。用最密集四分之一的跨度估计同一底色的起伏。
                 val compactSpan = if (largeDifference) denseWidth(maxOf(1, n / 4)) else 0
                 // 负帧差截为零、分位数取到同一级时，spread 可能为零。
-                // 即使亮端也被截成零，大分块仍需按带符号的分位数判断亮端是否高出背景至少四级。
+                // 所有分块都按带符号的分位数复核亮端，避免在负差区域把斜纹交点当成光斑。
                 val checkNoise = spread != 0 || !flat || (before != null && bright >= 4) ||
-                    (largeDifference && signedBright - signedMiddle >= 4)
+                    (before != null && signedBright - signedMiddle >= 4)
                 val noise = if (checkNoise) noiseLevel(frame, before, x0, y0, x1, y1) else 0
                 // 独立颗粒在相减后更明显。若交错纹抬高了交叉差，取中值到暗端的跨度封顶。
                 // 两者都用未截断的帧差，亮屏使相机自动压暗时也能估计背景起伏。
@@ -861,9 +861,9 @@ object QuickCheck {
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
                 val peakLevel = if (scaledCenter) middle + 7 else patchLimit
-                // 自动曝光可能让整块帧差为负。大分块即使没有正向亮端，也按带符号的
-                // 局部背景查 2×2 亮块。小分块仍至少要有四级正差，避免把亮纹切成碎斑。
-                val dimmed = largeDifference && signedMiddle < 0
+                // 自动曝光可使整块帧差为负。缓慢的明暗变化会抬高大分块的门槛，
+                // 小分块也要按带符号的局部背景查 2×2 亮块，仍须换一种分块复核。
+                val dimmed = before != null && signedMiddle < 0
                 val blockLimit = if (before != null && (bright >= 4 || dimmed)) {
                     val limit = blockThreshold(x0, y0, x1, y1, correlated = coarse > 0)
                     // 连续亮条也能填满 2×2。暗端平稳或交叉差较大时，限制亮条对门槛的影响。
@@ -989,7 +989,8 @@ object QuickCheck {
             if (!collect(peaks, secondary = true)) return null
             if (hasBlocks && !collect(regions, secondary = true)) return null
             centers.sortBy { it.y }
-            if (repeated(centers)) return true
+            val match = repeated(centers)
+            if (match != false) return match
             // 小亮心只参与符合其尺寸的短点距检查，避免长纹上的噪点相隔很远仍被配对。
             // 两类候选各自限量，短点距复核完整检查两者的并集，最多 2 × MAX_EXTRA_SPOTS。
             val size = centers.size
@@ -1032,8 +1033,8 @@ object QuickCheck {
 
         // 两套图可能共用中心或一些光点。检查两种近似正交、长度相近的位移
         // 是否各出现四次。缺行或缺列时，另查能否在一个三列四行窗口内实测到八个点。
-        // 距离和容差是像素域的重拍条件。按 y 排序后只查目标行附近，限制搜索量。
-        private fun repeated(points: List<Point>, maxPitch: Double = 180.0): Boolean {
+        // 按 y 排序后只查目标行附近。拟合超限返回 null，不能由另一种分块的阴性结果覆盖。
+        private fun repeated(points: List<Point>, maxPitch: Double = 180.0): Boolean? {
             if (points.size < 8) return false
             val steps = ArrayList<Point>()
             var fits = 0
@@ -1084,7 +1085,7 @@ object QuickCheck {
                             abs(step.x * dx + step.y * dy) >= columns * 0.2 * pitch * pitch
                         ) continue
                         // 每次最多投影 192 个亮心，限制整组拟合次数，超限重拍。
-                        if (++fits > MAX_EXTRA_SPOTS * MAX_EXTRA_SPOTS) return true
+                        if (++fits > MAX_EXTRA_SPOTS * MAX_EXTRA_SPOTS) return null
                         val across = Point(dx / columns, dy / columns)
                         // 跨行推算时起点和步长都有取整误差，给单步容差额外留一半余量。
                         if (partialGrid(points, origin, across, step, 1.5 * tolerance)) return true

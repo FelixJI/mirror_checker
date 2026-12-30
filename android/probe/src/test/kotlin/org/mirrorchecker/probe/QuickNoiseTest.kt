@@ -466,6 +466,53 @@ class QuickNoiseTest {
     }
 
     @Test
+    fun `暗帧缓慢变亮时不能用整块的亮度跨度掩盖局部暗斑`() {
+        for ((background, contrast) in listOf(20 to 16, 28 to 12)) {
+            verifyDarkGrid(background.toByte(), texture = { x, _ -> (26 + x / 7).toByte() }) { col, row ->
+                disc(64.0 + 20 * col, 190.5 + 20 * row, 2.8) { (it - contrast).toByte() }
+            }
+        }
+    }
+
+    @Test
+    fun `暗帧沿水平方向先变亮再变暗仍能识别负帧差中的副图`() {
+        verifyDarkGrid(16, texture = { x, _ -> (26 + minOf(x, 223 - x) / 7).toByte() }) { col, row ->
+            disc(64.0 + 20 * col, 190.5 + 20 * row, 2.8) { (it - 12).toByte() }
+        }
+    }
+
+    @Test
+    fun `小分块拟合超限后不能因另一种分块没有候选而放行`() {
+        val size = 672
+        fun frame(index: Int): CapturePixels {
+            val lit = index % 2 == 0
+            val image = CapturePixels(index.toLong(), size, size, ByteArray(size * size) { if (lit) 37 else 34 })
+            if (lit) image.grid(520, 34.56, 32.0, 4.5, 152, centerOn = index == 4)
+            return image
+        }
+        for (columns in listOf(0, 8, 9, 10)) {
+            val dark = frame(1)
+            // 两条水平带恰好占满 32 像素分块，换用 24 像素分块时会连同带外背景一起估噪。
+            for (y in 0 until size) {
+                if (y !in 32..63 && y !in 320..351) dark.raw8.fill(30, y * size, y * size + 384)
+            }
+            // 三簇 3×2 的小块。每加一列多出 9 个候选，均未超过单组的 96 点上限。
+            for ((left, top) in listOf(64 to 44, 208 to 44, 64 to 332)) {
+                for (col in 0 until columns) for (row in 0..2) for (dy in 0..1) {
+                    val start = (top + row * 3 + dy) * size + left + col * 4
+                    dark.raw8.fill(30, start, start + 3)
+                }
+            }
+            val result = QuickCheck.analyze(dark, frame(2), frame(3), frame(4))
+            if (columns <= 8) {
+                assertTrue(result.toString(), result is QuickResult.Reading && result.direction == Direction.WIDER)
+            } else {
+                assertTrue("${columns * 9} 个小块的拟合已超限，实际为 $result", result is QuickResult.Retry && "重影" in result.advice)
+            }
+        }
+    }
+
+    @Test
     fun `平坦背景压暗后仍应按局部反差辨认完整的暗斑副图`() {
         // 斑内帧差从 +4 降到 +3、+2 或 −2，斑点相对背景仍高出十二或十六级。
         for ((background, spot) in listOf(26 to 22, 25 to 22, 20 to 18, 16 to 18)) {
