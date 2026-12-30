@@ -10,6 +10,7 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
+import kotlin.random.asKotlinRandom
 
 class QuickNoiseTest {
     private fun scaledBackground(
@@ -482,6 +483,47 @@ class QuickNoiseTest {
     }
 
     @Test
+    fun `画面左缘的细纹不能遮住远处的弱副图`() {
+        for (width in listOf(5, 6)) {
+            verifyDarkGrid(16, texture = { x, y ->
+                val stripe = when {
+                    x >= width -> 0
+                    (x + y) % 2 == 0 -> 2
+                    else -> -2
+                }
+                (26 + x / 7 + stripe).toByte()
+            }) { col, row ->
+                disc(48.0 + 32 * col, 176.5 + 32 * row, 4.5) { (it - 12).toByte() }
+            }
+        }
+    }
+
+    @Test
+    fun `两侧有独立颗粒且中间平滑时仍能区分单图和双图`() {
+        val noise = SplittableRandom(764495)
+        verifyDarkGrid(16, texture = { x, _ ->
+            val grain = if (x < 21 || x >= 203) noise.nextInt(-4, 5) else 0
+            (26 + minOf(x, 223 - x) / 7 + grain).toByte()
+        }) { col, row ->
+            disc(48.0 + 32 * col, 176.5 + 32 * row, 4.5) { (it - 16).toByte() }
+        }
+    }
+
+    @Test
+    fun `纹理围住一块平滑区域时区内的副图仍应重拍`() {
+        verifyDarkGrid(20, texture = { x, y ->
+            val frame = when {
+                x in 48..144 && y in 176..305 -> 0
+                (x + y) % 2 == 0 -> 2
+                else -> -2
+            }
+            (26 + minOf(x, 223 - x) / 7 + frame).toByte()
+        }) { col, row ->
+            disc(64.0 + 32 * col, 192.5 + 32 * row, 4.5) { (it - 12).toByte() }
+        }
+    }
+
+    @Test
     fun `缓坡中的副斑不能把自身算进亮端而漏过另一种分块的复核`() {
         for (radius in listOf(4.5, 5.0)) {
             verifyDarkGrid(16, texture = { x, _ -> (26 + x / 7).toByte() }) { col, row ->
@@ -545,24 +587,39 @@ class QuickNoiseTest {
 
     @Test
     fun `缓坡上四帧各有两级颗粒时要拦住大副斑`() {
-        val grain = SplittableRandom(2963285)
+        checkSlopingFrame(2, reversed = false)
+    }
+
+    @Test
+    fun `缓坡上的独立颗粒不能拼成副图也不能盖住副图`() {
+        for (noise in listOf(3, 5)) {
+            checkSlopingFrame(noise, reversed = false)
+            checkSlopingFrame(noise, reversed = true)
+        }
+    }
+
+    private fun checkSlopingFrame(noise: Int, reversed: Boolean) {
+        val grain = SplittableRandom(if (reversed) 2964256 else 2963285)
         val frames = (1..4).map { n ->
             val image = primaryFrame(n, litBackground = 16)
+            val half = image.width / 2
             for (i in image.raw8.indices) {
                 val x = i % image.width
-                val bias = if (n == 1 && x < image.width / 2) x / 7 - 8 else 0
-                image.raw8[i] = (image.raw8[i] + bias + grain.nextInt(-2, 3)).toByte()
+                val distance = if (reversed) half - 1 - x else x
+                val bias = if (n == 1 && x < half) distance / 7 - 8 else 0
+                image.raw8[i] = (image.raw8[i] + bias + grain.nextInt(-noise, noise + 1)).toByte()
             }
             image
         }
         fun read() = QuickCheck.analyze(frames[0], frames[1], frames[2], frames[3])
+        val context = "颗粒 ±$noise，反向 $reversed"
         val single = read()
-        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
+        assertTrue("$context $single", single is QuickResult.Reading && single.direction == Direction.WIDER)
         for (row in 0..3) for (col in -1..1) {
             frames[0].disc(106.0 + 34 * col, 218.5 + 34 * (row - 1.5), 34 * 0.14) { (it - 16).toByte() }
         }
         val pair = read()
-        assertTrue(pair.toString(), pair is QuickResult.Retry && "重影" in pair.advice)
+        assertTrue("$context $pair", pair is QuickResult.Retry && "重影" in pair.advice)
     }
 
     @Test
@@ -861,17 +918,41 @@ class QuickNoiseTest {
 
     @Test
     fun `四帧独立颗粒中仍要识别首张暗帧里仅暗八级的小暗斑点阵`() {
-        verifySmallDots(seed = 3, noise = 5, litBackground = 37, x = 45.0, y = 85.5)
+        verifySmallDots(random = Random(3), noise = 5, litBackground = 37, x = 45.0, y = 85.5)
+    }
+
+    @Test
+    fun `不同的独立颗粒序列不能把小暗斑当成缓坡滤掉`() {
+        verifySmallDots(
+            random = java.util.Random(3).asKotlinRandom(), noise = 5, litBackground = 37, x = 45.0, y = 85.5,
+        )
+    }
+
+    @Test
+    fun `八级弱亮斑只在首暗帧或同时出现在第一对帧时仍要重拍`() {
+        val (dark1, lit1, dark2, lit2) = noisyFrames(Random(3), 5, 37) { centerOn ->
+            grid(220, 34.56, 32.0, 4.5, 152, centerOn)
+        }
+        fun read() = QuickCheck.analyze(dark1, lit1, dark2, lit2)
+        val single = read()
+        assertTrue(single.toString(), single is QuickResult.Reading && single.direction == Direction.WIDER)
+
+        // 先在暗帧增亮，副斑在帧差中变暗。再把同一副图加到亮帧，差分会抵消它。
+        for (frame in listOf(dark1, lit1)) {
+            frame.grid(64, 36.0, 36.0, 5.04, 8, centerOn = false)
+            val result = read()
+            assertTrue(result.toString(), result is QuickResult.Retry && "重影" in result.advice)
+        }
     }
 
     @Test
     fun `亮屏背景被压暗时不能漏掉小暗斑也不能误拒单图`() {
-        verifySmallDots(seed = 423, noise = 4, litBackground = 32, x = 53.5, y = 94.0)
+        verifySmallDots(random = Random(423), noise = 4, litBackground = 32, x = 53.5, y = 94.0)
     }
 
     @Test
     fun `小点阵的主图边缘不能再拼成一套重影`() {
-        val (dark1, lit1, dark2, lit2) = noisyFrames(seed = 3, noise = 5, litBackground = 37) { centerOn ->
+        val (dark1, lit1, dark2, lit2) = noisyFrames(random = Random(3), noise = 5, litBackground = 37) { centerOn ->
             grid(220, 20.0, 20.0, 2.8, 152, centerOn)
         }
         val result = QuickCheck.analyze(dark1, lit1, dark2, lit2)
@@ -891,7 +972,7 @@ class QuickNoiseTest {
     private fun verifyNearDots(
         seed: Int, noise: Int, scaledNoise: Boolean, x: Double, radius: Double, signal: Int,
     ) {
-        val (dark1, lit1, dark2, lit2) = noisyFrames(seed, noise, 37, scaledNoise) { centerOn ->
+        val (dark1, lit1, dark2, lit2) = noisyFrames(Random(seed), noise, 37, scaledNoise) { centerOn ->
             grid(220, 18.0, 20.0, 2.8, 152, centerOn)
         }
         fun read() = QuickCheck.analyze(dark1, lit1, dark2, lit2)
@@ -908,22 +989,22 @@ class QuickNoiseTest {
 
     @Test
     fun `双线性放大的颗粒可读但另有八级小暗斑点阵时要拒读`() {
-        verifySmallDots(seed = 59, noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true)
-        verifySmallDots(seed = 3, noise = 4, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true)
+        verifySmallDots(random = Random(59), noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true)
+        verifySmallDots(random = Random(3), noise = 4, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true)
     }
 
     @Test
     fun `缩放颗粒中仅暗帧变亮的小点阵也要拒读`() {
         // 暗帧背景 31–37，斑内为 39–45。亮帧减去暗帧后副图变暗。
         verifySmallDots(
-            seed = 3, noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true, signal = 8,
+            random = Random(3), noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true, signal = 8,
         )
     }
 
     @Test
     fun `第二张暗帧里的小亮斑不能因缩放颗粒被忽略`() {
         verifySmallDots(
-            seed = 183, noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true,
+            random = Random(183), noise = 3, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true,
             signal = 8, extraFrames = 2..2,
         )
     }
@@ -931,16 +1012,15 @@ class QuickNoiseTest {
     @Test
     fun `四帧都出现相同的小亮斑不能因相减抵消而读出方向`() {
         verifySmallDots(
-            seed = 59, noise = 4, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true,
+            random = Random(59), noise = 4, litBackground = 37, x = 45.0, y = 85.5, scaledNoise = true,
             signal = 8, extraFrames = 0..3,
         )
     }
 
     private fun noisyFrames(
-        seed: Int, noise: Int, litBackground: Int, scaledNoise: Boolean = false,
+        random: Random, noise: Int, litBackground: Int, scaledNoise: Boolean = false,
         drawGrid: CapturePixels.(Boolean) -> Unit,
     ): List<CapturePixels> {
-        val random = Random(seed)
         return List(4) { i ->
             val lit = i % 2 == 1
             val background = if (lit) litBackground else 34
@@ -956,10 +1036,10 @@ class QuickNoiseTest {
     }
 
     private fun verifySmallDots(
-        seed: Int, noise: Int, litBackground: Int, x: Double, y: Double, scaledNoise: Boolean = false,
+        random: Random, noise: Int, litBackground: Int, x: Double, y: Double, scaledNoise: Boolean = false,
         signal: Int = -8, extraFrames: IntRange = 0..0,
     ) {
-        val frames = noisyFrames(seed, noise, litBackground, scaledNoise) { centerOn ->
+        val frames = noisyFrames(random, noise, litBackground, scaledNoise) { centerOn ->
             grid(220, 34.56, 32.0, 4.5, 152, centerOn)
         }
         val (dark1, lit1, dark2, lit2) = frames

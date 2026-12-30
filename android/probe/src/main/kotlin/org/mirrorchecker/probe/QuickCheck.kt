@@ -506,20 +506,62 @@ object QuickCheck {
                 return x + 2 < width && common + right + sample(i + 2) >= halfPixelLimit
             }
 
+            // 缓坡的亮端可能整片超过分块门槛，细颗粒就会被拼成另一套点阵。
+            // 比较中心与两端的 3×3 均值。两端对称取样能抵消线性坡度。
+            fun raisedOnSlope(x: Int, y: Int, drop: Int): Boolean {
+                if (x < 1 || y < 1 || x + 1 >= width || y + 1 >= height) return true
+                val i = y * width + x
+                fun sum(j: Int): Int {
+                    fun row(k: Int) = change(k - 1) + change(k) + change(k + 1)
+                    return row(j - width) + row(j) + row(j + width)
+                }
+                val limit = 2 * (sum(i) - 9 * drop)
+                fun below(step: Int) = sum(i - step) + sum(i + step) <= limit
+                var d = 4
+                while (d <= 32) {
+                    val across = x > d && x + d + 1 < width
+                    val down = y > d && y + d + 1 < height
+                    // 贴边时在最小间距检查画面内可用的方向。扩大间距则两轴都要能复核，
+                    // 否则沿亮带看不见回落，也会凭另一方向的落差误判成亮斑。
+                    if (d > 4 && (!across || !down)) break
+                    if ((!across || below(d)) && (!down || below(d * width))) return true
+                    d *= 2
+                }
+                return false
+            }
+
             // 缓坡上的大圆可能占满小分块，连背景中值都取到斑内。直接查带符号的帧差。
             // 同一个跨度、四条直径的两端都须至少低三级，且每对平均低七级。
             // 两侧可以不等亮，但沿着连续亮条的方向不应满足条件。
-            fun localPeak(x: Int, y: Int, value: Int): Boolean {
+            fun localPeak(x: Int, y: Int, value: Int, confirm: Boolean, limit: Int): Boolean {
                 val i = y * width + x
+                if (confirm) {
+                    // 较大的圆内应有连续的亮心。先用十字上的五个像素排除孤立颗粒。
+                    if (x == 0 || y == 0 || x + 1 >= width || y + 1 >= height) return false
+                    if (change(i - 1) < limit || change(i + 1) < limit ||
+                        change(i - width) < limit || change(i + width) < limit
+                    ) return false
+                }
                 fun below(offset: Int): Boolean {
                     val a = value - change(i - offset)
                     val b = value - change(i + offset)
                     return minOf(a, b) >= 3 && a + b >= 14
                 }
+                // 纹理中复核亮心和两端。沿直径各取三个像素，两端均值都须低至少七级。
+                fun lowerMean(offset: Int, step: Int): Boolean {
+                    fun sum(j: Int) = change(j - step) + change(j) + change(j + step)
+                    val middle = value + change(i - step) + change(i + step)
+                    return middle - maxOf(sum(i - offset), sum(i + offset)) >= 3 * 7
+                }
                 for (distance in peakOffsets) {
-                    if (x < distance || y < distance || x + distance >= width || y + distance >= height) break
-                    if (below(distance) && below(distance * width) &&
-                        below(distance * (width - 1)) && below(distance * (width + 1))
+                    val reach = if (confirm) distance + 1 else distance
+                    if (x < reach || y < reach || x + reach >= width || y + reach >= height) break
+                    if (!below(distance) || !below(distance * width) ||
+                        !below(distance * (width - 1)) || !below(distance * (width + 1))
+                    ) continue
+                    if (!confirm) return true
+                    if (lowerMean(distance, 1) && lowerMean(distance * width, width) &&
+                        lowerMean(distance * (width - 1), width - 1) && lowerMean(distance * (width + 1), width + 1)
                     ) return true
                 }
                 return false
@@ -840,7 +882,7 @@ object QuickCheck {
                     (before != null && signedBright - signedMiddle >= 4)
                 val noise = if (checkNoise) noiseLevel(frame, before, x0, y0, x1, y1) else 0
                 // 平坦背景可能占大半块，交叉差中值看不出另一侧条纹上的颗粒。
-                // 此时复用刚算出的相邻交叉差直方图，第 95 百分位明显偏大就不额外补亮心。
+                // 复用相邻交叉差直方图，第 95 百分位明显偏大时再复核圆心与周边。
                 val mixedGrain = largeDifference && checkNoise && flat &&
                     quantile((x1 - x0 - 1) * (y1 - y0 - 1) * 19 / 20) >= maxOf(5, noise * 4)
                 // 独立颗粒在相减后更明显。若交错纹抬高了交叉差，取中值到暗端的跨度封顶。
@@ -854,7 +896,10 @@ object QuickCheck {
                 val threshold = maxOf(grain, minOf(level + maxOf(4, 5 * spread), bright + maxOf(4, noise)))
                 // 与亮纹相连时另找亮心，仍须满足八个方向的亮度变化。
                 val floor = maxOf(grain, middle + if (flat) 5 else maxOf(5, 6 * minOf(spread, noise)))
-                val checkPatch = coarse > 0 || (before != null && noise >= 4)
+                // 暗帧里的弱亮斑在正差分里可能变暗或抵消。原始帧的大分块中，如果
+                // 亮端落在颗粒估值附近（取整留一级），也用邻域均值补查断开的轮廓。
+                val rawPatch = before == null && side == LARGE_TILE && bright - middle in noise..(noise + 1)
+                val checkPatch = coarse > 0 || (noise >= 4 && (before != null || rawPatch))
                 // 独立颗粒把门槛推过背景亮端时，弱小点可能凑不齐六个相邻的亮像素。
                 // 在大分块用原始均值补查亮心，仍需向外变暗且沿两个方向重复排列。
                 val patchCenter = largeDifference && noise >= 4 && independent > bright
@@ -876,8 +921,11 @@ object QuickCheck {
                 // 交错纹抬高相邻像素的交叉差，隔一个像素再测通常会明显降低。
                 // 独立颗粒在两种间距下的波动接近，不靠远处条纹的明暗跨度决定是否补查。
                 // 隔点后还有颗粒时，六点中渐暗的边缘留一级余量。中心仍须达到 solidLimit。
-                val taperLimit = if (largeDifference && noise >= 4) {
-                    val spaced = noiseLevel(frame, before, x0, y0, x1, y1, stride = 2)
+                val noisyDifference = largeDifference && noise >= 4
+                val spaced = if (noisyDifference) {
+                    noiseLevel(frame, before, x0, y0, x1, y1, stride = 2)
+                } else 0
+                val taperLimit = if (noisyDifference) {
                     when {
                         spaced in 1..(noise / 2) -> signedMiddle + 4
                         spaced == 0 || noise > 2 * levels -> signedMiddle + 5
@@ -887,6 +935,31 @@ object QuickCheck {
                 // 缩放颗粒下，落在两行或两列之间的亮心不一定正好对准最大值。
                 // 有边缘和均值支持时，向外检查允许回落到背景中值上两级（peak 内再减五）。
                 val peakLevel = if (scaledCenter) middle + 7 else patchLimit
+
+                // 四角附近隔点采样，限制单个亮点的影响。平均帧差相差至少两级，
+                // 颗粒较强时还要达到估噪的三分之一，避免把平坦背景上的弱副图当成缓坡。
+                fun varyingBackground(): Boolean {
+                    val r = minOf(16, width / 2, height / 2)
+                    fun sample(cx: Int, cy: Int): Int {
+                        val left = (cx - r).coerceIn(0, width - 2 * r)
+                        val top = (cy - r).coerceIn(0, height - 2 * r)
+                        var sum = 0
+                        for (v in top until top + 2 * r step 2) for (u in left until left + 2 * r step 2) {
+                            sum += (change(v * width + u) - signedMiddle).coerceIn(-noise, noise)
+                        }
+                        return sum
+                    }
+                    val a = sample(x0, y0)
+                    val b = sample(x1, y0)
+                    val c = sample(x0, y1)
+                    val d = sample(x1, y1)
+                    val span = maxOf(a, b, maxOf(c, d)) - minOf(a, b, minOf(c, d))
+                    return span >= maxOf(2, noise / 3) * r * r
+                }
+                // 独立颗粒的两种间隔估噪应接近，取整留一级。两端都有起伏，且亮端
+                // 在三倍估噪内才复核坡度。更亮的条带可能被邻域筛选切成一串孤立亮斑。
+                val checkSlope = noisyDifference && abs(spaced - noise) <= 1 &&
+                    darkSpread >= noise && signedBright - signedMiddle in noise..(3 * noise) && varyingBackground()
                 // 自动曝光可使整块帧差为负。缓慢的明暗变化会抬高大分块的门槛，
                 // 小分块也要按带符号的局部背景查 2×2 亮块，仍须换一种分块复核。
                 val dimmed = before != null && signedMiddle < 0
@@ -900,11 +973,10 @@ object QuickCheck {
                     val minimum = if (dimmed) minOf(4, signedMiddle + maxOf(4, noise + 1)) else 4
                     maxOf(minimum, if (noise >= darkSpread) minOf(limit, ceiling) else limit)
                 } else 256
-                // 只在低颗粒的大分块补查，避免把纹理的随机起伏当成亮心。
-                // 暗端只用于跳过明显不够亮的像素，是否高出周围仍由四条直径决定。
-                val localPeakLimit = if (largeDifference && noise <= 3 && coarse <= 2 && !mixedGrain) {
-                    signedDark + 7
-                } else 256
+                // 颗粒或条纹可能只占分块一角。估计值高时对圆点复核邻域，整块仍可检出亮心。
+                // 第 5 百分位只用于略过较暗的像素。
+                val confirmPeak = mixedGrain || noise > 3 || coarse > 2
+                val localPeakLimit = if (largeDifference) signedDark + 7 else 256
                 // 被普通门槛过滤的亮心须高出背景中值至少八级，同时超过较亮的背景纹理。
                 val coreLimit = maxOf(middle + 8, level + 2)
                 var checkCore = false
@@ -919,7 +991,9 @@ object QuickCheck {
                     val candidate = checkPatch && checkMean &&
                         raisedPatch(x, y, candidateLimit, between = checkSmall)
                     val supported = candidate && (!checkSmall || raisedPatch(x, y, patchLimit, between = patchCenter))
-                    scores[i] = if (value >= threshold || (checkCenter && supported)) value.toByte() else 0
+                    scores[i] = if (value >= threshold ||
+                        (checkCenter && supported && (!checkSlope || raisedOnSlope(x, y, noise)))
+                    ) value.toByte() else 0
                     // 原图里大块交替明暗的亮面也能形成重复亮心。补查原图时，
                     // 中心还须比本分块的背景（第 70 百分位）亮，不能只超过中值。
                     if (candidate && (before != null || value > level) &&
@@ -930,20 +1004,21 @@ object QuickCheck {
                         val separate = if (near) {
                             raisedPatch(x, y, candidateLimit, between = true, maskWith = signedMiddle)
                         } else scaledCenter || supported
-                        if (separate) keepSoftCenter(x, y)
+                        if (separate && (!checkSlope || raisedOnSlope(x, y, noise))) keepSoftCenter(x, y)
                     }
-                    if (largeDifference && noise >= 4 && signed >= solidLimit &&
+                    if (noisyDifference && signed >= solidLimit &&
                         (solidPatch(x, y, solidLimit) ||
                             compactPatch(x, y, solidLimit, surroundDrop = noise) ||
                             (signed >= compactLimit && compactPatch(x, y, compactLimit)) ||
-                            (signed >= taperLimit && compactPatch(x, y, taperLimit, edgeDrop = maxOf(4, compactSpan))))
+                            (signed >= taperLimit && compactPatch(x, y, taperLimit, edgeDrop = maxOf(4, compactSpan)))) &&
+                        (!checkSlope || raisedOnSlope(x, y, noise))
                     ) {
                         keepSoftCenter(x, y)
                     }
                     // 恰在阈值上的像素可能已经与亮纹连成一片，也需要查亮心。
                     if (value in coreLimit..threshold) checkCore = true
                     val isPeak = (value >= floor && peak(x, y, value)) ||
-                        (signed >= localPeakLimit && localPeak(x, y, signed))
+                        (signed >= localPeakLimit && localPeak(x, y, signed, confirmPeak, localPeakLimit))
                     var flags = if (isPeak) PEAK_MASK else 0
                     if (signed >= blockLimit && inBrightBlock(x, y, blockLimit)) {
                         flags = flags or BLOCK_MASK
