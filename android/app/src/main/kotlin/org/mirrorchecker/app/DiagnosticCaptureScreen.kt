@@ -31,9 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CancellationException
@@ -253,15 +251,11 @@ internal fun <T : Any> FullscreenAcquisition(
     DisposableEffect(window) {
         val wasKept = window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
         val previousBrightness = window.attributes.screenBrightness
-        val insets = WindowCompat.getInsetsController(window, window.decorView)
-        val previousBehavior = insets.systemBarsBehavior
-        insets.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.attributes = window.attributes.apply { screenBrightness = DiagnosticCaptureRecipe.BRIGHTNESS }
-        insets.hide(WindowInsetsCompat.Type.systemBars())
+        activity.enterFullscreen()
         onDispose {
             activity.restoreCaptureBars()
-            insets.systemBarsBehavior = previousBehavior
             window.attributes = window.attributes.apply { screenBrightness = previousBrightness }
             if (!wasKept) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
