@@ -38,8 +38,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
 import org.mirrorchecker.probe.DisplaySnapshot
 import org.mirrorchecker.probe.QuickAim
 import org.mirrorchecker.probe.QuickMode
@@ -55,10 +53,8 @@ internal fun QuickAimGuide(
 ) {
     var display by remember { mutableStateOf<DisplaySnapshot?>(null) }
     var viewport by remember { mutableStateOf<IntSize?>(null) }
-    val window = activity.window
-    DisposableEffect(window) {
-        val bars = WindowCompat.getInsetsController(window, window.decorView)
-        bars.hide(WindowInsetsCompat.Type.systemBars())
+    DisposableEffect(activity.window) {
+        activity.enterFullscreen()
         val stop = DisplayProbe.observe(activity) {
             display = DisplayProbe.current(activity)?.takeUnless { it.multiWindow }?.surface
         }

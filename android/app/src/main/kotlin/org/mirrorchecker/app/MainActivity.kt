@@ -83,14 +83,27 @@ class MainActivity : ComponentActivity() {
     internal val diagnosticSessions by lazy { DiagnosticSessionStore(File(filesDir, "diagnostic-sessions")) }
     internal val calibrationProfiles by lazy { CalibrationProfileStore(File(filesDir, "calibration-profiles")) }
 
-    // 首次全屏时系统教学窗口可能接管焦点。立即显示系统栏会把它关掉，下次仍会弹出。
+    private var previousBarsBehavior: Int? = null
     private var restoreBarsWhenFocused = false
 
+    // 在试摆或倒计时就使用拍摄时的沉浸模式。旧系统首次触摸普通全屏会唤回系统栏。
+    internal fun enterFullscreen(behavior: Int = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT) {
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        if (previousBarsBehavior == null) previousBarsBehavior = bars.systemBarsBehavior
+        restoreBarsWhenFocused = false
+        bars.systemBarsBehavior = behavior
+        bars.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
     internal fun restoreCaptureBars() {
+        val previous = previousBarsBehavior ?: return
+        // 系统全屏教学接管焦点时，立刻恢复会关掉提示，下次拍摄时还会再次出现。
         restoreBarsWhenFocused = !hasWindowFocus()
-        if (!restoreBarsWhenFocused) {
-            WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
-        }
+        if (restoreBarsWhenFocused) return
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        bars.show(WindowInsetsCompat.Type.systemBars())
+        bars.systemBarsBehavior = previous
+        previousBarsBehavior = null
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -490,14 +503,12 @@ private fun FullscreenPattern(
 ) {
     DisposableEffect(Unit) {
         val window = activity.window
+        val wasKept = window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.systemBars())
+        activity.enterFullscreen(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE)
         onDispose {
-            controller.show(WindowInsetsCompat.Type.systemBars())
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            activity.restoreCaptureBars()
+            if (!wasKept) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
     androidx.compose.foundation.layout.Box(
